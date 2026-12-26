@@ -10,9 +10,8 @@ const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../
 test("Tekken 6 regression: web host provides non-null MsgDialogBase handler so cellMsgDialogOpen2 never loops BUSY", () => {
   const src = readFileSync(path.join(repoRoot, "web/host/rpcs3_web_main.cpp"), "utf8");
   assert.match(src, /struct web_msg_dialog final : MsgDialogBase/);
+  assert.match(src, /state = MsgDialogState::Open;/);
   assert.match(src, /callbacks\.get_msg_dialog\s*=\s*\[\]\(\)\s*->\s*std::shared_ptr<MsgDialogBase>\s*\{\s*return std::make_shared<web_msg_dialog>\(\);/);
-  assert.match(src, /CELL_MSGDIALOG_BUTTON_OK/);
-  assert.match(src, /CELL_MSGDIALOG_BUTTON_YES/);
   assert.match(src, /CELL_MSGDIALOG_BUTTON_NONE/);
 });
 
@@ -53,4 +52,38 @@ test("SotC regression: RSX scalar vertex opcode 9 (BRI) translates without throw
     colorOutputMap: 0,
   });
   assert.ok(result && typeof result.code === "string" && result.code.includes("@vertex"), "expected valid WGSL vertex shader output");
+});
+
+test("Tekken 6 regression: NV40 r32/r16 register aliasing syncs r32[0].xy writes into r16[0] for FP16 ROP exports", () => {
+  // Minimal 1-instruction RSX vertex program (NOP + end)
+  const vp = new ArrayBuffer(16);
+  new DataView(vp).setUint32(12, 1, true);
+
+  // 1-instruction RSX fragment program: MOV r32[0].xy, f[0] (opcode=0x01, dest=0, fp16=0, mask=xy=0x3, end=1)
+  // Word0 layout (after halfword swap): bit0=end(1), bits1..6=dest(0), bit7=fp16(0), bits9..12=mask(0x3), bits24..29=opcode(0x01)
+  // Word1 layout: bits18..20=execution(7=TR)
+  const w0 = (1 << 0) | (0x3 << 9) | (0x01 << 24);
+  const w1 = (7 << 18);
+  const swap16 = (v) => (((v & 0xffff) << 16) | ((v >>> 16) & 0xffff)) >>> 0;
+  const fp = new ArrayBuffer(16);
+  const fpv = new DataView(fp);
+  fpv.setUint32(0, swap16(w0), false);
+  fpv.setUint32(4, swap16(w1), false); // src0 = temp r0, execution = 7 (TR)
+
+  const result = translateRsxProgram({
+    vertexProgram: new Uint8Array(vp),
+    vertexProgramEntry: 0,
+    vertexProgramControl: 0,
+    vertexAttribOutputMask: 0x1,
+    fragmentProgram: new Uint8Array(fp),
+    fragmentProgramControl: 0, // 32_BITS_EXPORTS=0 -> ROP reads r16[0]
+    textureDimensions: new Uint8Array(16).fill(0xff),
+    textureSwizzles: "",
+    colorTargetCount: 1,
+    alphaFunc: 0,
+    colorOutputMap: 0,
+  });
+  assert.match(result.code, /r16\[0\]\.xy = unpack2x16float\(bitcast<u32>\(r32\[0\]\.x\)\);/);
+  assert.match(result.code, /r16\[0\]\.zw = unpack2x16float\(bitcast<u32>\(r32\[0\]\.y\)\);/);
+  assert.match(result.code, /return r16\[0\];/);
 });

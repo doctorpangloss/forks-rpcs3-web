@@ -842,7 +842,22 @@ function compileFragmentProgram(packet) {
     for (const component of writtenComponents) {
       const channel = "xyzw"[component];
       const writes = [];
-      if (!noDestination) writes.push(`${registerFile}[${destination}].${channel} = ${instructionValue}.${channel};`);
+      if (!noDestination) {
+        writes.push(`${registerFile}[${destination}].${channel} = ${instructionValue}.${channel};`);
+        // NV40 RSX hardware aliases r16[2*k] / r16[2*k+1] with r32[k].xy / r32[k].zw
+        // (e.g. Tekken 6 packs FP16 outputs into r32[0].xy via PK2H while ROP reads r16[0]).
+        if (registerFile === "r32" && destination < 32) {
+          const hReg = destination * 2 + (component >> 1);
+          const hPair = (component & 1) === 0 ? "xy" : "zw";
+          writes.push(`r16[${hReg}].${hPair} = unpack2x16float(bitcast<u32>(r32[${destination}].${channel}));`);
+        } else if (registerFile === "r16") {
+          const fReg = destination >> 1;
+          const fComp = ((destination & 1) << 1) | (component >> 1);
+          const fCh = "xyzw"[fComp];
+          const hPair = (component & 2) === 0 ? "xy" : "zw";
+          writes.push(`r32[${fReg}].${fCh} = bitcast<f32>(pack2x16float(r16[${destination}].${hPair}));`);
+        }
+      }
       if (setCondition) {
         writes.push(`cc[${conditionDestination}].${channel} = ${instructionValue}.${channel};`);
       }

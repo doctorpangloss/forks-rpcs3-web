@@ -757,16 +757,10 @@ namespace
 		{
 			void Create(const std::string& msg, const std::string& /*title*/ = "") override
 			{
+				state = MsgDialogState::Open;
 				const u32 btn = type.button_type;
-				std::fprintf(stderr, "RPCS3 Web MsgDialog: btn=%u default=%u msg='%s'\n", btn, +type.default_cursor, msg.c_str());
-				if (btn == 2) // CELL_MSGDIALOG_TYPE_BUTTON_TYPE_OK
-				{
-					if (on_close) on_close(CELL_MSGDIALOG_BUTTON_OK);
-				}
-				else if (btn == 1) // CELL_MSGDIALOG_TYPE_BUTTON_TYPE_YESNO
-				{
-					if (on_close) on_close(type.default_cursor == 1 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES);
-				}
+				const u32 def_cur = +type.default_cursor;
+				std::fprintf(stderr, "RPCS3 Web MsgDialog: btn=%u default=%u msg='%s'\n", btn, def_cur, msg.c_str());
 			}
 			void Close(bool success) override
 			{
