@@ -310,6 +310,15 @@ error_code open_msg_dialog(bool is_blocking, u32 type, vm::cptr<char> msgString,
 	return CELL_OK;
 }
 
+bool cell_msg_dialog_has_pending_close()
+{
+	if (auto* thr = g_fxo->try_get<msg_dlg_thread>())
+	{
+		return thr->wait_until.load() != 0;
+	}
+	return false;
+}
+
 void close_msg_dialog()
 {
 	cellSysutil.notice("close_msg_dialog()");

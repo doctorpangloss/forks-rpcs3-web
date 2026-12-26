@@ -755,12 +755,34 @@ namespace
 
 		struct web_msg_dialog final : MsgDialogBase
 		{
+			std::shared_ptr<atomic_t<bool>> alive = std::make_shared<atomic_t<bool>>(true);
+			~web_msg_dialog() override { *alive = false; }
 			void Create(const std::string& msg, const std::string& /*title*/ = "") override
 			{
 				state = MsgDialogState::Open;
 				const u32 btn = type.button_type;
 				const u32 def_cur = +type.default_cursor;
 				std::fprintf(stderr, "RPCS3 Web MsgDialog: btn=%u default=%u msg='%s'\n", btn, def_cur, msg.c_str());
+				// For interactive OK/YESNO dialogs where no headless UI is rendered, wait 1.5s so any
+				// game-scheduled cellMsgDialogClose(delay) takes precedence; otherwise auto-confirm
+				// OK/YES so interactive prompts (e.g. "There is no TEKKEN 6 save data.") don't stall.
+				if (btn == 1 || btn == 2)
+				{
+					const s32 status = (btn == 2)
+						? CELL_MSGDIALOG_BUTTON_OK
+						: (def_cur == 1 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES);
+					auto close_cb = on_close;
+					auto is_alive = alive;
+					auto* self = this;
+					std::thread([self, is_alive = std::move(is_alive), close_cb = std::move(close_cb), status]()
+					{
+						std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+						if (Emu.IsStopped() || !is_alive->load()) return;
+						if (cell_msg_dialog_has_pending_close()) return;
+						if (self->state.load() != MsgDialogState::Open) return;
+						if (close_cb) close_cb(status);
+					}).detach();
+				}
 			}
 			void Close(bool success) override
 			{

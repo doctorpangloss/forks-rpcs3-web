@@ -3,7 +3,7 @@
   "target": "/opfs/games/tekken6.iso",
   "entries": [
     {
-      "frame": 1520,
+      "frame": 2007,
       "digital1": 8,
       "digital2": 0,
       "leftX": 128,
@@ -12,7 +12,7 @@
       "rightY": 128
     },
     {
-      "frame": 1674,
+      "frame": 2017,
       "digital1": 0,
       "digital2": 0,
       "leftX": 128,
@@ -21,25 +21,7 @@
       "rightY": 128
     },
     {
-      "frame": 1904,
-      "digital1": 8,
-      "digital2": 0,
-      "leftX": 128,
-      "leftY": 128,
-      "rightX": 128,
-      "rightY": 128
-    },
-    {
-      "frame": 2197,
-      "digital1": 0,
-      "digital2": 0,
-      "leftX": 128,
-      "leftY": 128,
-      "rightX": 128,
-      "rightY": 128
-    },
-    {
-      "frame": 6005,
+      "frame": 2684,
       "digital1": 0,
       "digital2": 64,
       "leftX": 128,
@@ -48,7 +30,7 @@
       "rightY": 128
     },
     {
-      "frame": 6020,
+      "frame": 2694,
       "digital1": 0,
       "digital2": 0,
       "leftX": 128,
@@ -57,7 +39,25 @@
       "rightY": 128
     },
     {
-      "frame": 6051,
+      "frame": 2776,
+      "digital1": 64,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2789,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2819,
       "digital1": 0,
       "digital2": 64,
       "leftX": 128,
@@ -66,7 +66,43 @@
       "rightY": 128
     },
     {
-      "frame": 6066,
+      "frame": 2829,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2880,
+      "digital1": 16,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2882,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3256,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3262,
       "digital1": 0,
       "digital2": 0,
       "leftX": 128,
@@ -75,5 +111,5 @@
       "rightY": 128
     }
   ],
-  "flipCounter": 6382
+  "flipCounter": 4770
 }
