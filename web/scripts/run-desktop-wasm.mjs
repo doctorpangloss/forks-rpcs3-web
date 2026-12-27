@@ -601,7 +601,7 @@ async function main() {
     const firstResultPromise = waitNextResult("runtime-result", opts.timeoutMs);
     worker.postMessage({
       type: "boot",
-      coreUrl: opts.jspi ? "./core/jspi/rpcs3-web.mjs" : "./core/rpcs3-web.mjs",
+      coreUrl: process.env.RPCS3_CORE_URL || (opts.jspi ? "./core/jspi/rpcs3-web.mjs" : "./core/rpcs3-web.mjs"),
       suspending: opts.jspi,
       fixture: opts.fixture ?? undefined,
       fixtureUrl: fixtureUrl ? new URL(fixtureUrl, originUrl).href : undefined,
