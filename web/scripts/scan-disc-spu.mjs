@@ -405,23 +405,24 @@ export function scanPathsForSpu(inputs, options = {}) {
     scanAbiShapes = false,
   } = options;
   const files = [];
-  const walk = (p) => {
+  const walk = (p, isDirectInput = false) => {
     const st = statSync(p);
     if (st.isDirectory()) {
-      for (const name of readdirSync(p)) walk(join(p, name));
+      for (const name of readdirSync(p)) walk(join(p, name), false);
     } else if (st.isFile() && st.size > 0 && st.size <= maxFileSize) {
       const ext = extname(p).toLowerCase();
       const base = basename(p).toLowerCase();
       if (
+        isDirectInput ||
         base === "eboot.bin" ||
-        [".elf", ".self", ".sprx", ".prx", ".spu", ".psarc", ".bin", ".dat", ".pak", ".sdat"].includes(ext)
+        [".elf", ".self", ".sprx", ".prx", ".spu", ".psarc", ".ps3r", ".bin", ".dat", ".pak", ".sdat"].includes(ext)
       ) {
         files.push(p);
       }
     }
   };
   for (const input of inputs) {
-    if (existsSync(input)) walk(resolve(input));
+    if (existsSync(input)) walk(resolve(input), true);
   }
 
   const seen = new Set();
@@ -458,6 +459,59 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   const outMisses = opt("out-misses");
   if (outMisses) {
     writeFileSync(resolve(outMisses), encodeSpuMissesBinary(programs));
+  }
+  const verifyMisses = opt("verify-misses");
+  if (verifyMisses) {
+    const missBuf = readFileSync(resolve(verifyMisses));
+    const inputBufs = inputs.filter((p) => existsSync(p) && statSync(p).isFile()).map((p) => ({ name: p, buf: readFileSync(p) }));
+    const entries = [];
+    for (let off = 0; off + 8 <= missBuf.length;) {
+      const words = missBuf.readUInt32BE(off) & 0xffff;
+      const addr = missBuf.readUInt32BE(off + 4) & 0x3fffc;
+      const byteLen = words * 4;
+      if (!words || off + 8 + byteLen > missBuf.length) break;
+      entries.push({ addr, byteLen, payload: missBuf.subarray(off + 8, off + 8 + byteLen) });
+      off += 8 + byteLen;
+    }
+    let matchedDiscovered = 0;
+    let foundInRawInput = 0;
+    let totalBytes = 0;
+    let foundBytes = 0;
+    let discoveredBytes = 0;
+    const sampleUnmatched = [];
+    for (const e of entries) {
+      totalBytes += e.byteLen;
+      const needle = e.payload.subarray(0, Math.min(32, e.payload.length));
+      const inDiscovered = programs.some((p) => p.payload.includes(needle));
+      if (inDiscovered) {
+        matchedDiscovered++;
+        discoveredBytes += e.byteLen;
+      }
+      let rawOffset = -1;
+      for (const inp of inputBufs) {
+        const idx = inp.buf.indexOf(needle);
+        if (idx >= 0) { rawOffset = idx; break; }
+      }
+      if (rawOffset >= 0) {
+        foundInRawInput++;
+        foundBytes += e.byteLen;
+      }
+      if (!inDiscovered && sampleUnmatched.length < 10) {
+        const w = [];
+        for (let i = 0; i < Math.min(4, e.payload.length >>> 2); i++) w.push("0x" + e.payload.readUInt32BE(i * 4).toString(16).padStart(8, "0"));
+        sampleUnmatched.push({ addr: "0x" + e.addr.toString(16), bytes: e.byteLen, rawOffset: rawOffset >= 0 ? "0x" + rawOffset.toString(16) : null, firstWords: w });
+      }
+    }
+    console.log(JSON.stringify({
+      verifyMisses,
+      totalEntries: entries.length,
+      totalBytes,
+      foundInRawInput,
+      foundBytes,
+      matchedDiscovered,
+      discoveredBytes,
+      sampleUnmatched,
+    }, null, 2));
   }
   const summary = {
     filesScanned,
