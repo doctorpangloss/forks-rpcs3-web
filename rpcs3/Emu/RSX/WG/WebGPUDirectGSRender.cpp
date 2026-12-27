@@ -2006,7 +2006,10 @@ void WebGPUDirectGSRender::copy_surface(gpu_surface& source, gpu_surface& target
 	if (sx2 <= sx1 || sy2 <= sy1 || dx2 <= dx1 || dy2 <= dy1) return;
 	const u32 sw = sx2 - sx1, sh = sy2 - sy1, dw = dx2 - dx1, dh = dy2 - dy1;
 
-	if (sw == dw && sh == dh)
+	const bool is_depth = source.depth || target.depth;
+	const bool full_subresource = sx1 == 0 && sy1 == 0 && dx1 == 0 && dy1 == 0 &&
+		sw == source.width && sh == source.height && dw == target.width && dh == target.height;
+	if (sw == dw && sh == dh && (!is_depth || (full_subresource && source.format == target.format)))
 	{
 		WGPUTexelCopyTextureInfo src{ source.texture, 0, { sx1, sy1, 0 }, WGPUTextureAspect_All };
 		WGPUTexelCopyTextureInfo dst{ target.texture, 0, { dx1, dy1, 0 }, WGPUTextureAspect_All };
@@ -3023,7 +3026,8 @@ bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_pack
 		{
 			WGPUTextureDescriptor descriptor{};
 			descriptor.label = sv("RPCS3 RSX surface scratch");
-			descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+			descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst |
+			(hit->depth && depth == 1 ? WGPUTextureUsage_RenderAttachment : 0);
 			descriptor.dimension = WGPUTextureDimension_2D;
 			descriptor.size = { hit->width, hit->height, 1 };
 			descriptor.format = hit->format;
@@ -3067,7 +3071,8 @@ bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_pack
 	{
 		WGPUTextureDescriptor descriptor{};
 		descriptor.label = sv("RPCS3 RSX surface region");
-		descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+		descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst |
+			(hit->depth && depth == 1 ? WGPUTextureUsage_RenderAttachment : 0);
 		descriptor.dimension = depth > 1 ? WGPUTextureDimension_3D : WGPUTextureDimension_2D;
 		descriptor.size = { region_width, region_height, depth };
 		descriptor.format = hit->format;
@@ -3087,14 +3092,54 @@ bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_pack
 	}
 	region.row = region_row;
 	region.source_write_seq = hit->write_seq;
-	for (u32 slice = 0; slice < depth; slice++)
+	if (hit->depth && depth == 1 &&
+		!(region_row == 0 && region_width == hit->width && region_height == hit->height))
 	{
-		const u32 source_row = region_row + slice * region_height;
-		if (source_row + region_height > hit->height || region_width > hit->width) break;
-		WGPUTexelCopyTextureInfo src{ hit->texture, 0, { 0, source_row, 0 }, WGPUTextureAspect_All };
-		WGPUTexelCopyTextureInfo dst{ region.texture, 0, { 0, 0, slice }, WGPUTextureAspect_All };
-		WGPUExtent3D extent{ region_width, region_height, 1 };
-		wgpuCommandEncoderCopyTextureToTexture(encoder(), &src, &dst, &extent);
+		const u32 copy_w = std::min(region_width, hit->width);
+		const u32 copy_h = std::min(region_height, hit->height > region_row ? hit->height - region_row : 0u);
+		if (copy_w > 0 && copy_h > 0)
+		{
+			const u64 rect_offset = ring_allocate(m_uniform_ring, 16, WGPUBufferUsage_Uniform, "RPCS3 RSX uniforms");
+			const f32 rect[4] = { 0.f, static_cast<f32>(region_row), static_cast<f32>(copy_w), static_cast<f32>(region_row + copy_h) };
+			ring_write(m_uniform_ring, rect_offset, rect, sizeof(rect));
+			WGPURenderPipeline pipeline = get_blit_pipeline(hit->format, true);
+			WGPURenderPassDepthStencilAttachment depth_attachment{};
+			depth_attachment.view = region.view;
+			depth_attachment.depthLoadOp = WGPULoadOp_Clear;
+			depth_attachment.depthClearValue = 1.f;
+			depth_attachment.depthStoreOp = WGPUStoreOp_Store;
+			WGPURenderPassDescriptor pass_desc{};
+			pass_desc.depthStencilAttachment = &depth_attachment;
+			WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder(), &pass_desc);
+			wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+			wgpuRenderPassEncoderSetViewport(pass, 0.f, 0.f, static_cast<f32>(copy_w), static_cast<f32>(copy_h), 0.f, 1.f);
+			wgpuRenderPassEncoderSetScissorRect(pass, 0, 0, copy_w, copy_h);
+			std::array<WGPUBindGroupEntry, 2> entries{};
+			entries[0].binding = 0; entries[0].textureView = hit->view;
+			entries[1].binding = 2; entries[1].buffer = m_uniform_ring.buffer; entries[1].offset = rect_offset; entries[1].size = 16;
+			WGPUBindGroupDescriptor group_desc{};
+			group_desc.layout = m_depth_blit_layout;
+			group_desc.entryCount = 2;
+			group_desc.entries = entries.data();
+			WGPUBindGroup group = wgpuDeviceCreateBindGroup(m_device, &group_desc);
+			wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+			wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+			wgpuRenderPassEncoderEnd(pass);
+			wgpuRenderPassEncoderRelease(pass);
+			wgpuBindGroupRelease(group);
+		}
+	}
+	else
+	{
+		for (u32 slice = 0; slice < depth; slice++)
+		{
+			const u32 source_row = region_row + slice * region_height;
+			if (source_row + region_height > hit->height || region_width > hit->width) break;
+			WGPUTexelCopyTextureInfo src{ hit->texture, 0, { 0, source_row, 0 }, WGPUTextureAspect_All };
+			WGPUTexelCopyTextureInfo dst{ region.texture, 0, { 0, 0, slice }, WGPUTextureAspect_All };
+			WGPUExtent3D extent{ region_width, region_height, 1 };
+			wgpuCommandEncoderCopyTextureToTexture(encoder(), &src, &dst, &extent);
+		}
 	}
 	result.view = region.view;
 	return true;

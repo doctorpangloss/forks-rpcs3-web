@@ -58,8 +58,8 @@ test("SPU static chain span avoids split-runner SPU_CHAIN_OTHER_MODULE exits", (
   const spuThread = read("rpcs3/Emu/Cell/SPUThread.cpp");
   assert.match(
     spuThread,
-    /#ifdef RPCS3_STATIC_SPU_LINK\s+chain\.table_begin = 1u;\s+chain\.table_end = 0x100000u;/,
-    "RPCS3_STATIC_SPU_LINK must pass the full [1, 0x100000) range into chain.table_begin/table_end",
+    /#ifdef RPCS3_STATIC_SPU_LINK\s+chain\.table_begin = 1u;\s+chain\.table_end = std::min<u32>\(0x100000u, hot_base\);/,
+    "RPCS3_STATIC_SPU_LINK must pass [1, min(0x100000, hot_base)) into chain.table_begin/table_end so hot JIT slots sync per worker",
   );
   const webMain = read("web/host/rpcs3_web_main.cpp");
   assert.match(

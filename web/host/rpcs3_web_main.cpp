@@ -763,14 +763,18 @@ namespace
 				const u32 btn = type.button_type;
 				const u32 def_cur = +type.default_cursor;
 				std::fprintf(stderr, "RPCS3 Web MsgDialog: btn=%u default=%u msg='%s'\n", btn, def_cur, msg.c_str());
-				// For interactive OK/YESNO dialogs where no headless UI is rendered, wait 1.5s so any
-				// game-scheduled cellMsgDialogClose(delay) takes precedence; otherwise auto-confirm
-				// OK/YES so interactive prompts (e.g. "There is no TEKKEN 6 save data.") don't stall.
-				if (btn == 1 || btn == 2)
+				// For interactive OK/YESNO or cancelable notice dialogs (e.g. Ridge Racer 7's
+				// BUTTON_TYPE_NONE | DISABLE_CANCEL_OFF prompt) where no headless UI is rendered,
+				// wait 1.5s so any game-scheduled cellMsgDialogClose(delay) takes precedence;
+				// otherwise auto-confirm/dismiss so prompts don't stall.
+				const bool cancelable_notice = (btn == 0 && !type.disable_cancel && type.progress_bar_count == 0);
+				if (btn == 1 || btn == 2 || cancelable_notice)
 				{
 					const s32 status = (btn == 2)
 						? CELL_MSGDIALOG_BUTTON_OK
-						: (def_cur == 1 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES);
+						: (btn == 1)
+							? (def_cur == 1 ? CELL_MSGDIALOG_BUTTON_NO : CELL_MSGDIALOG_BUTTON_YES)
+							: CELL_MSGDIALOG_BUTTON_ESCAPE;
 					auto close_cb = on_close;
 					auto is_alive = alive;
 					auto* self = this;

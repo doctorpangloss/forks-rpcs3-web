@@ -1,0 +1,313 @@
+{
+  "schema": 1,
+  "target": "/opfs/games/Ridge Racer 7 (Asia) (En,Ja).iso",
+  "entries": [
+    {
+      "frame": 1721,
+      "digital1": 8,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 1738,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3171,
+      "digital1": 8,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3188,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3725,
+      "digital1": 64,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3735,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3756,
+      "digital1": 64,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3768,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3789,
+      "digital1": 64,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3801,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 4363,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 4378,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5029,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5043,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5732,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5747,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 6430,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 6441,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7145,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7158,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7200,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7200,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8504,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8519,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9370,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9389,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 13658,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 13665,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 14184,
+      "digital1": 0,
+      "digital2": 66,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 14229,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 14237,
+      "digital1": 128,
+      "digital2": 66,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 14267,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 14462,
+      "digital1": 32,
+      "digital2": 66,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 14498,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    }
+  ],
+  "flipCounter": 14695
+}

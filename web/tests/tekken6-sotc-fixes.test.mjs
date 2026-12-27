@@ -102,3 +102,9 @@ test("Ridge Racer 7 regression: libfontFT/libfreetype/libfreetypeTT match libfon
   assert.match(prx, /\{\s*"libfreetype\.sprx",\s*0\s*\}/);
   assert.match(prx, /\{\s*"libfreetypeTT\.sprx",\s*0\s*\}/);
 });
+
+test("Ridge Racer 7 regression: partial depth-texture blits fall back to shader blit instead of copyTextureToTexture", () => {
+  const renderer = readFileSync(new URL("../public/rpcs3-webgpu-renderer.mjs", import.meta.url), "utf8");
+  assert.match(renderer, /const isDepth = source\.kind === "depth" \|\| target\.kind === "depth";/);
+  assert.match(renderer, /if \(sw === dw && sh === dh && \(!isDepth \|\| \(fullSubresource && source\.format === target\.format\)\)\)/);
+});

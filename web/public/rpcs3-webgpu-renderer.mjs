@@ -1757,7 +1757,10 @@ function encodeSurfaceOp(prepared, encoder, op, stats) {
     const dx2 = clip(op.dstX2, target.width), dy2 = clip(op.dstY2, target.height);
     const sw = sx2 - sx1, sh = sy2 - sy1, dw = dx2 - dx1, dh = dy2 - dy1;
     if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) { stats.empty += 1; return; }
-    if (sw === dw && sh === dh) {
+    const isDepth = source.kind === "depth" || target.kind === "depth";
+    const fullSubresource = sx1 === 0 && sy1 === 0 && dx1 === 0 && dy1 === 0 &&
+      sw === source.width && sh === source.height && dw === target.width && dh === target.height;
+    if (sw === dw && sh === dh && (!isDepth || (fullSubresource && source.format === target.format))) {
       encoder.copyTextureToTexture(
         { texture: source.texture, origin: { x: sx1, y: sy1 } },
         { texture: target.texture, origin: { x: dx1, y: dy1 } },
@@ -1824,7 +1827,7 @@ function getSurfaceRegion(prepared, candidate, rowOffset, width, height, depth) 
       size: { width: scaledWidth, height: scaledHeight, depthOrArrayLayers: depth },
       dimension: depth > 1 ? "3d" : "2d",
       format: surface.format,
-      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST,
+      usage: GPUTextureUsage.TEXTURE_BINDING | GPUTextureUsage.COPY_DST | (surface.kind === "depth" && depth === 1 ? GPUTextureUsage.RENDER_ATTACHMENT : 0),
     });
     region = { key, surface, rowOffset, width, height, depth, scaledWidth, scaledHeight, scaledRow, texture, view: texture.createView({ dimension: depth > 1 ? "3d" : "2d" }) };
     surface.regions.set(key, region);
@@ -3003,6 +3006,24 @@ export async function renderPacketsToWebGPU(prepared, packets, options = {}) {
       for (const { surface, region } of resource.cyclicCopies) {
         if (!region) {
           encoder.copyTextureToTexture({ texture: surface.texture }, { texture: surface.scratch }, { width: surface.width, height: surface.height });
+        } else if (surface.kind === "depth" && region.depth === 1 &&
+            !(region.scaledRow === 0 && region.scaledWidth === surface.width && region.scaledHeight === surface.height)) {
+          const rect = device.createBuffer({ size: 16, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+          device.queue.writeBuffer(rect, 0, new Float32Array([0, region.scaledRow, region.scaledWidth, region.scaledRow + region.scaledHeight]));
+          (prepared.frameScratchBuffers ??= []).push(rect);
+          const dpass = encoder.beginRenderPass({
+            colorAttachments: [],
+            depthStencilAttachment: { view: region.view, depthLoadOp: "clear", depthClearValue: 1.0, depthStoreOp: "store" },
+          });
+          dpass.setPipeline(getRectBlitPipeline(prepared, surface.format, true));
+          dpass.setViewport(0, 0, region.scaledWidth, region.scaledHeight, 0, 1);
+          dpass.setScissorRect(0, 0, region.scaledWidth, region.scaledHeight);
+          dpass.setBindGroup(0, device.createBindGroup({
+            layout: prepared.depthBlitBindGroupLayout,
+            entries: [{ binding: 0, resource: surface.view }, { binding: 2, resource: { buffer: rect } }],
+          }));
+          dpass.draw(3);
+          dpass.end();
         } else {
           for (let slice = 0; slice < region.depth; slice += 1) {
             encoder.copyTextureToTexture(

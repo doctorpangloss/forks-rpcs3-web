@@ -4547,13 +4547,13 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 					}
 					// Once the watched value is present, identify the AOT block that changes it.
 					const bool observe_store = watch_armed && g_spu_web_capture_dma_state.load() != 2;
-					if (!single_block && last_chain_span && !observe_call && !observe_store)
+					if (!single_block && index < hot_base && last_chain_span && !observe_call && !observe_store)
 					{
 						const auto& span = *last_chain_span;
 						candidate_cache.set_direct_target(pc_before, index);
 #ifdef RPCS3_STATIC_SPU_LINK
 						chain.table_begin = 1u;
-						chain.table_end = 0x100000u;
+						chain.table_end = std::min<u32>(0x100000u, hot_base);
 #else
 						chain.table_begin = span.begin;
 						chain.table_end = span.end;
