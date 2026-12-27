@@ -1,0 +1,30 @@
+{
+  "schema": 1,
+  "target": "/opfs/games/3ddot.iso/3D Dot Game Heroes (Europe).iso",
+  "entries": [
+    { "frame": 940, "digital1": 8, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 952, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1060, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1072, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1180, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1192, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1300, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1312, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1440, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1452, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1580, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1592, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1680, "digital1": 8, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1692, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1800, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1812, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1950, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 1962, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 2100, "digital1": 8, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 2112, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 2250, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 2262, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 2400, "digital1": 0, "digital2": 64, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 },
+    { "frame": 2412, "digital1": 0, "digital2": 0, "leftX": 128, "leftY": 128, "rightX": 128, "rightY": 128 }
+  ]
+}

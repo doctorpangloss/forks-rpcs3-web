@@ -997,7 +997,14 @@ void cellGcmSetQueueHandler(vm::ptr<void(u32)> handler)
 
 error_code cellGcmSetSecondVHandler(vm::ptr<void(u32)> handler)
 {
-	cellGcmSys.todo("cellGcmSetSecondVHandler(handler=0x%x)", handler);
+	cellGcmSys.warning("cellGcmSetSecondVHandler(handler=0x%x)", handler);
+
+	if (const auto rsx = rsx::get_current_renderer(); rsx->is_initialized)
+	{
+		rsx->second_v_handler = handler;
+		rsx->enable_second_vhandler.store(static_cast<bool>(handler));
+	}
+
 	return CELL_OK;
 }
 

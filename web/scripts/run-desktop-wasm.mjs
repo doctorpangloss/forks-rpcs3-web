@@ -1082,6 +1082,6 @@ async function main() {
 main()
   .then(() => process.exit(0))
   .catch((err) => {
-    console.error(`[desktop-wasm] ERROR: ${err?.stack ?? err}`);
+    console.error(`[desktop-wasm] ERROR: ${err?.stack ?? (typeof err === "object" && err ? JSON.stringify(err) : err)}`);
     process.exit(1);
   });

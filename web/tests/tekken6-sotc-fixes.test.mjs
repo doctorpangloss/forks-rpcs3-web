@@ -87,3 +87,10 @@ test("Tekken 6 regression: NV40 r32/r16 register aliasing syncs r32[0].xy writes
   assert.match(result.code, /r16\[0\]\.zw = unpack2x16float\(bitcast<u32>\(r32\[0\]\.y\)\);/);
   assert.match(result.code, /return r16\[0\];/);
 });
+
+test("Burnout Paradise regression: cellGcmSetSecondVHandler stores handler and RSX dispatches it on VBlank", () => {
+  const gcm = readFileSync(new URL("../../rpcs3/Emu/Cell/Modules/cellGcmSys.cpp", import.meta.url), "utf8");
+  const rsx = readFileSync(new URL("../../rpcs3/Emu/RSX/RSXThread.cpp", import.meta.url), "utf8");
+  assert.match(gcm, /rsx->second_v_handler\s*=\s*handler/, "cellGcmSetSecondVHandler must store handler on RSX thread");
+  assert.match(rsx, /second_v_ptr\s*=\s*second_v_handler/, "RSXThread::post_vblank_event must dispatch second_v_handler");
+});

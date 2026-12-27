@@ -38,6 +38,21 @@ registerHooks({
         return nextResolve(pathToFileURL(localPath).href, context);
       }
     }
+    if (specifier.startsWith("file://")) {
+      const targetPath = fileURLToPath(specifier);
+      if (!fs.existsSync(targetPath)) {
+        const candidate = path.join(publicDir, path.basename(targetPath));
+        if (fs.existsSync(candidate)) {
+          return nextResolve(pathToFileURL(candidate).href, context);
+        }
+      }
+    }
+    if (specifier.startsWith("../rpcs3-") || specifier.startsWith("../../rpcs3-")) {
+      const candidate = path.join(publicDir, path.basename(specifier));
+      if (fs.existsSync(candidate)) {
+        return nextResolve(pathToFileURL(candidate).href, context);
+      }
+    }
     return nextResolve(specifier, context);
   },
 });
@@ -355,6 +370,7 @@ const workerHttpHref = (() => {
     const fpath = fileURLToPath(s);
     const rel = path.relative(publicDir, fpath).split(path.sep).join("/");
     if (!rel.startsWith("..")) return new URL(rel, originUrl).href;
+    return new URL(`core/${path.basename(fpath)}`, originUrl).href;
   }
   return new URL(s, originUrl).href;
 })();

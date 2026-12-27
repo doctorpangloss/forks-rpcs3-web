@@ -652,7 +652,7 @@ namespace rsx
 		ar(in_begin_end);
 		ar(display_buffers, display_buffers_count, current_display_buffer);
 		ar(unsent_gcm_events, rsx::method_registers.current_draw_clause);
-		ar(isHLE, flip_status, debug_level, flip_handler, user_handler, vblank_handler, queue_handler);
+		ar(isHLE, flip_status, debug_level, flip_handler, user_handler, vblank_handler, second_v_handler, queue_handler);
 
 		u32 intr_thread_id = ar.is_writing() ? (intr_thread ? intr_thread->id : 0u) : 0u;
 		ar(intr_thread_id);
@@ -942,7 +942,23 @@ namespace rsx
 
 		if (isHLE)
 		{
-			if (auto ptr = vblank_handler)
+			const auto vblank_ptr = vblank_handler;
+			const auto second_v_ptr = second_v_handler;
+			if (vblank_ptr && second_v_ptr)
+			{
+				intr_thread->cmd_list
+				({
+					{ ppu_cmd::set_args, 1 }, u64{1},
+					{ ppu_cmd::lle_call, vblank_ptr },
+					{ ppu_cmd::set_args, 1 }, u64{1},
+					{ ppu_cmd::lle_call, second_v_ptr },
+					{ ppu_cmd::sleep, 0 }
+				});
+
+				intr_thread->cmd_notify.store(1);
+				intr_thread->cmd_notify.notify_one();
+			}
+			else if (auto ptr = vblank_ptr ? vblank_ptr : second_v_ptr)
 			{
 				intr_thread->cmd_list
 				({
