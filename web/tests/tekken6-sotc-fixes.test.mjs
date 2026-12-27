@@ -94,3 +94,11 @@ test("Burnout Paradise regression: cellGcmSetSecondVHandler stores handler and R
   assert.match(gcm, /rsx->second_v_handler\s*=\s*handler/, "cellGcmSetSecondVHandler must store handler on RSX thread");
   assert.match(rsx, /second_v_ptr\s*=\s*second_v_handler/, "RSXThread::post_vblank_event must dispatch second_v_handler");
 });
+
+test("Ridge Racer 7 regression: libfontFT/libfreetype/libfreetypeTT match libfont LLE policy (0)", () => {
+  const prx = readFileSync(new URL("../../rpcs3/Emu/Cell/lv2/sys_prx.cpp", import.meta.url), "utf8");
+  assert.match(prx, /\{\s*"libfont\.sprx",\s*0\s*\}/);
+  assert.match(prx, /\{\s*"libfontFT\.sprx",\s*0\s*\}/);
+  assert.match(prx, /\{\s*"libfreetype\.sprx",\s*0\s*\}/);
+  assert.match(prx, /\{\s*"libfreetypeTT\.sprx",\s*0\s*\}/);
+});
