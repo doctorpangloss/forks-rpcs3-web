@@ -279,12 +279,12 @@ private:
 		void else_() { op(0x05); }
 		void end() { op(0x0b); }
 		void ret() { op(0x0f); }
-		void i32_load(u32 offset) { op(0x28); uleb(2); uleb(offset); }
-		void i32_store(u32 offset) { op(0x36); uleb(2); uleb(offset); }
-		void i64_load(u32 offset) { op(0x29); uleb(3); uleb(offset); }
-		void i64_store(u32 offset) { op(0x37); uleb(3); uleb(offset); }
-		void v128_load(u32 offset) { simd(0); uleb(4); uleb(offset); }
-		void v128_store(u32 offset) { simd(11); uleb(4); uleb(offset); }
+		void i32_load(u64 offset) { op(0x28); uleb(2); uleb(offset); }
+		void i32_store(u64 offset) { op(0x36); uleb(2); uleb(offset); }
+		void i64_load(u64 offset) { op(0x29); uleb(3); uleb(offset); }
+		void i64_store(u64 offset) { op(0x37); uleb(3); uleb(offset); }
+		void v128_load(u64 offset) { simd(0); uleb(4); uleb(offset); }
+		void v128_store(u64 offset) { simd(11); uleb(4); uleb(offset); }
 		void v128_const(const u8* bytes16) { simd(12); bytes(bytes16, 16); }
 		void v128_const32(u32 a, u32 b, u32 c, u32 d);
 		void shuffle(const u8* lanes16) { simd(13); bytes(lanes16, 16); }

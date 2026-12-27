@@ -285,12 +285,20 @@ function rpcs3SpuHotSyncImpl() {
   if (placed >= count) return self.__rpcs3SpuHotMaxIndex >>> 0;
   const table = wasmExports["__indirect_function_table"];
   const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
-  const info = self.__rpcs3SpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 32n : 32));
+  const info = self.__rpcs3SpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 64n : 64));
   const infoArg = is64 ? BigInt(info) : (info >>> 0);
   let maxIndex = self.__rpcs3SpuHotMaxIndex >>> 0;
   for (; placed < count; placed++) {
     wasmExports["rpcs3_web_spu_hot_info"](placed, infoArg);
-    const [kind, index, pointer, size, elemBase, tableSize, memoryBase, importsTable] = new Uint32Array(wasmMemory.buffer, info, 8);
+    const words = new BigUint64Array(wasmMemory.buffer, info, 8);
+    const kind = Number(words[0]);
+    const index = Number(words[1]);
+    const pointer = Number(words[2]);
+    const size = Number(words[3]);
+    const elemBase = Number(words[4]);
+    const tableSize = Number(words[5]);
+    const memoryBase = Number(words[6]);
+    const importsTable = Number(words[7]);
     const bytes = new Uint8Array(wasmMemory.buffer, pointer, size).slice();
     const module = new WebAssembly.Module(bytes);
     const need = kind === 1 ? Math.max(index + 1, elemBase + tableSize) : index + 1;

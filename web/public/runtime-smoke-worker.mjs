@@ -67,6 +67,7 @@ let inputScheduleReady = false;
 let scheduledInputLastFrame = 0;
 let spuFallbackHistogram = false;
 let spuInterpFallback = false;
+let spuHotJitEnabled = false;
 let spuMlaaMode = "off";
 let ppuProfile = false;
 let diagnostics = false;
@@ -684,7 +685,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     const shardsCompiled = recomp?.shardsCompiled ?? 0;
     const spuCompiled = spuHotReport.compiled ?? 0;
     const spuLlvmEnabled = (spuHotReport?.llvm?.enabled ?? 0) > 0;
-    const allowSpuFallback = spuLlvmEnabled || spuInterpFallback;
+    const allowSpuFallback = spuLlvmEnabled || spuInterpFallback || spuHotJitEnabled;
     if (ppuInstructions || (!allowSpuFallback && (spuInstructions || spuCompiled)) || modulesCompiled || shardsCompiled) {
       throw new Error(`Strict AOT executed outside the prebuilt bundle (PPU interpreted=${ppuInstructions}, SPU interpreted=${spuInstructions}, runtime modules=${modulesCompiled}, runtime shards=${shardsCompiled}, runtime SPU blocks=${spuCompiled})`);
     }
@@ -1217,7 +1218,14 @@ scope.addEventListener("message", async (event) => {
     module.ccall("rpcs3_webgpu_set_capture_level", null, ["number"], [Number(event.data.packetCaptureLevel ?? 4)]);
     if (clockScale) module.ccall("rpcs3_web_set_clock_scale", null, ["number"], [clockScale]);
     // RPCS3's SPU decoder: static (interpreter only), asmjit (SPU->wasm recompiler), llvm (adds the LLVM tier)
-    const spuDecoder = event.data.spuDecoder === "llvm" ? "llvm" : strictAot ? "static" : (["static", "asmjit", "llvm"].includes(event.data.spuDecoder) ? event.data.spuDecoder : "asmjit");
+    const spuDecoder = event.data.spuDecoder === "llvm"
+      ? "llvm"
+      : event.data.spuDecoder === "asmjit"
+        ? "asmjit"
+        : event.data.spuDecoder === "static"
+          ? "static"
+          : (strictAot && event.data.spuInterpFallback !== true) ? "static" : "asmjit";
+    spuHotJitEnabled = spuDecoder === "asmjit" || spuDecoder === "llvm";
     module.ccall("rpcs3_web_set_spu_decoder", null, ["number"], [{ static: 0, asmjit: 1, llvm: 2 }[spuDecoder]]);
     // How much code one SPU program may cover: safe, mega or giga (RPCS3's own setting)
     const spuBlockSize = ["safe", "mega", "giga"].includes(event.data.spuBlockSize) ? event.data.spuBlockSize : "safe";
@@ -1476,10 +1484,13 @@ scope.addEventListener("message", async (event) => {
       // Reserve a dedicated 16384-slot SPU hot/LLVM region immediately above SPU AOT before PPU AOT
       // claims 575k slots, so SPU workers never grow their WebAssembly.Table across the PPU AOT span.
       const table = mainInstance?.exports?.__indirect_function_table;
-      if ((!strictAot || spuDecoder === "llvm") && table && module._rpcs3_web_spu_set_hot_table_base) {
+      if ((!strictAot || spuDecoder === "llvm" || spuDecoder === "asmjit") && table && module._rpcs3_web_spu_set_hot_table_base) {
         const spuHotBase = Math.max(Number(table.length), (spuAotTable.tableBase >>> 0) + (spuAotTable.tableSize >>> 0));
         const spuHotEnd = spuHotBase + 16384;
-        if (Number(table.length) < spuHotEnd) table.grow(spuHotEnd - Number(table.length));
+        if (Number(table.length) < spuHotEnd) {
+          const delta = spuHotEnd - Number(table.length);
+          try { table.grow(delta); } catch { table.grow(BigInt(delta)); }
+        }
         module.ccall("rpcs3_web_spu_set_hot_table_base", null, ["number"], [spuHotBase]);
       }
     }
@@ -1513,7 +1524,7 @@ scope.addEventListener("message", async (event) => {
       }
       persistentStrictAot = strictAot;
       strictAotFailure = false;
-      if (!strictAot || linkPrebuiltPrx) module.rpcs3InstallHotTable(ppuAotTable, spuAotTable);
+      if (!strictAot || linkPrebuiltPrx || spuDecoder === "asmjit" || spuDecoder === "llvm" || spuInterpFallback) module.rpcs3InstallHotTable(ppuAotTable, spuAotTable);
       // The binding map (one entry per patchpoint import) is not report material
       if (spuAotTable) spuAotTable = { ...spuAotTable, bindings: undefined };
       const ppuFailClosed = event.data.ppuFailClosed === true || ppuBackend === "aot";

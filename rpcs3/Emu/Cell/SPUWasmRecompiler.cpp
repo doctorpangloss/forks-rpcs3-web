@@ -244,8 +244,14 @@ void spu_wasm_recompiler::reverse16()
 void spu_wasm_recompiler::ls_load_reversed()
 {
 	// i32 LS address on the stack
+#ifdef __wasm64__
+	m_code.op(op_i64_extend_i32_u);
+	m_code.local_get(l_ls);
+	m_code.op(op_i64_add);
+#else
 	m_code.local_get(l_ls);
 	m_code.op(op_i32_add);
+#endif
 	m_code.v128_load(0);
 	reverse16();
 }
@@ -253,8 +259,14 @@ void spu_wasm_recompiler::ls_load_reversed()
 void spu_wasm_recompiler::ls_store_reversed(u32 reg)
 {
 	// i32 LS address on the stack
+#ifdef __wasm64__
+	m_code.op(op_i64_extend_i32_u);
+	m_code.local_get(l_ls);
+	m_code.op(op_i64_add);
+#else
 	m_code.local_get(l_ls);
 	m_code.op(op_i32_add);
+#endif
 	gpr_load(reg);
 	reverse16();
 	m_code.v128_store(0);
@@ -441,9 +453,18 @@ bool spu_wasm_recompiler::build(const spu_program& func)
 	c.local_tee(l_pc);
 	c.i32c(static_cast<s32>(m_lower) - static_cast<s32>(entry));
 	c.op(op_i32_add);
+#ifdef __wasm64__
+	c.op(op_i64_extend_i32_u);
+	c.local_get(l_ls);
+	c.op(op_i64_add);
+	c.local_set(l_i64); // host address of the program's first word
+	constexpr u32 l_verify_base = l_i64;
+#else
 	c.local_get(l_ls);
 	c.op(op_i32_add);
 	c.local_set(l_t0); // host address of the program's first word
+	constexpr u32 l_verify_base = l_t0;
+#endif
 	c.block_void();    // $verify_ok
 	c.block_void();    // $verify_fail
 	for (u32 i = 0; i < words;)
@@ -451,7 +472,7 @@ bool spu_wasm_recompiler::build(const spu_program& func)
 		// four consecutive non-hole words compare as one v128
 		if (i + 4 <= words && func.data[i] && func.data[i + 1] && func.data[i + 2] && func.data[i + 3])
 		{
-			c.local_get(l_t0);
+			c.local_get(l_verify_base);
 			c.v128_load(i * 4);
 			c.v128_const32(func.data[i], func.data[i + 1], func.data[i + 2], func.data[i + 3]);
 			c.simd(simd_i32x4_ne);
@@ -462,7 +483,7 @@ bool spu_wasm_recompiler::build(const spu_program& func)
 		}
 		if (func.data[i])
 		{
-			c.local_get(l_t0);
+			c.local_get(l_verify_base);
 			c.i32_load(i * 4);
 			c.i32c(static_cast<s32>(func.data[i]));
 			c.op(op_i32_ne);
@@ -574,8 +595,9 @@ bool spu_wasm_recompiler::build(const spu_program& func)
 		m.uleb(payload.b.size());
 		m.bytes(payload.b.data(), payload.b.size());
 	};
-	// types: 0 (i32,i32,i64)->() 1 (i32)->() 2 (i32)->i32 3 (i32,i32)->i32 4 (i32,i32,i32)->() 5 (i32,i32)->() 6 ()->i64
+	// types: 0 (ptr,ptr,i64)->() 1 (ptr)->() 2 (ptr)->i32 3 (ptr,i32)->i32 4 (ptr,i32,i32)->() 5 (ptr,i32)->() 6 ()->i64
 	{
+		constexpr u8 t_ptr = sizeof(void*) == 8 ? 0x7e : 0x7f;
 		code t;
 		t.uleb(7);
 		auto ft = [&](std::initializer_list<u8> params, std::initializer_list<u8> results)
@@ -586,12 +608,12 @@ bool spu_wasm_recompiler::build(const spu_program& func)
 			t.uleb(results.size());
 			for (u8 r : results) t.emit8(r);
 		};
-		ft({ 0x7f, 0x7f, 0x7e }, {});
-		ft({ 0x7f }, {});
-		ft({ 0x7f }, { 0x7f });
-		ft({ 0x7f, 0x7f }, { 0x7f });
-		ft({ 0x7f, 0x7f, 0x7f }, {});
-		ft({ 0x7f, 0x7f }, {});
+		ft({ t_ptr, t_ptr, 0x7e }, {});
+		ft({ t_ptr }, {});
+		ft({ t_ptr }, { 0x7f });
+		ft({ t_ptr, 0x7f }, { 0x7f });
+		ft({ t_ptr, 0x7f, 0x7f }, {});
+		ft({ t_ptr, 0x7f }, {});
 		ft({}, { 0x7e });
 		section(1, t);
 	}
@@ -614,7 +636,11 @@ bool spu_wasm_recompiler::build(const spu_program& func)
 		}
 		im.uleb(3); im.bytes("env", 3);
 		im.uleb(6); im.bytes("memory", 6);
+#ifdef __wasm64__
+		im.emit8(0x02); im.emit8(0x07); im.uleb(0); im.uleb(98304); // memory64 + shared, up to 6 GiB
+#else
 		im.emit8(0x02); im.emit8(0x03); im.uleb(0); im.uleb(65536); // shared, any size up to 4 GiB
+#endif
 		section(2, im);
 	}
 	{
@@ -1950,14 +1976,22 @@ void spu_wasm_recompiler::FCMGT(spu_opcode_t op)
 // Reciprocal estimates through RPCS3's lookup tables (the tables live in this module's memory)
 void spu_wasm_recompiler::FREST(spu_opcode_t op)
 {
-	const u32 fraction_lut = static_cast<u32>(reinterpret_cast<uptr>(spu_frest_fraction_lut));
-	const u32 exponent_lut = static_cast<u32>(reinterpret_cast<uptr>(spu_frest_exponent_lut));
+	const u64 fraction_lut = static_cast<u64>(reinterpret_cast<uptr>(spu_frest_fraction_lut));
+	const u64 exponent_lut = static_cast<u64>(reinterpret_cast<uptr>(spu_frest_exponent_lut));
 	gpr_load(op.ra); m_code.local_set(l_v0);
 	per_lane32([&](u32 lane)
 	{
 		m_code.local_get(l_v0); m_code.simd(simd_i32x4_extract_lane); m_code.emit8(lane); m_code.local_set(l_t0);
-		m_code.local_get(l_t0); m_code.i32c(18); m_code.op(op_i32_shr_u); m_code.i32c(0x1f); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl); m_code.i32_load(fraction_lut);
-		m_code.local_get(l_t0); m_code.i32c(23); m_code.op(op_i32_shr_u); m_code.i32c(0xff); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl); m_code.i32_load(exponent_lut);
+		m_code.local_get(l_t0); m_code.i32c(18); m_code.op(op_i32_shr_u); m_code.i32c(0x1f); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl);
+#ifdef __wasm64__
+		m_code.op(op_i64_extend_i32_u);
+#endif
+		m_code.i32_load(fraction_lut);
+		m_code.local_get(l_t0); m_code.i32c(23); m_code.op(op_i32_shr_u); m_code.i32c(0xff); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl);
+#ifdef __wasm64__
+		m_code.op(op_i64_extend_i32_u);
+#endif
+		m_code.i32_load(exponent_lut);
 		m_code.op(op_i32_or);
 		m_code.local_get(l_t0); m_code.i32c(static_cast<s32>(0x80000000)); m_code.op(op_i32_and);
 		m_code.op(op_i32_or);
@@ -1967,14 +2001,22 @@ void spu_wasm_recompiler::FREST(spu_opcode_t op)
 
 void spu_wasm_recompiler::FRSQEST(spu_opcode_t op)
 {
-	const u32 fraction_lut = static_cast<u32>(reinterpret_cast<uptr>(spu_frsqest_fraction_lut));
-	const u32 exponent_lut = static_cast<u32>(reinterpret_cast<uptr>(spu_frsqest_exponent_lut));
+	const u64 fraction_lut = static_cast<u64>(reinterpret_cast<uptr>(spu_frsqest_fraction_lut));
+	const u64 exponent_lut = static_cast<u64>(reinterpret_cast<uptr>(spu_frsqest_exponent_lut));
 	gpr_load(op.ra); m_code.local_set(l_v0);
 	per_lane32([&](u32 lane)
 	{
 		m_code.local_get(l_v0); m_code.simd(simd_i32x4_extract_lane); m_code.emit8(lane); m_code.local_set(l_t0);
-		m_code.local_get(l_t0); m_code.i32c(18); m_code.op(op_i32_shr_u); m_code.i32c(0x3f); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl); m_code.i32_load(fraction_lut);
-		m_code.local_get(l_t0); m_code.i32c(23); m_code.op(op_i32_shr_u); m_code.i32c(0xff); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl); m_code.i32_load(exponent_lut);
+		m_code.local_get(l_t0); m_code.i32c(18); m_code.op(op_i32_shr_u); m_code.i32c(0x3f); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl);
+#ifdef __wasm64__
+		m_code.op(op_i64_extend_i32_u);
+#endif
+		m_code.i32_load(fraction_lut);
+		m_code.local_get(l_t0); m_code.i32c(23); m_code.op(op_i32_shr_u); m_code.i32c(0xff); m_code.op(op_i32_and); m_code.i32c(2); m_code.op(op_i32_shl);
+#ifdef __wasm64__
+		m_code.op(op_i64_extend_i32_u);
+#endif
+		m_code.i32_load(exponent_lut);
 		m_code.op(op_i32_or);
 	});
 	gpr_store(op.rt);
@@ -2178,7 +2220,7 @@ namespace
 		u32 kind = 0;
 		u32 elem_base = 0;
 		u32 table_size = 0;
-		u32 memory_base = 0;
+		u64 memory_base = 0;
 		u32 imports_table = 0;
 	};
 
@@ -2430,12 +2472,12 @@ extern bool spu_web_llvm_compile_remote(const be_t<u32>* ls, u32 entry, u32 fast
 extern u32 spu_web_llvm_register(const u8* bytes, u32 size, u32 entry, u32 memory_size, u32 memory_align, u32 table_size, u32 imports_table, u32 fast_index)
 {
 	std::vector<u8> module(bytes, bytes + size);
-	u32 memory_base = 0;
+	u64 memory_base = 0;
 	if (memory_size)
 	{
 		const u32 align = std::max<u32>(16, 1u << std::min<u32>(memory_align, 16)); // dylink.0 carries log2
 		const auto allocation = reinterpret_cast<uptr>(std::malloc(memory_size + align));
-		memory_base = static_cast<u32>((allocation + align - 1) & ~uptr{align - 1});
+		memory_base = static_cast<u64>((allocation + align - 1) & ~uptr{align - 1});
 		std::memset(reinterpret_cast<void*>(static_cast<uptr>(memory_base)), 0, memory_size);
 	}
 	u32 index;
@@ -2456,8 +2498,8 @@ extern u32 spu_web_llvm_register(const u8* bytes, u32 size, u32 entry, u32 memor
 	return index;
 }
 
-// Eight words for the per-worker placement (rpcs3_web_pre.js): kind, index, bytes, size, elem base, table size, memory base, imports table
-extern void spu_web_hot_info(u32 i, u32* out)
+// Eight 64-bit words for the per-worker placement (rpcs3_web_pre.js): kind, index, bytes, size, elem base, table size, memory base, imports table
+extern void spu_web_hot_info(u32 i, u64* out)
 {
 	std::lock_guard lock(g_spu_web_hot_mutex);
 	if (i >= g_spu_web_hot_entries.size())
@@ -2468,7 +2510,7 @@ extern void spu_web_hot_info(u32 i, u32* out)
 	const auto& e = g_spu_web_hot_entries[i];
 	out[0] = e.kind;
 	out[1] = e.index;
-	out[2] = static_cast<u32>(reinterpret_cast<uptr>(e.bytes.data()));
+	out[2] = static_cast<u64>(reinterpret_cast<uptr>(e.bytes.data()));
 	out[3] = ::size32(e.bytes);
 	out[4] = e.elem_base;
 	out[5] = e.table_size;

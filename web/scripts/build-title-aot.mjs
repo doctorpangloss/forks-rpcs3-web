@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileSpuBlockToWgsl, compileSpuRegionToWgsl, packSpuWgslRegisters, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
+import { encodeSpuMissesBinary, scanPathsForSpu } from "./scan-disc-spu.mjs";
 
 const args = process.argv.slice(2);
 const option = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -23,6 +24,7 @@ const ppuOnly = args.includes("--ppu-only");
 const adoptExistingPpu = args.includes("--adopt-existing-ppu");
 const spuChain = args.includes("--spu-chain");
 const spuStaticLib = args.includes("--spu-static-lib");
+const scanSpu = args.includes("--scan-spu");
 const memory64 = args.includes("--memory64") || process.env.RPCS3_WASM64 === "1";
 // ps3recomp picks its IR target triple from this variable; the bundler and the
 // lift cache below key on the same mode so wasm32 and wasm64 lifts never mix.
@@ -661,6 +663,16 @@ function buildTitle(scratch) {
       // programs only when the live LS matches the capture's signature.
       buildSpuImage(overlay, entries, label, Boolean(raw));
     }
+  }
+  if (!ppuOnly && scanSpu) {
+    const scanInputs = [discRoot, ...(gameDataArg ? [resolve(gameDataArg)] : [])].filter(Boolean);
+    const { filesScanned, programs } = scanPathsForSpu(scanInputs, { scanZlib: true, scanAbiShapes: false });
+    if (programs.length) {
+      const scannedPath = join(scratch, "scanned-disc-spu.bin");
+      writeFileSync(scannedPath, encodeSpuMissesBinary(programs));
+      spuMissPaths.push(scannedPath);
+    }
+    console.error(`[title AOT] static SPU scan checked ${filesScanned} file(s), discovered ${programs.length} embedded/archive SPU program(s)`);
   }
   for (const missPath of ppuOnly ? [] : spuMissPaths) {
     const missBuf = readFileSync(resolve(missPath));

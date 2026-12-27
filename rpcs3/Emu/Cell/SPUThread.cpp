@@ -4795,8 +4795,9 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 				{
 
 				stats.fallbacks.raw()++;
+				const bool allow_hot_jit = !strict_aot || g_spu_web_allow_interp_fallback.load();
 				const u32 old_epoch = g_spu_web_aot_list_epoch.load();
-				if (!strict_aot && spu_web_try_compile(spu) && g_spu_web_aot_list_epoch.load() != old_epoch)
+				if (allow_hot_jit && spu_web_try_compile(spu) && g_spu_web_aot_list_epoch.load() != old_epoch)
 				{
 					continue;
 				}
@@ -4815,7 +4816,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 				// and re-dispatch straight into compiled Wasm without interpreting.
 				auto& visits = g_spu_web_fallback_unlisted[(spu.pc & 0x3fffc) / 4];
 
-				if (!strict_aot && visits.load() < g_spu_web_hot_threshold) [[unlikely]]
+				const bool allow_hot_jit = !strict_aot || g_spu_web_allow_interp_fallback.load();
+				if (allow_hot_jit && visits.load() < g_spu_web_hot_threshold) [[unlikely]]
 				{
 					if (++visits == g_spu_web_hot_threshold.load())
 					{
