@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { compileSpuBlockToWgsl, compileSpuRegionToWgsl, packSpuWgslRegisters, spuWgslDirectTargets, spuWgslEntryPrefixLength } from "../public/rpcs3-spu-wgsl.mjs";
-import { encodeSpuMissesBinary, scanPathsForSpu } from "./scan-disc-spu.mjs";
+import { discoverSpuLsEntries, encodeSpuMissesBinary, scanPathsForSpu } from "./scan-disc-spu.mjs";
 
 const args = process.argv.slice(2);
 const option = (name) => args.find((arg) => arg.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -340,6 +340,7 @@ function buildTitle(scratch) {
       mkdirSync(programs, { recursive: true });
       run(compiler, ["spu-ir", image, "-o", programs, ...entries.flatMap(pc => ["--entry", String(pc)]),
         mode, "--entry-catalog", entryCatalog,
+        ...(entries.length > 1 ? ["--allow-uncompiled-entries"] : []),
         ...(collectSpuPrograms ? ["--program-catalog", programCatalog] : []),
         ...(relocatable ? ["--overlay-catalog", overlayCatalog] : [])], label);
     }
@@ -606,6 +607,14 @@ function buildTitle(scratch) {
           // SPURS policy modules return to the kernel exit/select-workload vectors via indirect branches.
           if (entryPc === 0x818) entries.push(0x808, 0x290);
           else if (entryPc === 0x848) entries.push(0x838, 0x290);
+        } else if (kind !== "firmware") {
+          const discovered = discoverSpuLsEntries(readFileSync(join(imageDir, name)), entryPc);
+          for (const pc of discovered) {
+            if (!entries.includes(pc)) entries.push(pc);
+          }
+          if (discovered.length > 1) {
+            console.error(`[title AOT] discovered ${discovered.length} static SPU entry point(s) in ${label}/${name} (primary 0x${entryPc.toString(16)})`);
+          }
         }
         buildSpuImage(join(imageDir, name), entries, `${label}/${name}`, kind !== "firmware");
       }

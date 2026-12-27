@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { deflateSync } from "node:zlib";
 import {
+  discoverSpuLsEntries,
   encodeSpuMissesBinary,
   parsePsarcEntries,
   parseSpuElf,
@@ -182,4 +183,38 @@ test("encodeSpuMissesBinary emits RPCS3 SPU-cache format compatible with build-t
   assert.equal(bin.length, 8 + 16);
   assert.equal(bin.readUInt32BE(0), 4); // 4 words
   assert.equal(bin.readUInt32BE(4), 0x3000); // loadAddr
+});
+
+test("discoverSpuLsEntries finds indirect SPU entries via prologues, ila targets, post-return alignment, and pointer tables", () => {
+  const ls = Buffer.alloc(0x40000);
+  // Primary entry at 0x3000: ila $3, 0x3040; nop; bi $lr
+  const ila0x3040 = (0x21 << 25) | (0x3040 << 7) | 3;
+  ls.writeUInt32BE(ila0x3040 >>> 0, 0x3000);
+  ls.writeUInt32BE(0x40200000, 0x3004); // nop
+  ls.writeUInt32BE(0x35000000, 0x3008); // bi $lr
+  ls.writeUInt32BE(0x00200000, 0x300c); // lnop
+
+  // Post-return aligned unreachable function at 0x3010
+  ls.writeUInt32BE(0x24000401, 0x3010); // stqd $lr, 16($sp)
+  ls.writeUInt32BE(0x1cffc081, 0x3014); // ai $sp, $sp, -16
+  ls.writeUInt32BE(0x35000000, 0x3018); // bi $lr
+
+  // Indirect ila target at 0x3040
+  ls.writeUInt32BE(0x40200000, 0x3040);
+  ls.writeUInt32BE(0x35000000, 0x3044);
+
+  // Vtable/dispatch pointer table at 0x3100 pointing to 0x3060 and 0x3080
+  ls.writeUInt32BE(0x40200000, 0x3060);
+  ls.writeUInt32BE(0x35000000, 0x3064);
+  ls.writeUInt32BE(0x40200000, 0x3080);
+  ls.writeUInt32BE(0x35000000, 0x3084);
+  ls.writeUInt32BE(0x3060, 0x3100);
+  ls.writeUInt32BE(0x3080, 0x3104);
+
+  const entries = discoverSpuLsEntries(ls, 0x3000);
+  assert.ok(entries.includes(0x3000), "includes primary entry");
+  assert.ok(entries.includes(0x3010), "includes post-return + prologue entry");
+  assert.ok(entries.includes(0x3040), "includes ila indirect target");
+  assert.ok(entries.includes(0x3060), "includes pointer table entry 0");
+  assert.ok(entries.includes(0x3080), "includes pointer table entry 1");
 });

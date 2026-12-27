@@ -77,12 +77,13 @@ export function parseSpuElf(buf, offset = 0, source = "unknown") {
     if (pType !== PT_LOAD) continue;
     const pOffset = buf.readUInt32BE(ph + 4);
     const pVaddr = buf.readUInt32BE(ph + 8);
+    const pPaddr = buf.readUInt32BE(ph + 12);
     const pFilesz = buf.readUInt32BE(ph + 16);
     const pMemsz = buf.readUInt32BE(ph + 20);
     if (pFilesz === 0) continue;
     if (pVaddr >= SPU_LS_SIZE || pVaddr + Math.max(pFilesz, pMemsz) > SPU_LS_SIZE) return null;
     if (offset + pOffset + pFilesz > buf.length) return null;
-    segments.push({ pOffset, pVaddr, pFilesz, pMemsz });
+    segments.push({ pOffset, pVaddr, pPaddr, pFilesz, pMemsz });
     if (pVaddr < minVaddr) minVaddr = pVaddr;
     if (pVaddr + pFilesz > maxVaddr) maxVaddr = pVaddr + pFilesz;
     if (pOffset + pFilesz > maxFileEnd) maxFileEnd = pOffset + pFilesz;
@@ -106,6 +107,8 @@ export function parseSpuElf(buf, offset = 0, source = "unknown") {
     loadAddr,
     entry: eEntry,
     size: payload.length,
+    segmentCount: segments.length,
+    segments: segments.map((s) => ({ pOffset: s.pOffset, pVaddr: s.pVaddr, pPaddr: s.pPaddr, pFilesz: s.pFilesz, pMemsz: s.pMemsz })),
     sha256,
     payload,
   };
@@ -344,6 +347,106 @@ export function scanSpuAbiCodeShapes(buf, source = "unknown", defaultLoadAddr = 
 }
 
 /**
+ * Discover indirect / unreachable SPU function & jump-table entry PCs inside a 256 KiB
+ * Local Store (.ls) image using four static heuristics:
+ *   1. SPU ABI prologues (`stqd $lr, 16($sp)`, `stqd $sp, -N($sp)`, `ai $sp, $sp, -N`).
+ *   2. `ila $rt, imm18` (7-bit opcode 0x21) immediate code-address loads (function pointers & switch tables).
+ *   3. Post-return (`bi $lr` / `stop`) aligned function boundaries after `nop`/`lnop`/zero padding.
+ *   4. 32-bit big-endian code pointers in `.rodata`/`.data` pointing into the code region.
+ *
+ * Returns a sorted, deduplicated array of 4-byte aligned entry PCs in [0, 0x40000).
+ */
+export function discoverSpuLsEntries(lsBuf, primaryEntry = 0, options = {}) {
+  const { maxEntries = 2048 } = options;
+  const len = Math.min(lsBuf.length, SPU_LS_SIZE) & ~3;
+  const entries = new Set();
+  if (primaryEntry >= 0 && primaryEntry < len && (primaryEntry & 3) === 0 && lsBuf.readUInt32BE(primaryEntry) !== 0) {
+    entries.add(primaryEntry);
+  }
+
+  // Estimate code region bounds from non-zero words + `bi $lr` / prologue density
+  let codeStart = primaryEntry > 0 ? Math.min(primaryEntry, 0x3000) : 0;
+  let codeEnd = 0;
+  for (let pc = 0; pc < len; pc += 4) {
+    const w = lsBuf.readUInt32BE(pc);
+    if (w === SPU_BI_LR || w === SPU_STQD_LR_16_SP) {
+      if (pc < codeStart || codeStart === 0) codeStart = Math.min(codeStart || pc, pc);
+      if (pc + 4 > codeEnd) codeEnd = pc + 4;
+    }
+  }
+  // Expand codeEnd slightly to include trailing epilogue/branch after last bi $lr
+  codeEnd = Math.min(len, Math.max(codeEnd + 0x200, primaryEntry + 0x100));
+  if (codeStart > 0x100) codeStart = Math.max(0, (codeStart - 0x100) & ~15);
+
+  const isPlausibleCode = (pc) => {
+    if (pc < codeStart || pc >= codeEnd || (pc & 3) !== 0) return false;
+    const w = lsBuf.readUInt32BE(pc);
+    return w !== 0 && w !== 0xffffffff;
+  };
+
+  // Pass 1: SPU ABI prologues + `ila $rt, imm18` code targets + post-return aligned starts
+  let sawReturn = false;
+  for (let pc = codeStart; pc < codeEnd; pc += 4) {
+    const w = lsBuf.readUInt32BE(pc);
+    if (w === 0 || w === SPU_NOP || w === SPU_LNOP) continue;
+
+    // 1a. Post-`bi $lr` aligned function entry
+    if (sawReturn && (pc & 7) === 0) {
+      entries.add(pc);
+      sawReturn = false;
+    }
+    if (w === SPU_BI_LR) {
+      sawReturn = true;
+      continue;
+    }
+    sawReturn = false;
+
+    // 1b. Standard SPU ABI prologue: `stqd $lr, 16($sp)` or `ai $sp, $sp, -N`
+    const isStqdLr = w === SPU_STQD_LR_16_SP;
+    const isAiSpNeg = (w >>> 24) === 0x1c && ((w >>> 7) & 0x7f) === 1 && (w & 0x7f) === 1 && ((w >>> 14) & 0x200) !== 0;
+    if (isStqdLr || isAiSpNeg) {
+      // Back up up to 2 instructions if the preceding aligned slot is non-branch prologue setup
+      entries.add(pc);
+      if ((pc & 15) === 4 && pc >= codeStart + 4 && isPlausibleCode(pc - 4)) entries.add(pc - 4);
+      if ((pc & 15) === 8 && pc >= codeStart + 8 && isPlausibleCode(pc - 8)) entries.add(pc - 8);
+    }
+
+    // 1c. `ila $rt, imm18` (7-bit opcode 0x21 -> top 7 bits === 0x21)
+    if ((w >>> 25) === 0x21) {
+      const target = (w >>> 7) & 0x3ffff;
+      if ((target & 3) === 0 && target >= codeStart && target < codeEnd && isPlausibleCode(target)) {
+        entries.add(target);
+      }
+    }
+  }
+
+  // Pass 2: 32-bit big-endian code pointers in data/rodata (vtable / SPURS dispatch / switch tables)
+  // Require at least 2 consecutive valid code pointers to avoid scalar integer false positives.
+  let runStart = -1;
+  let runTargets = [];
+  const flushRun = () => {
+    if (runTargets.length >= 2) {
+      for (const t of runTargets) entries.add(t);
+    }
+    runStart = -1;
+    runTargets = [];
+  };
+  for (let pc = 0; pc < len; pc += 4) {
+    const val = lsBuf.readUInt32BE(pc);
+    if ((val & 3) === 0 && val >= codeStart && val < codeEnd && isPlausibleCode(val)) {
+      if (runStart < 0) runStart = pc;
+      runTargets.push(val);
+    } else {
+      flushRun();
+    }
+  }
+  flushRun();
+
+  const sorted = [...entries].sort((a, b) => a - b);
+  return sorted.length > maxEntries ? sorted.slice(0, maxEntries) : sorted;
+}
+
+/**
  * Scan a buffer with all detectors (PSARC unpacking, EM_SPU ELFs, zlib EM_SPU ELFs,
  * and optional raw SPU ABI code shapes).
  */
@@ -452,6 +555,17 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
     console.error("usage: scan-disc-spu.mjs <file-or-dir...> [--out-misses=PATH] [--report=PATH] [--json] [--abi-shapes] [--no-zlib]");
     process.exit(2);
   }
+  if (args.includes("--print-ls-entries")) {
+    const out = [];
+    for (const p of inputs) {
+      if (!existsSync(p) || !statSync(p).isFile()) continue;
+      const m = /_pc_([a-f0-9]{5})\.ls$/i.exec(p);
+      const primary = m ? Number.parseInt(m[1], 16) : 0;
+      for (const pc of discoverSpuLsEntries(readFileSync(p), primary)) out.push("--entry", String(pc));
+    }
+    console.log(out.join(" "));
+    process.exit(0);
+  }
   const { filesScanned, programs } = scanPathsForSpu(inputs, {
     scanZlib: !args.includes("--no-zlib"),
     scanAbiShapes: args.includes("--abi-shapes"),
@@ -464,6 +578,14 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
   if (verifyMisses) {
     const missBuf = readFileSync(resolve(verifyMisses));
     const inputBufs = inputs.filter((p) => existsSync(p) && statSync(p).isFile()).map((p) => ({ name: p, buf: readFileSync(p) }));
+    const lsEntrySets = inputBufs
+      .filter(({ name }) => name.endsWith(".ls"))
+      .map(({ name, buf }) => {
+        const m = /_pc_([a-f0-9]{5})\.ls$/i.exec(name);
+        const primary = m ? Number.parseInt(m[1], 16) : 0;
+        const found = discoverSpuLsEntries(buf, primary);
+        return { name, buf, entries: new Set(found), count: found.length };
+      });
     const entries = [];
     for (let off = 0; off + 8 <= missBuf.length;) {
       const words = missBuf.readUInt32BE(off) & 0xffff;
@@ -474,11 +596,16 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       off += 8 + byteLen;
     }
     let matchedDiscovered = 0;
+    let matchedLsEntryPc = 0;
+    let sameAddrInLs = 0;
+    let relocatedInLs = 0;
     let foundInRawInput = 0;
     let totalBytes = 0;
     let foundBytes = 0;
     let discoveredBytes = 0;
+    let lsEntryBytes = 0;
     const sampleUnmatched = [];
+    const sampleRelocated = [];
     for (const e of entries) {
       totalBytes += e.byteLen;
       const needle = e.payload.subarray(0, Math.min(32, e.payload.length));
@@ -486,6 +613,28 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       if (inDiscovered) {
         matchedDiscovered++;
         discoveredBytes += e.byteLen;
+      }
+      let matchedSameAddr = false;
+      let matchedRelocAddr = -1;
+      for (const s of lsEntrySets) {
+        if (e.addr + needle.length <= s.buf.length && s.buf.subarray(e.addr, e.addr + needle.length).equals(needle)) {
+          matchedSameAddr = true;
+          break;
+        }
+        const idx = s.buf.indexOf(needle);
+        if (idx >= 0) matchedRelocAddr = idx;
+      }
+      if (matchedSameAddr) sameAddrInLs++;
+      else if (matchedRelocAddr >= 0) {
+        relocatedInLs++;
+        if (sampleRelocated.length < 6) {
+          sampleRelocated.push({ missAddr: "0x" + e.addr.toString(16), elfLsAddr: "0x" + matchedRelocAddr.toString(16), delta: "0x" + ((e.addr - matchedRelocAddr) >>> 0).toString(16), bytes: e.byteLen });
+        }
+      }
+      const inLsEntry = lsEntrySets.some((s) => s.entries.has(e.addr) && s.buf.subarray(e.addr, e.addr + needle.length).equals(needle));
+      if (inLsEntry) {
+        matchedLsEntryPc++;
+        lsEntryBytes += e.byteLen;
       }
       let rawOffset = -1;
       for (const inp of inputBufs) {
@@ -496,7 +645,7 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
         foundInRawInput++;
         foundBytes += e.byteLen;
       }
-      if (!inDiscovered && sampleUnmatched.length < 10) {
+      if (!inDiscovered && !inLsEntry && sampleUnmatched.length < 10) {
         const w = [];
         for (let i = 0; i < Math.min(4, e.payload.length >>> 2); i++) w.push("0x" + e.payload.readUInt32BE(i * 4).toString(16).padStart(8, "0"));
         sampleUnmatched.push({ addr: "0x" + e.addr.toString(16), bytes: e.byteLen, rawOffset: rawOffset >= 0 ? "0x" + rawOffset.toString(16) : null, firstWords: w });
@@ -510,6 +659,12 @@ if (process.argv[1] && resolve(process.argv[1]) === resolve(fileURLToPath(import
       foundBytes,
       matchedDiscovered,
       discoveredBytes,
+      lsImagesChecked: lsEntrySets.map((s) => ({ name: basename(s.name), discoveredEntryCount: s.count })),
+      sameAddrInLs,
+      relocatedInLs,
+      matchedLsEntryPc,
+      lsEntryBytes,
+      sampleRelocated,
       sampleUnmatched,
     }, null, 2));
   }
