@@ -2,6 +2,7 @@
 
 > **Living engineering document** — updated continuously as we diagnose games, improve static/dynamic SPU AOT, and fix HLE/LLE and RSX WebGPU bugs.
 > Targets: **`wasm64` + WebGPU + JSPI** (Chrome & Desktop Dawn parity), plus **Asyncify + `SPUWasmRecompiler`** for stock iOS `WKWebView` / Mobile Safari.
+> **Per-game profiling & optimization dossiers**: see [docs/games/README.md](./games/README.md).
 
 ---
 

@@ -268,7 +268,7 @@ private:
 	WGPURenderPipeline get_blit_pipeline(WGPUTextureFormat format, bool depth);
 
 	// Resolves a fragment texture: a surface of the store (whole match), else an upload
-	sampled_texture resolve_texture(const rsx::fragment_texture& texture, u32 slot, bool* out_aliased = nullptr);
+	sampled_texture resolve_texture(const rsx::fragment_texture& texture, u32 slot, bool* out_aliased = nullptr, bool check_rtt_alias = true);
 	gpu_texture* upload_texture(const rsx::fragment_texture& texture, const rsx::webgpu::texture_packet_record& record, u32 address, u32 size);
 	// texture_cache::upload_texture surface path (check_framebuffer_resource): a texture over a row of a colour surface
 	bool alias_surface_texture(const rsx::webgpu::texture_packet_record& record, u32 address, u32 gcm_format, sampled_texture& result);
@@ -306,7 +306,9 @@ private:
 		sampled_texture resolved{};
 		bool overlaps_rtt = true;
 	};
-	std::array<slot_texture_cache_entry, 16> m_slot_texture_cache{};
+	static constexpr usz slot_texture_cache_ways = 8;
+	std::array<std::array<slot_texture_cache_entry, slot_texture_cache_ways>, 16> m_slot_texture_cache{};
+	std::array<u8, 16> m_slot_texture_cache_cursor{};
 
 	rsx::vertex_input_layout m_vertex_layout;
 	areau m_scissor{};

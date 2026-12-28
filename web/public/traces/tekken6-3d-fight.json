@@ -1,0 +1,151 @@
+{
+  "schema": 1,
+  "target": "/opfs/games/tekken6.iso",
+  "entries": [
+    {
+      "frame": 1479,
+      "digital1": 8,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 1483,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2071,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2081,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2386,
+      "digital1": 64,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2393,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2772,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2785,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3210,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3222,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5531,
+      "digital1": 8,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5543,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5547,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5559,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 5988,
+      "digital1": 0,
+      "digital2": 32,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 6000,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    }
+  ],
+  "flipCounter": 6517
+}

@@ -1,0 +1,115 @@
+{
+  "schema": 1,
+  "target": "/opfs/games/tekken6.iso",
+  "entries": [
+    {
+      "frame": 1826,
+      "digital1": 8,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 1837,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2703,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2714,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2714,
+      "digital1": 64,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2718,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2720,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2731,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2732,
+      "digital1": 16,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2737,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3181,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3193,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    }
+  ],
+  "flipCounter": 6734
+}

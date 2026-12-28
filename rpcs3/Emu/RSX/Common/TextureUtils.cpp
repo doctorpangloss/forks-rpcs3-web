@@ -33,7 +33,7 @@ namespace utils
 namespace
 {
 
-#if !defined(__APPLE__) || !defined(ARCH_X64)
+#if (!defined(__APPLE__) || !defined(ARCH_X64)) && !defined(__EMSCRIPTEN__)
 u16 convert_rgb655_to_rgb565(const u16 bits)
 {
 	// g6 = g5
@@ -951,7 +951,7 @@ namespace rsx
 			break;
 		}
 
-#if !defined(__APPLE__) || !defined(ARCH_X64)
+#if (!defined(__APPLE__) || !defined(ARCH_X64)) && !defined(__EMSCRIPTEN__)
 		case CELL_GCM_TEXTURE_R6G5B5:
 		{
 			if (is_swizzled)

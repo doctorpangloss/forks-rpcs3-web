@@ -249,7 +249,15 @@ struct BlitOut { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 		{
 		case CELL_GCM_TEXTURE_B8: return WGPUTextureFormat_R8Unorm;
 		case CELL_GCM_TEXTURE_A8R8G8B8:
-		case CELL_GCM_TEXTURE_D8R8G8B8: return WGPUTextureFormat_BGRA8Unorm;
+		case CELL_GCM_TEXTURE_D8R8G8B8:
+		case CELL_GCM_TEXTURE_R5G6B5:
+		case CELL_GCM_TEXTURE_A1R5G5B5:
+		case CELL_GCM_TEXTURE_D1R5G5B5:
+		case CELL_GCM_TEXTURE_A4R4G4B4:
+		case CELL_GCM_TEXTURE_R5G5B5A1:
+		case CELL_GCM_TEXTURE_R6G5B5:
+		case CELL_GCM_TEXTURE_COMPRESSED_B8R8_G8R8:
+		case CELL_GCM_TEXTURE_COMPRESSED_R8B8_R8G8: return WGPUTextureFormat_BGRA8Unorm;
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT1: return WGPUTextureFormat_BC1RGBAUnorm;
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT23: return WGPUTextureFormat_BC2RGBAUnorm;
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT45: return WGPUTextureFormat_BC3RGBAUnorm;
@@ -275,7 +283,8 @@ struct BlitOut { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 		case CELL_GCM_TEXTURE_X16: return { 'r', '1', 'r', '1' };
 		case CELL_GCM_TEXTURE_X32_FLOAT: return { 'r', 'r', 'r', 'r' };
 		case CELL_GCM_TEXTURE_Y16_X16_FLOAT: return { 'r', 'g', 'r', 'g' };
-		case CELL_GCM_TEXTURE_D8R8G8B8: return { '1', 'r', 'g', 'b' };
+		case CELL_GCM_TEXTURE_D8R8G8B8:
+		case CELL_GCM_TEXTURE_D1R5G5B5: return { '1', 'r', 'g', 'b' };
 		default: return { 'a', 'r', 'g', 'b' };
 		}
 	}
@@ -1528,6 +1537,7 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 			}
 			if (dst_view && dst_x + dst.clip_width <= dst_w && dst_y + dst.clip_height <= dst_h)
 			{
+				replay_command_list();
 				end_pass();
 				WGPUTextureView src_view = src_match->view;
 				if (src_view == dst_view)
@@ -1882,6 +1892,9 @@ u64 WebGPUDirectGSRender::ring_allocate(ring_buffer& ring, u64 bytes, WGPUBuffer
 		WGPUBuffer buffer = wgpuDeviceCreateBuffer(m_device, &descriptor);
 		if (ring.buffer)
 		{
+			// Flush any queued draws referencing the previous ring buffer (especially m_index_ring)
+			// before retiring it and replacing ring.buffer.
+			replay_command_list();
 			m_stats.uniform_ring_grows += &ring == &m_uniform_ring;
 			// The bytes staged for the previous buffer reach it before this frame's commands
 			flush_ring(ring);
@@ -1969,14 +1982,19 @@ u32 WebGPUDirectGSRender::read_barrier_sampled_surfaces()
 	for (u32 i = 0; i < rsx::limits::fragment_textures_count; ++i)
 	{
 		if (!(current_fp_metadata.referenced_textures_mask & (1u << i))) continue;
-		const auto& entry = m_slot_texture_cache[i];
 		const u32* raw_regs = &rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + i * 8];
 		const u32 ctrl3 = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL3 + i];
-		if (!entry.overlaps_rtt && entry.frame_serial == m_frame_serial && entry.rtt_config_seq == m_rtt_config_seq
-			&& entry.control3 == ctrl3 && std::memcmp(entry.regs.data(), raw_regs, 32) == 0)
+		bool cached_non_rtt = false;
+		for (const auto& entry : m_slot_texture_cache[i])
 		{
-			continue;
+			if (!entry.overlaps_rtt && entry.frame_serial == m_frame_serial && entry.rtt_config_seq == m_rtt_config_seq
+				&& entry.control3 == ctrl3 && std::memcmp(entry.regs.data(), raw_regs, 32) == 0)
+			{
+				cached_non_rtt = true;
+				break;
+			}
 		}
+		if (cached_non_rtt) continue;
 		const auto& tex = rsx::method_registers.fragment_textures[i];
 		if (!tex.enabled()) continue;
 		const u32 address = rsx::get_address(tex.offset(), tex.location());
@@ -2117,6 +2135,7 @@ void WebGPUDirectGSRender::copy_surface(gpu_surface& source, gpu_surface& target
 
 void WebGPUDirectGSRender::apply_surface_ops()
 {
+	if (m_surface_ops.ops.empty()) return;
 	replay_command_list();
 	for (const auto& op : m_surface_ops.ops)
 	{
@@ -2825,8 +2844,12 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 	const bool swizzled = !(record.format & CELL_GCM_TEXTURE_LN);
 	const u32 block_bytes = rsx::get_format_block_size_in_bytes(gcm_format);
 	const u32 block_texels = rsx::get_format_block_size_in_texel(gcm_format);
-	const u32 tex_width = utils::align<u32>( std::max<u32>(record.width, 1), block_texels);
-	const u32 tex_height = record.dimension == 0 ? 1u : utils::align<u32>(std::max<u32>(record.height, 1), block_texels);
+	const bool expanded_to_bgra8 = (format == WGPUTextureFormat_BGRA8Unorm)
+		&& (gcm_format != CELL_GCM_TEXTURE_A8R8G8B8 && gcm_format != CELL_GCM_TEXTURE_D8R8G8B8);
+	const u32 host_block_texels = expanded_to_bgra8 ? 1u : block_texels;
+	const u32 host_block_bytes = expanded_to_bgra8 ? 4u : block_bytes;
+	const u32 tex_width = utils::align<u32>( std::max<u32>(record.width, 1), host_block_texels);
+	const u32 tex_height = record.dimension == 0 ? 1u : utils::align<u32>(std::max<u32>(record.height, 1), host_block_texels);
 	WGPUTextureDescriptor descriptor{};
 	descriptor.label = sv("RPCS3 RSX texture");
 	descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
@@ -2872,8 +2895,10 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 	for (const auto& layout : layouts)
 	{
 		if (layout.level >= descriptor.mipLevelCount) continue;
-		const u32 row_pitch = utils::align(layout.width_in_block * block_bytes, 256u);
-		const usz bytes = static_cast<usz>(row_pitch) * layout.height_in_block * std::max<u16>(layout.depth, 1);
+		const u32 layout_host_w_blocks = expanded_to_bgra8 ? layout.width_in_texel : layout.width_in_block;
+		const u32 layout_host_h_blocks = expanded_to_bgra8 ? layout.height_in_texel : layout.height_in_block;
+		const u32 row_pitch = utils::align(layout_host_w_blocks * host_block_bytes, 256u);
+		const usz bytes = static_cast<usz>(row_pitch) * layout_host_h_blocks * std::max<u16>(layout.depth, 1);
 		const void* upload_ptr = nullptr;
 		if (linear_dxt && layout.depth <= 1 && layout.pitch_in_block * block_bytes == row_pitch && layout.data.size() >= bytes)
 		{
@@ -2889,10 +2914,10 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 			upload_ptr = staging_bytes;
 		}
 		WGPUTexelCopyTextureInfo destination{ result.texture, layout.level, { 0, 0, layout.layer }, WGPUTextureAspect_All };
-		WGPUTexelCopyBufferLayout data_layout{ 0, row_pitch, layout.height_in_block };
-		const u32 mip_width = utils::align<u32>(std::max<u32>(tex_width >> layout.level, 1), block_texels);
-		const u32 mip_height = record.dimension == 0 ? 1u : utils::align<u32>(std::max<u32>(tex_height >> layout.level, 1), block_texels);
-		WGPUExtent3D extent{ std::min<u32>(mip_width, layout.width_in_block * block_texels), std::min<u32>(mip_height, layout.height_in_block * block_texels),
+		WGPUTexelCopyBufferLayout data_layout{ 0, row_pitch, layout_host_h_blocks };
+		const u32 mip_width = utils::align<u32>(std::max<u32>(tex_width >> layout.level, 1), host_block_texels);
+		const u32 mip_height = record.dimension == 0 ? 1u : utils::align<u32>(std::max<u32>(tex_height >> layout.level, 1), host_block_texels);
+		WGPUExtent3D extent{ std::min<u32>(mip_width, layout_host_w_blocks * host_block_texels), std::min<u32>(mip_height, layout_host_h_blocks * host_block_texels),
 			record.dimension == 3 ? std::max<u32>(layout.depth, 1) : 1u };
 		wgpuQueueWriteTexture(m_queue, &destination, upload_ptr, bytes, &data_layout, &extent);
 		result.bytes += static_cast<u32>(bytes);
@@ -2942,7 +2967,7 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 	return &m_textures.emplace(key, result).first->second;
 }
 
-WebGPUDirectGSRender::sampled_texture WebGPUDirectGSRender::resolve_texture(const rsx::fragment_texture& texture, u32 slot, bool* out_aliased)
+WebGPUDirectGSRender::sampled_texture WebGPUDirectGSRender::resolve_texture(const rsx::fragment_texture& texture, u32 slot, bool* out_aliased, bool check_rtt_alias)
 {
 	if (out_aliased) *out_aliased = false;
 	sampled_texture result{};
@@ -2962,7 +2987,7 @@ WebGPUDirectGSRender::sampled_texture WebGPUDirectGSRender::resolve_texture(cons
 
 	// Render targets of the store as textures: whole surfaces, row-aligned sub-rectangles and 3D
 	// slice stacks (the texture cache's surface path), before any guest-memory upload
-	if ((result.dimension == 1 || result.dimension == 3) && alias_surface_texture(record, address, gcm_format, result))
+	if (check_rtt_alias && (result.dimension == 1 || result.dimension == 3) && alias_surface_texture(record, address, gcm_format, result))
 	{
 		if (out_aliased) *out_aliased = true;
 		m_stats.surface_hits++;
@@ -2978,6 +3003,19 @@ WebGPUDirectGSRender::sampled_texture WebGPUDirectGSRender::resolve_texture(cons
 	}
 
 	m_stats.unsupported++;
+	static std::array<u32, 16> logged_unsupported_formats{};
+	static u32 logged_unsupported_count = 0;
+	bool already_logged = false;
+	for (u32 k = 0; k < logged_unsupported_count; ++k)
+	{
+		if (logged_unsupported_formats[k] == gcm_format) { already_logged = true; break; }
+	}
+	if (!already_logged && logged_unsupported_count < logged_unsupported_formats.size())
+	{
+		logged_unsupported_formats[logged_unsupported_count++] = gcm_format;
+		rsx_log.error("WebGPU direct: unsupported texture gcm_format=0x%x dim=%u size=%u (%ux%u)",
+			gcm_format, result.dimension, size, record.width, record.height);
+	}
 	result.view = null_texture_view(result.dimension);
 	result.sampler = null_sampler();
 	return result;
@@ -3054,6 +3092,7 @@ bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_pack
 			result.view = hit->scratch.view;
 			return true;
 		}
+		replay_command_list();
 		end_pass();
 		if (hit->scratch.texture && (hit->scratch.width != hit->width || hit->scratch.height != hit->height))
 		{
@@ -3099,6 +3138,7 @@ bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_pack
 		result.view = region.view;
 		return true;
 	}
+	replay_command_list();
 	end_pass();
 	if (region.texture && (region.width != region_width || region.height != region_height || region.depth != depth))
 	{
@@ -3259,28 +3299,37 @@ void WebGPUDirectGSRender::end()
 
 		const u32* raw_regs = &rsx::method_registers.registers[NV4097_SET_TEXTURE_OFFSET + slot * 8];
 		const u32 ctrl3 = rsx::method_registers.registers[NV4097_SET_TEXTURE_CONTROL3 + slot];
-		auto& cache_entry = m_slot_texture_cache[slot];
-		if (!(rtt_overlap_mask & (1u << slot)) &&
-			!cache_entry.overlaps_rtt &&
-			cache_entry.frame_serial == m_frame_serial &&
-			cache_entry.rtt_config_seq == m_rtt_config_seq &&
-			cache_entry.control3 == ctrl3 &&
-			std::memcmp(cache_entry.regs.data(), raw_regs, 32) == 0)
+		const bool may_overlap_rtt = (rtt_overlap_mask & (1u << slot)) != 0;
+		bool cache_hit = false;
+		if (!may_overlap_rtt)
 		{
-			textures[slot] = cache_entry.resolved;
-			dimensions[slot] = textures[slot].dimension;
-			m_stats.texture_hits++;
-			continue;
+			for (const auto& cache_entry : m_slot_texture_cache[slot])
+			{
+				if (!cache_entry.overlaps_rtt &&
+					cache_entry.frame_serial == m_frame_serial &&
+					cache_entry.rtt_config_seq == m_rtt_config_seq &&
+					cache_entry.control3 == ctrl3 &&
+					std::memcmp(cache_entry.regs.data(), raw_regs, 32) == 0)
+				{
+					textures[slot] = cache_entry.resolved;
+					dimensions[slot] = textures[slot].dimension;
+					m_stats.texture_hits++;
+					cache_hit = true;
+					break;
+				}
+			}
 		}
+		if (cache_hit) continue;
 
 		bool aliased = false;
-		textures[slot] = resolve_texture(texture, slot, &aliased);
+		textures[slot] = resolve_texture(texture, slot, &aliased, may_overlap_rtt);
 		dimensions[slot] = textures[slot].dimension;
+		auto& cache_entry = m_slot_texture_cache[slot][m_slot_texture_cache_cursor[slot]++ & (slot_texture_cache_ways - 1)];
 		std::memcpy(cache_entry.regs.data(), raw_regs, 32);
 		cache_entry.control3 = ctrl3;
 		cache_entry.frame_serial = m_frame_serial;
 		cache_entry.rtt_config_seq = m_rtt_config_seq;
-		cache_entry.overlaps_rtt = aliased || ((rtt_overlap_mask & (1u << slot)) != 0);
+		cache_entry.overlaps_rtt = aliased || may_overlap_rtt;
 		cache_entry.resolved = textures[slot];
 	}
 
@@ -3610,10 +3659,19 @@ void WebGPUDirectGSRender::end()
 			}
 			const bool subdraw_vconst_dirty = (!clause_vconst_uploaded && vconst_dirty) || (pipeline_state & rsx::transform_constants_changed);
 			const u32 needed_vconsts = std::min<u32>(468u, program.vertex_constant_count);
-			const bool need_vconst_upload = subdraw_vconst_dirty ||
-				m_last_vconst_frame != m_frame_serial ||
-				m_last_vconst_buffer != m_uniform_ring.buffer ||
-				needed_vconsts > m_last_vconst_count;
+			const bool can_reuse_last_vconst =
+				m_last_vconst_frame == m_frame_serial &&
+				m_last_vconst_buffer == m_uniform_ring.buffer &&
+				needed_vconsts <= m_last_vconst_count;
+			bool need_vconst_upload = !can_reuse_last_vconst;
+			if (!need_vconst_upload && subdraw_vconst_dirty)
+			{
+				const usz cmp_bytes = static_cast<usz>(needed_vconsts) * 16ull;
+				need_vconst_upload = cmp_bytes > 0 && std::memcmp(
+					m_uniform_ring.staging.data() + m_last_vconst_offset,
+					rsx::method_registers.transform_constants.data(),
+					cmp_bytes) != 0;
+			}
 			if (need_vconst_upload)
 			{
 				const u32 upload_vconsts = subdraw_vconst_dirty ? needed_vconsts : std::max<u32>(needed_vconsts, m_last_vconst_count);
@@ -3621,7 +3679,9 @@ void WebGPUDirectGSRender::end()
 				vconst_offset = ring_allocate(m_uniform_ring, vconst_write_bytes, WGPUBufferUsage_Uniform, "RPCS3 RSX uniforms", vertex_constants_stride);
 				if (upload_vconsts > 0)
 				{
-					m_draw_processor.fill_vertex_program_constants_data(m_uniform_ring.staging.data() + vconst_offset, std::span<const u16>{});
+					std::memcpy(m_uniform_ring.staging.data() + vconst_offset,
+						rsx::method_registers.transform_constants.data(),
+						static_cast<usz>(upload_vconsts) * 16ull);
 				}
 				m_last_vconst_offset = vconst_offset;
 				m_last_vconst_count = upload_vconsts;
@@ -3632,6 +3692,7 @@ void WebGPUDirectGSRender::end()
 			else
 			{
 				vconst_offset = m_last_vconst_offset;
+				clause_vconst_uploaded = true;
 			}
 
 			uniform_offset = ring_allocate(m_uniform_ring, vertex_env_layout_stride, WGPUBufferUsage_Uniform, "RPCS3 RSX uniforms");
