@@ -51,7 +51,7 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
       ppuBackend: "aot",
       ppuFailClosed: true,
       ppuJit: false,
-      spuDecoder: overrides.spuDecoder === "llvm" ? "llvm" : "static",
+      spuDecoder: overrides.spuDecoder === "llvm" ? "llvm" : overrides.spuDecoder === "asmjit" ? "asmjit" : "static",
     });
   }
   if (options.ppuJit) {

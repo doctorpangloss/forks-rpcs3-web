@@ -108,3 +108,8 @@ test("Ridge Racer 7 regression: partial depth-texture blits fall back to shader 
   assert.match(renderer, /const isDepth = source\.kind === "depth" \|\| target\.kind === "depth";/);
   assert.match(renderer, /if \(sw === dw && sh === dh && \(!isDepth \|\| \(fullSubresource && source\.format === target\.format\)\)\)/);
 });
+
+test("SPUWasmRecompiler regression: rpcs3-runtime-session preserves explicit spuDecoder=asmjit under strictAot", () => {
+  const session = readFileSync(new URL("../public/rpcs3-runtime-session.mjs", import.meta.url), "utf8");
+  assert.match(session, /overrides\.spuDecoder === "asmjit" \? "asmjit"/);
+});

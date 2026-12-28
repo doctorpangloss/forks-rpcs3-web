@@ -1,0 +1,295 @@
+{
+  "schema": 1,
+  "target": "/opfs/games/Burnout Paradise (Europe).iso",
+  "entries": [
+    {
+      "frame": 1699,
+      "digital1": 8,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 1708,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2213,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 2227,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3062,
+      "digital1": 8,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3069,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 3994,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 4002,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 6477,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 6482,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7423,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7425,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7588,
+      "digital1": 0,
+      "digital2": 64,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7592,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7798,
+      "digital1": 0,
+      "digital2": 2,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 7863,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8066,
+      "digital1": 0,
+      "digital2": 2,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8130,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8347,
+      "digital1": 0,
+      "digital2": 66,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8405,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8669,
+      "digital1": 32,
+      "digital2": 1,
+      "leftX": 240,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8704,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 8950,
+      "digital1": 0,
+      "digital2": 2,
+      "leftX": 40,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9018,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9336,
+      "digital1": 128,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9341,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9342,
+      "digital1": 0,
+      "digital2": 2,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9449,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9824,
+      "digital1": 0,
+      "digital2": 66,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9899,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9900,
+      "digital1": 0,
+      "digital2": 2,
+      "leftX": 160,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    },
+    {
+      "frame": 9977,
+      "digital1": 0,
+      "digital2": 0,
+      "leftX": 128,
+      "leftY": 128,
+      "rightX": 128,
+      "rightY": 128
+    }
+  ],
+  "flipCounter": 10416
+}

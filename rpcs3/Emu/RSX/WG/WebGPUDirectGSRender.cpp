@@ -160,7 +160,7 @@ struct BlitOut { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 @fragment fn fragment_main(input: BlitOut) -> @location(0) vec4f {
   let color = textureSample(blitTexture, blitSampler, mix(blitRect.source.xy, blitRect.source.zw, input.uv));
   if (blitRect.gamma == 1.0) { return color; }
-  return vec4f(pow(color.rgb, vec3f(blitRect.gamma)), color.a);
+  return vec4f(pow(max(color.rgb, vec3f(0.0)), vec3f(blitRect.gamma)), color.a);
 }
 )";
 
@@ -1529,6 +1529,37 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 			if (dst_view && dst_x + dst.clip_width <= dst_w && dst_y + dst.clip_height <= dst_h)
 			{
 				end_pass();
+				WGPUTextureView src_view = src_match->view;
+				if (src_view == dst_view)
+				{
+					if (src_match->scratch.texture && (src_match->scratch.width != src_match->width || src_match->scratch.height != src_match->height))
+					{
+						m_retired_views.push_back(src_match->scratch.view);
+						m_retired_textures.push_back(src_match->scratch.texture);
+						src_match->scratch = {};
+					}
+					if (!src_match->scratch.texture)
+					{
+						WGPUTextureDescriptor scratch_desc{};
+						scratch_desc.label = sv("RPCS3 RSX local blit scratch");
+						scratch_desc.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_CopyDst;
+						scratch_desc.dimension = WGPUTextureDimension_2D;
+						scratch_desc.size = { src_match->width, src_match->height, 1 };
+						scratch_desc.format = src_match->format;
+						scratch_desc.mipLevelCount = 1;
+						scratch_desc.sampleCount = 1;
+						src_match->scratch.texture = wgpuDeviceCreateTexture(m_device, &scratch_desc);
+						src_match->scratch.view = wgpuTextureCreateView(src_match->scratch.texture, nullptr);
+						src_match->scratch.width = src_match->width;
+						src_match->scratch.height = src_match->height;
+					}
+					WGPUTexelCopyTextureInfo copy_src{ src_match->texture, 0, { 0, 0, 0 }, WGPUTextureAspect_All };
+					WGPUTexelCopyTextureInfo copy_dst{ src_match->scratch.texture, 0, { 0, 0, 0 }, WGPUTextureAspect_All };
+					WGPUExtent3D copy_extent{ src_match->width, src_match->height, 1 };
+					wgpuCommandEncoderCopyTextureToTexture(encoder(), &copy_src, &copy_dst, &copy_extent);
+					src_match->scratch.source_write_seq = src_match->write_seq;
+					src_view = src_match->scratch.view;
+				}
 				const bool full_cover = dst_x == 0 && dst_y == 0 && dst.clip_width == dst_w && dst.clip_height == dst_h;
 				WGPURenderPassColorAttachment attachment{};
 				attachment.view = dst_view;
@@ -1548,7 +1579,7 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 				ring_write(m_uniform_ring, rect_offset, rect, sizeof(rect));
 				WGPURenderPipeline pipeline = get_blit_pipeline(dst_format, false);
 				std::array<WGPUBindGroupEntry, 3> entries{};
-				entries[0].binding = 0; entries[0].textureView = src_match->view;
+				entries[0].binding = 0; entries[0].textureView = src_view;
 				entries[1].binding = 1; entries[1].sampler = m_nearest_sampler;
 				entries[2].binding = 2; entries[2].buffer = m_uniform_ring.buffer; entries[2].offset = rect_offset; entries[2].size = sizeof(rect);
 				WGPUBindGroupDescriptor group_desc{};
@@ -2533,15 +2564,23 @@ WGPURenderPipeline WebGPUDirectGSRender::get_clear_pipeline(const targets& targe
 	const clear_pipeline_key key{ targets.formats, write_mask, depth_write ? 1u : 0u };
 	if (const auto found = m_clear_pipelines.find(key); found != m_clear_pipelines.end()) return found->second;
 
-	const usz count = std::max<usz>(1, targets.colors.size());
+	const usz count = targets.colors.size();
 	std::string code = clear_wgsl;
-	code += "struct ClearFragment {";
-	for (usz i = 0; i < count; i++) code += fmt::format(" @location(%d) color%d: vec4f,", i, i);
-	if (targets.depth) code += " @builtin(frag_depth) depth: f32";
-	code += " };\n@fragment fn fragment_main() -> ClearFragment {\n  var out: ClearFragment;\n";
-	for (usz i = 0; i < count; i++) code += fmt::format("  out.color%d = rsxClear.color;\n", i);
-	if (targets.depth) code += "  out.depth = rsxClear.depth;\n";
-	code += "  return out;\n}\n";
+	if (count == 0 && targets.depth)
+	{
+		code += "@fragment fn fragment_main() -> @builtin(frag_depth) f32 {\n  return rsxClear.depth;\n}\n";
+	}
+	else
+	{
+		const usz out_count = std::max<usz>(1, count);
+		code += "struct ClearFragment {";
+		for (usz i = 0; i < out_count; i++) code += fmt::format(" @location(%d) color%d: vec4f,", i, i);
+		if (targets.depth) code += " @builtin(frag_depth) depth: f32";
+		code += " };\n@fragment fn fragment_main() -> ClearFragment {\n  var out: ClearFragment;\n";
+		for (usz i = 0; i < out_count; i++) code += fmt::format("  out.color%d = rsxClear.color;\n", i);
+		if (targets.depth) code += "  out.depth = rsxClear.depth;\n";
+		code += "  return out;\n}\n";
+	}
 
 	WGPUShaderSourceWGSL source{};
 	source.chain.sType = WGPUSType_ShaderSourceWGSL;
@@ -3504,6 +3543,16 @@ void WebGPUDirectGSRender::end()
 		u64 persistent_offset = 0;
 		u64 transient_offset = 0;
 		bool persistent_in_transient = false;
+		const bool route_persistent_to_transient = !reuse_stream && mutated_dynamic && requirements.first && cached_stream && cached_stream->mutations >= 2;
+		if (route_persistent_to_transient && requirements.second)
+		{
+			// Reserve space for both allocations upfront so the second ring_allocate
+			// cannot grow/reset m_transient_ring and invalidate transient_offset.
+			const u64 combined_guard = utils::align(transient_alloc, static_cast<u64>(uniform_alignment))
+				+ std::max(utils::align(persistent_alloc, static_cast<u64>(uniform_alignment)),
+					utils::align(persistent_span, static_cast<u64>(uniform_alignment)));
+			(void)ring_allocate(m_transient_ring, 0, WGPUBufferUsage_Storage, "RPCS3 RSX transient streams", combined_guard);
+		}
 		if (requirements.second)
 		{
 			transient_offset = ring_allocate(m_transient_ring, transient_alloc, WGPUBufferUsage_Storage, "RPCS3 RSX transient streams", transient_span);
@@ -3518,7 +3567,7 @@ void WebGPUDirectGSRender::end()
 					nullptr, m_transient_ring.staging.data() + transient_offset);
 			}
 		}
-		else if (mutated_dynamic && requirements.first && cached_stream && cached_stream->mutations >= 2)
+		else if (route_persistent_to_transient)
 		{
 			// Dynamic stream (e.g. SPU-skinned vertices) mutated across multiple
 			// frames: route to per-flip m_transient_ring so it never pollutes or
@@ -3789,6 +3838,11 @@ void WebGPUDirectGSRender::end()
 		WGPURenderPipeline pipeline = get_pipeline(pipeline_id, program, targets, topology, strip_index_format, state);
 
 		(void)get_scissor(m_scissor, true);
+		if (!m_graphics_state.test(rsx::rtt_config_valid))
+		{
+			if (!m_bind_cache_enabled) wgpuBindGroupRelease(group);
+			continue;
+		}
 		const u32 extent_w = targets.colors.empty() ? targets.depth->width : targets.colors[0]->width;
 		const u32 extent_h = targets.colors.empty() ? targets.depth->height : targets.colors[0]->height;
 		const u32 sx = std::min<u32>(m_scissor.x1, extent_w), sy = std::min<u32>(m_scissor.y1, extent_h);
@@ -3872,6 +3926,10 @@ void WebGPUDirectGSRender::clear_surface(u32 mask)
 
 	// VKGSRender::clear_surface: memory barriers and write tags of the surfaces being cleared
 	(void)get_scissor(m_scissor, true);
+	if (!m_graphics_state.test(rsx::rtt_config_valid))
+	{
+		return;
+	}
 	const auto [fb_width, fb_height] = rsx::apply_resolution_scale<true>(resolution_scaling_config, m_framebuffer_layout.width, m_framebuffer_layout.height);
 	u16 scissor_x = static_cast<u16>(m_scissor.x1);
 	u16 scissor_w = static_cast<u16>(m_scissor.width());
