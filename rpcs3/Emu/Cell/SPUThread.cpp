@@ -1122,9 +1122,9 @@ u64 spu_web_aot_fallback_count()
 	return total;
 }
 
-// Misses at an unlisted block start before it is compiled (rpcs3_web_spu_set_hot_threshold).
-// Default 1 = compile immediately before executing so SPU code never interprets while warming up.
-atomic_t<u32> g_spu_web_hot_threshold{1};
+// Misses at an unlisted or overlaid block start before it is compiled (rpcs3_web_spu_set_hot_threshold).
+// Default 4 skips 1-3-shot cold init/loader blocks while compiling hot per-frame overlays immediately.
+atomic_t<u32> g_spu_web_hot_threshold{4};
 atomic_t<bool> g_web_strict_aot{false};
 atomic_t<bool> g_spu_web_allow_interp_fallback{false};
 atomic_t<u32> g_spu_web_watch_ls_address{umax};
@@ -4264,6 +4264,62 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 	// The highest function table index this worker holds; the registry is in index order, so a
 	// published index at or below it is placed here
 	u32 hot_placed = rpcs3_web_spu_hot_sync();
+	u32 hot_count_seen = spu_web_hot_count();
+	// Direct-mapped per-thread hotness/refusal cache keyed by (pc, first-two-word content signature)
+	// so new SPU overlays DMA'd onto reused LS addresses compile cleanly without spinning on refused blocks.
+	struct spu_hot_probe_slot
+	{
+		u32 pc = umax;
+		u32 sig = 0;
+		u32 visits = 0;
+		bool refused = false;
+	};
+	std::array<spu_hot_probe_slot, 4096> hot_probe{};
+	const auto try_hot_overlay_compile = [&]() -> bool
+	{
+		const u32 cur_hot_count = spu_web_hot_count();
+		if (cur_hot_count != hot_count_seen)
+		{
+			const u32 synced = rpcs3_web_spu_hot_sync();
+			hot_count_seen = cur_hot_count;
+			if (synced != hot_placed)
+			{
+				hot_placed = synced;
+				return true;
+			}
+		}
+		const u32 w0 = spu._ref<u32>(spu.pc);
+		const u32 w1 = spu._ref<u32>((spu.pc + 4) & 0x3fffc);
+		const u32 sig = w0 ^ (w1 * 2654435761u);
+		auto& slot = hot_probe[((spu.pc >> 2) ^ (sig >> 16)) & 4095u];
+		if (slot.pc != spu.pc || slot.sig != sig)
+		{
+			slot = { spu.pc, sig, 0u, false };
+		}
+		if (slot.refused)
+		{
+			return false;
+		}
+		const u32 threshold = std::max<u32>(1u, g_spu_web_hot_threshold.load());
+		if (++slot.visits < threshold)
+		{
+			return false;
+		}
+		const u32 old_epoch = g_spu_web_aot_list_epoch.load();
+		const u32 old_placed = hot_placed;
+		if (spu_web_try_compile(spu))
+		{
+			const u32 synced = rpcs3_web_spu_hot_sync();
+			hot_count_seen = spu_web_hot_count();
+			if (synced != hot_placed) hot_placed = synced;
+			if (g_spu_web_aot_list_epoch.load() != old_epoch || hot_placed != old_placed)
+			{
+				return true;
+			}
+		}
+		slot.refused = true;
+		return false;
+	};
 	u32 last_dispatch_entry = SPU_LS_SIZE;
 	const bool single_block = g_spu_web_single_block.load();
 	const bool capture_dispatch = g_spu_web_capture_mode.load() == spu_web_capture_mode::fault;
@@ -4796,8 +4852,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 
 				stats.fallbacks.raw()++;
 				const bool allow_hot_jit = !strict_aot || g_spu_web_allow_interp_fallback.load();
-				const u32 old_epoch = g_spu_web_aot_list_epoch.load();
-				if (allow_hot_jit && spu_web_try_compile(spu) && g_spu_web_aot_list_epoch.load() != old_epoch)
+				if (allow_hot_jit && try_hot_overlay_compile())
 				{
 					continue;
 				}
@@ -4812,21 +4867,15 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 			}
 			else
 			{
-				// A pc the bundle has no program for: compile immediately on first visit (default threshold = 1)
-				// and re-dispatch straight into compiled Wasm without interpreting.
-				auto& visits = g_spu_web_fallback_unlisted[(spu.pc & 0x3fffc) / 4];
-
 				const bool allow_hot_jit = !strict_aot || g_spu_web_allow_interp_fallback.load();
-				if (allow_hot_jit && visits.load() < g_spu_web_hot_threshold) [[unlikely]]
+				if (allow_hot_jit && try_hot_overlay_compile())
 				{
-					if (++visits == g_spu_web_hot_threshold.load())
-					{
-						if (spu_web_try_compile(spu))
-						{
-							continue;
-						}
-						if (g_spu_web_fallback_histogram) spu_web_record_miss(spu);
-					}
+					continue;
+				}
+				if (g_spu_web_fallback_histogram)
+				{
+					g_spu_web_fallback_unlisted[(spu.pc & 0x3fffc) / 4]++;
+					spu_web_record_miss(spu);
 				}
 			}
 		}

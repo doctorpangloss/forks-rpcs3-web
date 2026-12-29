@@ -166,7 +166,10 @@ try {
   };
   if (streaming && profileFrom === 0) await startTrace(0);
   report.clock = await calibrateCpuProfileClock(session, page);
-  const corePath = `core/${report.core === "release" ? "" : report.core + "/"}rpcs3-web.wasm`;
+  const explicitCoreUrl = process.env.RPCS3_CORE_URL;
+  const corePath = explicitCoreUrl
+    ? explicitCoreUrl.replace(/^\.\//, "").replace(/\.mjs$/, ".wasm")
+    : `core/${report.core === "release" ? "" : report.core + "/"}rpcs3-web.wasm`;
   report.artifacts = {};
   for (const resource of [corePath, corePath.replace(/\.wasm$/, ".mjs"), "play-runtime.mjs", "runtime-smoke-worker.mjs", "rpcs3-runtime-session.mjs", "local-aot/index.json"]) {
     const response = await context.request.get(`${origin}/${resource}`, { timeout: fetchTimeoutMs });
@@ -202,9 +205,9 @@ try {
       if (part.sha256 && hash !== part.sha256) throw new Error(`AOT checksum mismatch: ${url}`);
     }
   }
-  const query = new URLSearchParams({ ...(target.startsWith("fixtures/") ? { fixture: target } : { boot: target }), core: report.core, benchmark: runId, spuDispatchCache: report.spuDispatchCache ? "1" : "0", spuExecutionSlices: report.spuExecutionSlices ? "1" : "0" });
+  const query = new URLSearchParams({ ...(target.startsWith("fixtures/") ? { fixture: target } : { boot: target }), ...(explicitCoreUrl ? { coreUrl: explicitCoreUrl, suspending: "1" } : { core: report.core }), benchmark: runId, spuDispatchCache: report.spuDispatchCache ? "1" : "0", spuExecutionSlices: report.spuExecutionSlices ? "1" : "0" });
   for (const [key, value] of Object.entries({ diagnostics: process.env.RPCS3_DIAGNOSTICS, bindGroupCache, presentationYield: process.env.RPCS3_PRESENTATION_YIELD, ppuAot: ppuAotBundle, ppuBackend: process.env.RPCS3_PPU_BACKEND, ppuFailClosed: process.env.RPCS3_PPU_FAIL_CLOSED, ppuInlineReads: process.env.RPCS3_PPU_INLINE_READS, ppuReturnDispatch: process.env.RPCS3_PPU_RETURN_DISPATCH, llvmCompiler: process.env.RPCS3_LLVM_COMPILER, ppuBatchedDiagnostics: process.env.RPCS3_PPU_BATCHED_DIAGNOSTICS, spuAot: spuAotBundle,
-    spuDecoder: process.env.RPCS3_SPU_DECODER, spuLlvmWorkers: process.env.RPCS3_SPU_LLVM_WORKERS, clockScale: process.env.RPCS3_CLOCK_SCALE, introSkip: process.env.RPCS3_INTRO_SKIP, introSkipScale: process.env.RPCS3_INTRO_SKIP_SCALE, introDrawsThreshold: process.env.RPCS3_INTRO_DRAWS_THRESHOLD, introDrawsRun: process.env.RPCS3_INTRO_DRAWS_RUN, autoStartSec: process.env.RPCS3_AUTO_START_SEC, autoStartUntilFrame: process.env.RPCS3_AUTO_START_UNTIL_FRAME, autoStartIntervalFrames: process.env.RPCS3_AUTO_START_INTERVAL_FRAMES, spuBlockSize: process.env.RPCS3_SPU_BLOCK_SIZE, spuFallbackHistogram: process.env.RPCS3_SPU_FALLBACK_HIST, spuHotThreshold: process.env.RPCS3_SPU_HOT_THRESHOLD, ppuJit: process.env.RPCS3_PPU_JIT, ppuJitThreshold: process.env.RPCS3_PPU_JIT_THRESHOLD, autoRecomp: process.env.RPCS3_AUTO_RECOMP, localAot: process.env.RPCS3_LOCAL_AOT, debugAddresses: process.env.RPCS3_DEBUG_ADDRESSES, tracePc: process.env.RPCS3_TRACE_PC, traceDelayPc: process.env.RPCS3_TRACE_DELAY_PC, traceDelayMs: process.env.RPCS3_TRACE_DELAY_MS, watchAddress: process.env.RPCS3_WATCH_ADDRESS, captureEvery: process.env.RPCS3_CAPTURE_EVERY, saveState: process.env.RPCS3_SAVE_STATE, saveStatePath: process.env.RPCS3_SAVE_STATE_PATH })) {
+    spuDecoder: process.env.RPCS3_SPU_DECODER, spuInterpFallback: process.env.RPCS3_SPU_INTERP_FALLBACK, spuLlvmWorkers: process.env.RPCS3_SPU_LLVM_WORKERS, clockScale: process.env.RPCS3_CLOCK_SCALE, introSkip: process.env.RPCS3_INTRO_SKIP, introSkipScale: process.env.RPCS3_INTRO_SKIP_SCALE, introDrawsThreshold: process.env.RPCS3_INTRO_DRAWS_THRESHOLD, introDrawsRun: process.env.RPCS3_INTRO_DRAWS_RUN, autoStartSec: process.env.RPCS3_AUTO_START_SEC, autoStartUntilFrame: process.env.RPCS3_AUTO_START_UNTIL_FRAME, autoStartIntervalFrames: process.env.RPCS3_AUTO_START_INTERVAL_FRAMES, spuBlockSize: process.env.RPCS3_SPU_BLOCK_SIZE, spuFallbackHistogram: process.env.RPCS3_SPU_FALLBACK_HIST, spuHotThreshold: process.env.RPCS3_SPU_HOT_THRESHOLD, ppuJit: process.env.RPCS3_PPU_JIT, ppuJitThreshold: process.env.RPCS3_PPU_JIT_THRESHOLD, autoRecomp: process.env.RPCS3_AUTO_RECOMP, localAot: process.env.RPCS3_LOCAL_AOT, debugAddresses: process.env.RPCS3_DEBUG_ADDRESSES, tracePc: process.env.RPCS3_TRACE_PC, traceDelayPc: process.env.RPCS3_TRACE_DELAY_PC, traceDelayMs: process.env.RPCS3_TRACE_DELAY_MS, watchAddress: process.env.RPCS3_WATCH_ADDRESS, captureEvery: process.env.RPCS3_CAPTURE_EVERY, saveState: process.env.RPCS3_SAVE_STATE, saveStatePath: process.env.RPCS3_SAVE_STATE_PATH })) {
     if (value) query.set(key, value);
   }
   if (process.env.RPCS3_STRICT_AOT !== undefined) query.set("strictAot", process.env.RPCS3_STRICT_AOT);
@@ -348,8 +351,35 @@ try {
       report.profileWindow = { ...report.profileWindow, stoppedAtFrame: report.status?.frames, stoppedAt };
     }
   }
-  const benchmark = await page.evaluate(() => window.__rpcs3Playable?.benchmark());
+  const benchmark = await page.evaluate(() => {
+    const b = window.__rpcs3Playable?.benchmark();
+    if (!b) return b;
+    const active3d = (b.compositorSamples ?? []).filter((s) => s.dpf >= 100 && s.dt > 0);
+    let compositorActive3d = null;
+    if (active3d.length) {
+      const sorted = active3d.map((s) => s.dt).sort((a, b) => a - b);
+      const pct = (p) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
+      const meanMs = sorted.reduce((a, v) => a + v, 0) / sorted.length;
+      const p99Ms = pct(0.99);
+      compositorActive3d = {
+        samples: active3d.length,
+        fps: Number((1000 / meanMs).toFixed(1)),
+        onePercentLowFps: Number((1000 / p99Ms).toFixed(1)),
+        meanMs: Number(meanMs.toFixed(1)),
+        p50Ms: Number(pct(0.5).toFixed(1)),
+        p95Ms: Number(pct(0.95).toFixed(1)),
+        p99Ms: Number(p99Ms.toFixed(1)),
+        maxMs: Number(sorted[sorted.length - 1].toFixed(1)),
+        stalls100ms: sorted.filter((v) => v >= 100).length,
+        stalls250ms: sorted.filter((v) => v >= 250).length,
+        droppedPresents: active3d.reduce((a, s) => a + (s.dropped ?? 0), 0),
+        dpfMean: Number((active3d.reduce((a, s) => a + s.dpf, 0) / active3d.length).toFixed(1)),
+      };
+    }
+    return { ...b, compositorSamples: undefined, compositorActive3d };
+  });
   report.frames = benchmark?.frames ?? [];
+  report.compositorActive3d = benchmark?.compositorActive3d ?? null;
   report.flipTimings = benchmark?.flipTimings;
   report.workerErrors = benchmark?.workerErrors ?? [];
   report.timingDrops = benchmark?.timingDrops;
@@ -433,4 +463,4 @@ try {
   await lock.close();
   await unlink(lockPath);
 }
-console.log(JSON.stringify({ output, completed: report.completed, status: report.status, failures: report.failures }));
+console.log(JSON.stringify({ output, completed: report.completed, compositorActive3d: report.compositorActive3d, status: report.status, failures: report.failures }));

@@ -258,14 +258,139 @@ function compileVertexSource(words, sourceIndex, d0, d1, d3, referencedInputs, c
   return expression;
 }
 
+const VertexControlFlowOpcodes = new Set([8, 9, 10, 11, 12, 17, 18]);
+
+function decodeVertexInstruction(view, instruction) {
+  const base = instruction * 16;
+  const words = [0, 4, 8, 12].map((offset) => view.getUint32(base + offset, true));
+  const d0 = {
+    addrSwizzle: bits(words[0], 0, 2),
+    condSwizzle: [bits(words[0], 8, 2), bits(words[0], 6, 2), bits(words[0], 4, 2), bits(words[0], 2, 2)],
+    cond: bits(words[0], 10, 3),
+    condTestEnable: Boolean(bits(words[0], 13, 1)),
+    condUpdateEnable0: Boolean(bits(words[0], 14, 1)),
+    destinationTemp: bits(words[0], 15, 6),
+    addrRegSel: bits(words[0], 24, 1),
+    condRegSel: bits(words[0], 25, 1),
+    saturate: Boolean(bits(words[0], 26, 1)),
+    condUpdateEnable1: Boolean(bits(words[0], 29, 1)),
+    vectorResult: Boolean(bits(words[0], 30, 1)),
+  };
+  const d1 = {
+    inputSource: bits(words[1], 8, 4),
+    constantSource: bits(words[1], 12, 10),
+    vectorOpcode: bits(words[1], 22, 5),
+    scalarOpcode: bits(words[1], 27, 5),
+  };
+  const d3 = {
+    end: Boolean(bits(words[3], 0, 1)),
+    indexConstant: Boolean(bits(words[3], 1, 1)),
+    destination: bits(words[3], 2, 5),
+    scalarDestinationTemp: bits(words[3], 7, 6),
+    vectorMask: [16, 15, 14, 13].map((bit) => Boolean(bits(words[3], bit, 1))),
+    scalarMask: [20, 19, 18, 17].map((bit) => Boolean(bits(words[3], bit, 1))),
+    branchIndex: bits(words[3], 23, 5),
+    brbCondTrue: Boolean(bits(words[3], 28, 1)),
+  };
+  // VertexProgramDecompiler::GetAddr(): (d0.iaddrh2 << 9) | (d2.iaddrh << 3) | d3.iaddrl
+  const iaddr = (bits(words[0], 23, 1) << 9) | (bits(words[2], 0, 6) << 3) | bits(words[3], 29, 3);
+  return { words, d0, d1, d3, iaddr };
+}
+
+function vertexCondOp(cond) {
+  switch (cond) {
+    case 1: return "<";
+    case 2: return "==";
+    case 3: return "<=";
+    case 4: return ">";
+    case 5: return "!=";
+    case 6: return ">=";
+    default: return null;
+  }
+}
+
+function vertexBranchCondExpr(d0) {
+  if (d0.cond === 0) return "false";
+  if (d0.cond === 7) return "true";
+  const op = vertexCondOp(d0.cond);
+  const swz = d0.condSwizzle.map((c) => "xyzw"[c]).join("");
+  return `any(vpCc[${d0.condRegSel}].${swz} ${op} vec4f(0.0))`;
+}
+
+function vertexBooleanCondExpr(d3) {
+  const op = d3.brbCondTrue ? "!=" : "==";
+  return `((bitcast<u32>(rsxVertexState.environment[4].y) & (1u << ${d3.branchIndex}u)) ${op} 0u)`;
+}
+
+function emitVertexMaskedWrite(lines, targetExpr, valueExpr, mask, d0, indent) {
+  const op = d0.condTestEnable ? vertexCondOp(d0.cond) : null;
+  if (d0.condTestEnable && d0.cond === 0) return;
+  for (let component = 0; component < 4; component += 1) {
+    if (!mask[component]) continue;
+    const channel = "xyzw"[component];
+    if (op) {
+      const ccCh = "xyzw"[d0.condSwizzle[component]];
+      lines.push(`${indent}if (vpCc[${d0.condRegSel}].${ccCh} ${op} 0.0) { ${targetExpr}.${channel} = ${valueExpr}.${channel}; }`);
+    } else {
+      lines.push(`${indent}${targetExpr}.${channel} = ${valueExpr}.${channel};`);
+    }
+  }
+}
+
 function compileVertexProgram(packet) {
   const program = packet.sections[SectionKind.vertexProgram].bytes;
   if (program.byteLength % 16 !== 0) throw new Error("unaligned RSX vertex program");
   const view = new DataView(program.buffer, program.byteOffset, program.byteLength);
+  const instructionCount = program.byteLength / 16;
+  const decoded = Array.from({ length: instructionCount }, (_, idx) => decodeVertexInstruction(view, idx));
+
+  // Reachability walk from entry so we only lower reachable blocks and detect control flow / cc usage.
+  const reachable = new Set();
+  const blockLeaders = new Set();
+  const queue = [];
+  let hasControlFlow = false;
+  let usesConditionCodes = false;
+  const enqueue = (pc, isLeader) => {
+    if (pc < 0 || pc >= instructionCount) return;
+    if (isLeader) blockLeaders.add(pc);
+    if (!reachable.has(pc)) {
+      reachable.add(pc);
+      queue.push(pc);
+    }
+  };
+  enqueue(packet.vertexProgramEntry, true);
+  while (queue.length) {
+    const pc = queue.shift();
+    const { d0, d1, d3, iaddr } = decoded[pc];
+    if (d0.condTestEnable || d0.condUpdateEnable0 || d0.condUpdateEnable1) usesConditionCodes = true;
+    const sca = d1.scalarOpcode;
+    if (VertexControlFlowOpcodes.has(sca)) {
+      hasControlFlow = true;
+      if (sca === 8 || sca === 9 || sca === 10 || sca === 11 || sca === 12) {
+        if (d0.cond !== 0 && d0.cond !== 7) usesConditionCodes = true;
+      }
+      if (sca === 8 || sca === 9) {
+        if (d0.cond !== 0) enqueue(iaddr, true);
+        if (d0.cond !== 7 && !d3.end) enqueue(pc + 1, true);
+      } else if (sca === 17) {
+        enqueue(iaddr, true);
+        if (!d3.end) enqueue(pc + 1, true);
+      } else if (sca === 10 || sca === 11 || sca === 18) {
+        if (sca === 18 || d0.cond !== 0) enqueue(iaddr, true);
+        if (!d3.end) enqueue(pc + 1, true);
+      } else if (sca === 12) {
+        if (d0.cond !== 7 && !d3.end) enqueue(pc + 1, true);
+      }
+    } else if (!d3.end) {
+      enqueue(pc + 1, false);
+    }
+  }
+
   const lines = [
     "var temporary: array<vec4f, 32>;",
     "var address: array<vec4i, 2>;",
     "var destination: array<vec4f, 16>;",
+    ...(usesConditionCodes ? ["var vpCc: array<vec4f, 2> = array<vec4f, 2>(vec4f(0.0), vec4f(0.0));"] : []),
     ...Array.from({ length: 16 }, (_, index) => `destination[${index}] = vec4f(0.0, 0.0, 0.0, 1.0);`),
   ];
   const opcodes = [];
@@ -273,118 +398,159 @@ function compileVertexProgram(packet) {
   const referencedInputs = new Set();
   const constantRange = { min: 468, max: 0 };
   let emitted = 0;
-  for (let instruction = packet.vertexProgramEntry; instruction * 16 < program.byteLength; instruction += 1) {
-    const base = instruction * 16;
-    const words = [0, 4, 8, 12].map((offset) => view.getUint32(base + offset, true));
-    const d0 = {
-      addrSwizzle: bits(words[0], 0, 2),
-      destinationTemp: bits(words[0], 15, 6),
-      addrRegSel: bits(words[0], 24, 1),
-      saturate: Boolean(bits(words[0], 26, 1)),
-      vectorResult: Boolean(bits(words[0], 30, 1)),
-    };
-    const d1 = {
-      inputSource: bits(words[1], 8, 4),
-      constantSource: bits(words[1], 12, 10),
-      vectorOpcode: bits(words[1], 22, 5),
-      scalarOpcode: bits(words[1], 27, 5),
-    };
-    const d3 = {
-      end: Boolean(bits(words[3], 0, 1)),
-      indexConstant: Boolean(bits(words[3], 1, 1)),
-      destination: bits(words[3], 2, 5),
-      scalarDestinationTemp: bits(words[3], 7, 6),
-      vectorMask: [16, 15, 14, 13].map((bit) => Boolean(bits(words[3], bit, 1))),
-      scalarMask: [20, 19, 18, 17].map((bit) => Boolean(bits(words[3], bit, 1))),
-    };
+
+  const emitInstruction = (pc, indent) => {
+    const { words, d0, d1, d3, iaddr } = decoded[pc];
     if (d1.vectorOpcode !== 0) {
-      const a = compileVertexSource(words, 0, d0, d1, d3, referencedInputs, constantRange);
       if (d1.vectorOpcode === 13) {
+        const a = compileVertexSource(words, 0, d0, d1, d3, referencedInputs, constantRange);
         const result = `vertexVectorValue${emitted++}`;
-        lines.push(`let ${result} = vec4i(floor(${a}));`);
+        lines.push(`${indent}let ${result} = vec4i(floor(${a}));`);
         const addrIdx = d0.destinationTemp & 1;
         for (let component = 0; component < 4; component += 1) {
           if (!d3.vectorMask[component]) continue;
           const channel = "xyzw"[component];
-          lines.push(`address[${addrIdx}].${channel} = ${result}.${channel};`);
+          lines.push(`${indent}address[${addrIdx}].${channel} = ${result}.${channel};`);
         }
         opcodes.push(d1.vectorOpcode);
       } else {
         let value;
-        if (d1.vectorOpcode === 1) value = a;
-        else if (d1.vectorOpcode === 2) value = `(${a} * ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
-        else if (d1.vectorOpcode === 3) value = `(${a} + ${compileVertexSource(words, 2, d0, d1, d3, referencedInputs, constantRange)})`;
-        else if (d1.vectorOpcode === 4) value = `fma(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)}, ${compileVertexSource(words, 2, d0, d1, d3, referencedInputs, constantRange)})`;
-        else if (d1.vectorOpcode === 5) value = `vec4f(dot(${a}.xyz, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)}.xyz))`;
-        else if (d1.vectorOpcode === 6) {
-          const b = compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange);
-          value = `vec4f(dot(${a}.xyz, ${b}.xyz) + ${b}.w)`;
-        } else if (d1.vectorOpcode === 7) value = `vec4f(dot(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)}))`;
-        else if (d1.vectorOpcode === 8) {
-          const b = compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange);
-          value = `vec4f(1.0, ${a}.y * ${b}.y, ${a}.z, ${b}.w)`;
-        } else if (d1.vectorOpcode === 9) value = `min(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
-        else if (d1.vectorOpcode === 10) value = `max(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
-        else if ([11, 12, 16, 18, 19, 20].includes(d1.vectorOpcode)) {
-          const comparison = new Map([[11, "<"], [12, ">="], [16, "=="], [18, ">"], [19, "<="], [20, "!="]]).get(d1.vectorOpcode);
-          value = `select(vec4f(0.0), vec4f(1.0), ${a} ${comparison} ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
-        } else if (d1.vectorOpcode === 14) value = `fract(${a})`;
-        else if (d1.vectorOpcode === 15) value = `floor(${a})`;
-        else if (d1.vectorOpcode === 17) value = "vec4f(0.0)";
+        if (d1.vectorOpcode === 17) value = "vec4f(0.0)";
         else if (d1.vectorOpcode === 21) value = "vec4f(1.0)";
-        else if (d1.vectorOpcode === 22) value = `sign(${a})`;
-        else throw new Error(`RSX vector vertex opcode ${d1.vectorOpcode} is not yet translated`);
+        else {
+          const a = compileVertexSource(words, 0, d0, d1, d3, referencedInputs, constantRange);
+          if (d1.vectorOpcode === 1) value = a;
+          else if (d1.vectorOpcode === 2) value = `(${a} * ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
+          else if (d1.vectorOpcode === 3) value = `(${a} + ${compileVertexSource(words, 2, d0, d1, d3, referencedInputs, constantRange)})`;
+          else if (d1.vectorOpcode === 4) value = `fma(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)}, ${compileVertexSource(words, 2, d0, d1, d3, referencedInputs, constantRange)})`;
+          else if (d1.vectorOpcode === 5) value = `vec4f(dot(${a}.xyz, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)}.xyz))`;
+          else if (d1.vectorOpcode === 6) {
+            const b = compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange);
+            value = `vec4f(dot(${a}.xyz, ${b}.xyz) + ${b}.w)`;
+          } else if (d1.vectorOpcode === 7) value = `vec4f(dot(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)}))`;
+          else if (d1.vectorOpcode === 8) {
+            const b = compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange);
+            value = `vec4f(1.0, ${a}.y * ${b}.y, ${a}.z, ${b}.w)`;
+          } else if (d1.vectorOpcode === 9) value = `min(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
+          else if (d1.vectorOpcode === 10) value = `max(${a}, ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
+          else if ([11, 12, 16, 18, 19, 20].includes(d1.vectorOpcode)) {
+            const comparison = new Map([[11, "<"], [12, ">="], [16, "=="], [18, ">"], [19, "<="], [20, "!="]]).get(d1.vectorOpcode);
+            value = `select(vec4f(0.0), vec4f(1.0), ${a} ${comparison} ${compileVertexSource(words, 1, d0, d1, d3, referencedInputs, constantRange)})`;
+          } else if (d1.vectorOpcode === 14) value = `fract(${a})`;
+          else if (d1.vectorOpcode === 15) value = `floor(${a})`;
+          else if (d1.vectorOpcode === 22) value = `sign(${a})`;
+          else throw new Error(`RSX vector vertex opcode ${d1.vectorOpcode} is not yet translated`);
+        }
         if (d0.saturate) value = `clamp(${value}, vec4f(0.0), vec4f(1.0))`;
         const result = `vertexVectorValue${emitted++}`;
-        lines.push(`let ${result} = ${value};`);
-        for (let component = 0; component < 4; component += 1) {
-          if (!d3.vectorMask[component]) continue;
-          const channel = "xyzw"[component];
-          if (d0.destinationTemp !== 0x3f) lines.push(`temporary[${d0.destinationTemp}].${channel} = ${result}.${channel};`);
-          if (d0.vectorResult && d3.destination < 16) lines.push(`destination[${d3.destination}].${channel} = ${result}.${channel};`);
-        }
+        lines.push(`${indent}let ${result} = ${value};`);
+        if (d0.destinationTemp !== 0x3f) emitVertexMaskedWrite(lines, `temporary[${d0.destinationTemp}]`, result, d3.vectorMask, d0, indent);
+        if (d0.vectorResult && d3.destination < 16) emitVertexMaskedWrite(lines, `destination[${d3.destination}]`, result, d3.vectorMask, d0, indent);
+        if (d0.condUpdateEnable0) emitVertexMaskedWrite(lines, `vpCc[${d0.condRegSel}]`, result, d3.vectorMask, d0, indent);
         opcodes.push(d1.vectorOpcode);
       }
     }
     if (d1.scalarOpcode !== 0) {
-      if (d1.scalarOpcode === 8 || d1.scalarOpcode === 9 || d1.scalarOpcode === 10 || d1.scalarOpcode === 11 || d1.scalarOpcode === 12) {
-        // Control-flow scalar opcodes (BRA=8, BRI=9, CAL=10, CLI=11, RET=12):
-        // src2 bits encode iaddr rather than a source register, so handle before compileVertexSource.
-        const cond = bits(words[0], 10, 3);
-        const iaddr = (bits(words[2], 0, 2) << 7) | bits(words[3], 25, 7);
-        scalarOpcodes.push(d1.scalarOpcode);
-        if ((d1.scalarOpcode === 8 || d1.scalarOpcode === 9) && cond === 7 && iaddr > instruction && iaddr * 16 < program.byteLength) {
-          instruction = iaddr - 1;
+      const sca = d1.scalarOpcode;
+      if (VertexControlFlowOpcodes.has(sca)) {
+        scalarOpcodes.push(sca);
+        const nextPc = d3.end || pc + 1 >= instructionCount ? "0xffffffffu" : `${pc + 1}u`;
+        const targetPc = iaddr < instructionCount ? `${iaddr}u` : "0xffffffffu";
+        if (sca === 8 || sca === 9 || sca === 17) {
+          const condExpr = sca === 17 ? vertexBooleanCondExpr(d3) : vertexBranchCondExpr(d0);
+          if (condExpr === "true") lines.push(`${indent}vpPc = ${targetPc};`);
+          else if (condExpr === "false") lines.push(`${indent}vpPc = ${nextPc};`);
+          else lines.push(`${indent}if (${condExpr}) { vpPc = ${targetPc}; } else { vpPc = ${nextPc}; }`);
+        } else if (sca === 10 || sca === 11 || sca === 18) {
+          const condExpr = sca === 18 ? vertexBooleanCondExpr(d3) : vertexBranchCondExpr(d0);
+          const pushStmt = `if (vpSp < 8u) { vpCallStack[vpSp] = ${nextPc}; vpSp += 1u; } vpPc = ${targetPc};`;
+          if (condExpr === "true") lines.push(`${indent}${pushStmt}`);
+          else if (condExpr === "false") lines.push(`${indent}vpPc = ${nextPc};`);
+          else lines.push(`${indent}if (${condExpr}) { ${pushStmt} } else { vpPc = ${nextPc}; }`);
+        } else if (sca === 12) {
+          const condExpr = vertexBranchCondExpr(d0);
+          const popStmt = `if (vpSp > 0u) { vpSp -= 1u; vpPc = vpCallStack[vpSp]; } else { vpPc = 0xffffffffu; }`;
+          if (condExpr === "true") lines.push(`${indent}${popStmt}`);
+          else if (condExpr === "false") lines.push(`${indent}vpPc = ${nextPc};`);
+          else lines.push(`${indent}if (${condExpr}) { ${popStmt} } else { vpPc = ${nextPc}; }`);
         }
-        if (d3.end) break;
-        continue;
+        return true;
       }
-      const source = compileVertexSource(words, 2, d0, d1, d3, referencedInputs, constantRange);
-      let value;
-      if (d1.scalarOpcode === 1) value = `vec4f(${source}.x)`;
-      else if (d1.scalarOpcode === 2) value = `vec4f(1.0 / ${source}.x)`;
-      else if (d1.scalarOpcode === 3) value = `vec4f(clamp(1.0 / ${source}.x, 5.42101e-20, 1.884467e19))`;
-      else if (d1.scalarOpcode === 4) value = `vec4f(inverseSqrt(${source}.x))`;
-      else if (d1.scalarOpcode === 5) value = `vec4f(exp(${source}.x))`;
-      else if (d1.scalarOpcode === 6) value = `vec4f(log(${source}.x))`;
-      else if (d1.scalarOpcode === 7) value = `vec4f(1.0, max(${source}.x, 0.0), select(0.0, exp2(${source}.w * log2(max(${source}.y, 1e-10))), ${source}.x > 0.0), 1.0)`;
-      else if (d1.scalarOpcode === 13) value = `vec4f(log2(${source}.x))`;
-      else if (d1.scalarOpcode === 14) value = `vec4f(exp2(${source}.x))`;
-      else if (d1.scalarOpcode === 15) value = `vec4f(sin(${source}.x))`;
-      else if (d1.scalarOpcode === 16) value = `vec4f(cos(${source}.x))`;
-      else throw new Error(`RSX scalar vertex opcode ${d1.scalarOpcode} is not yet translated`);
-      if (d0.saturate) value = `clamp(${value}, vec4f(0.0), vec4f(1.0))`;
-      const result = `vertexScalarValue${emitted++}`;
-      lines.push(`let ${result} = ${value};`);
-      for (let component = 0; component < 4; component += 1) {
-        if (!d3.scalarMask[component]) continue;
-        const channel = "xyzw"[component];
-        if (d3.scalarDestinationTemp !== 0x3f) lines.push(`temporary[${d3.scalarDestinationTemp}].${channel} = ${result}.${channel};`);
-        else if (!d0.vectorResult && d3.destination < 16) lines.push(`destination[${d3.destination}].${channel} = ${result}.${channel};`);
+      if (sca === 19 || sca === 20) {
+        // PSH / POP: RPCS3 VertexProgramDecompiler logs and ignores these.
+        scalarOpcodes.push(sca);
+      } else {
+        const source = compileVertexSource(words, 2, d0, d1, d3, referencedInputs, constantRange);
+        let value;
+        if (sca === 1) value = `vec4f(${source}.x)`;
+        else if (sca === 2) value = `vec4f(1.0 / ${source}.x)`;
+        else if (sca === 3) value = `vec4f(clamp(1.0 / ${source}.x, 5.42101e-20, 1.884467e19))`;
+        else if (sca === 4) value = `vec4f(inverseSqrt(${source}.x))`;
+        else if (sca === 5) value = `vec4f(exp(${source}.x))`;
+        else if (sca === 6) value = `vec4f(log(${source}.x))`;
+        else if (sca === 7) value = `vec4f(1.0, max(${source}.x, 0.0), select(0.0, exp2(${source}.w * log2(max(${source}.y, 1e-10))), ${source}.x > 0.0), 1.0)`;
+        else if (sca === 13) value = `vec4f(log2(${source}.x))`;
+        else if (sca === 14) value = `vec4f(exp2(${source}.x))`;
+        else if (sca === 15) value = `vec4f(sin(${source}.x))`;
+        else if (sca === 16) value = `vec4f(cos(${source}.x))`;
+        else throw new Error(`RSX scalar vertex opcode ${sca} is not yet translated`);
+        if (d0.saturate) value = `clamp(${value}, vec4f(0.0), vec4f(1.0))`;
+        const result = `vertexScalarValue${emitted++}`;
+        lines.push(`${indent}let ${result} = ${value};`);
+        if (d3.scalarDestinationTemp !== 0x3f) emitVertexMaskedWrite(lines, `temporary[${d3.scalarDestinationTemp}]`, result, d3.scalarMask, d0, indent);
+        else if (!d0.vectorResult && d3.destination < 16) emitVertexMaskedWrite(lines, `destination[${d3.destination}]`, result, d3.scalarMask, d0, indent);
+        if (d0.condUpdateEnable1) emitVertexMaskedWrite(lines, `vpCc[${d0.condRegSel}]`, result, d3.scalarMask, d0, indent);
+        scalarOpcodes.push(sca);
       }
-      scalarOpcodes.push(d1.scalarOpcode);
     }
-    if (d3.end) break;
+    return false;
+  };
+
+  if (!hasControlFlow) {
+    for (let pc = packet.vertexProgramEntry; pc < instructionCount; pc += 1) {
+      emitInstruction(pc, "");
+      if (decoded[pc].d3.end) break;
+    }
+  } else {
+    const sortedLeaders = [...blockLeaders].sort((a, b) => a - b);
+    lines.push(
+      `var vpPc: u32 = ${packet.vertexProgramEntry}u;`,
+      "var vpCallStack: array<u32, 8>;",
+      "var vpSp: u32 = 0u;",
+      "for (var vpStep: u32 = 0u; vpStep < 1024u; vpStep += 1u) {",
+      "  switch (vpPc) {",
+    );
+    for (const leader of sortedLeaders) {
+      lines.push(`    case ${leader}u: {`);
+      let pc = leader;
+      let terminated = false;
+      while (pc < instructionCount && reachable.has(pc)) {
+        if (pc !== leader && blockLeaders.has(pc)) {
+          lines.push(`      vpPc = ${pc}u;`);
+          terminated = true;
+          break;
+        }
+        const branched = emitInstruction(pc, "      ");
+        if (branched) {
+          terminated = true;
+          break;
+        }
+        if (decoded[pc].d3.end) {
+          lines.push("      vpPc = 0xffffffffu;");
+          terminated = true;
+          break;
+        }
+        pc += 1;
+      }
+      if (!terminated) lines.push("      vpPc = 0xffffffffu;");
+      lines.push("    }");
+    }
+    lines.push(
+      "    default: { vpPc = 0xffffffffu; }",
+      "  }",
+      "  if (vpPc == 0xffffffffu) { break; }",
+      "}",
+    );
   }
   if (packet.vertexProgramControl === 0) lines.push("destination[3] = destination[1];", "destination[4] = destination[2];");
   lines.push(
@@ -2144,7 +2310,7 @@ function renderTargetState(packet) {
 function rasterState(packet) {
   const state = packet.resolvedState;
   const frontFaceValue = state.frontFaceMode;
-  const frontFace = new Map([[0x0900, "ccw"], [0x0901, "cw"]]).get(frontFaceValue);
+  const frontFace = new Map([[0x0900, "cw"], [0x0901, "ccw"]]).get(frontFaceValue);
   if (!frontFace) throw new Error(`unsupported RSX front-face mode 0x${frontFaceValue.toString(16)}`);
   const cullEnabled = state.cullFaceEnabled;
   const cullFaceValue = state.cullFaceMode;

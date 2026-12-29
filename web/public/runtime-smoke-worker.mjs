@@ -1197,6 +1197,7 @@ scope.addEventListener("message", async (event) => {
       module.rpcs3OnCapture = (data) => scope.postMessage({ type: "runtime-capture", frame: data.frame, bitmap: data.rpcs3Capture }, [data.rpcs3Capture]);
       module.rpcs3OnFrameHash = (hash) => scope.postMessage({ type: "runtime-frame-hash", hash });
       module.rpcs3OnPresented = (frame) => scope.postMessage({ type: "runtime-presented", frame });
+      module.rpcs3OnGpuDone = (info) => scope.postMessage({ type: "runtime-gpu-done", frame: info.frame, doneMs: info.doneMs, submitMs: info.submitMs });
       module.rpcs3OnWorkerError = (err) => {
         const memBytes = (mainMemory ?? module?.wasmMemory ?? module?.HEAPU8)?.buffer?.byteLength ?? 0;
         const heapInfo = memBytes ? ` [wasmHeap=${(memBytes / 1048576).toFixed(1)}MiB]` : "";
@@ -1553,7 +1554,7 @@ scope.addEventListener("message", async (event) => {
       const isSafariUa = typeof navigator !== "undefined" && /Safari/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
       const effectiveSpuHotThreshold = Number(event.data.spuHotThreshold) > 0
         ? Number(event.data.spuHotThreshold)
-        : (isSafariUa && spuDecoder === "asmjit" ? 128 : (autoRecomp ? 1 : 0));
+        : (isSafariUa && spuDecoder === "asmjit" ? 16 : 0);
       if (effectiveSpuHotThreshold > 0) {
         module.ccall("rpcs3_web_spu_set_hot_threshold", null, ["number"], [effectiveSpuHotThreshold]);
       }

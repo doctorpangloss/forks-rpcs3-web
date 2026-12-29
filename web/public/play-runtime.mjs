@@ -1,4 +1,5 @@
 import { readGamepad, samePadState } from "./rpcs3-gamepad.mjs";
+import { createFpsMeter, formatHudStatus } from "./rpcs3-fps-meter.mjs";
 import { runtimeOptions, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
 import { existsInOPFS, importFromLibrary, listOPFS } from "./rpcs3-storage.mjs";
 
@@ -34,16 +35,17 @@ let worker;
 let stopped = false;
 let frameCount = 0;
 let presentedFrames = 0;
-let frameWindowStart = performance.now();
-let frameWindowCount = 0;
-let lastFrameWallMs = performance.now();
 let lastTotalDraws = 0;
-const recentFrameIntervals = [];
-let currentStatus = { state: "booting", frames: 0, fps: 0, dpf: 0, msPerFrame: 0, p95Ms: 0 };
+const fpsMeter = createFpsMeter({ windowSize: 120 });
+let rafLoopId = 0;
+let currentStatus = { state: "booting", frames: 0, fps: 0, onePercentLowFps: 0, guestFps: 0, dpf: 0, msPerFrame: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
 // Monotonic session timer: performance.now() is not affected by wall-clock adjustments, so it is
 // the stable reference for "how long has the session been running" (movie streaming included).
 const sessionStart = performance.now();
 const benchmarkFrames = [];
+const compositorSamples = [];
+let lastCompositorRafTs = null;
+let lastCompositorPresented = 0;
 const flipTimings = [];
 const workerErrors = [];
 let timingDrops = 0;
@@ -102,10 +104,51 @@ function sendPad(state = controlState()) {
   });
 }
 
+function renderHud(nowTs = performance.now()) {
+  const snap = fpsMeter.snapshot(nowTs);
+  currentStatus.fps = snap.fps;
+  currentStatus.onePercentLowFps = snap.onePercentLowFps;
+  currentStatus.guestFps = snap.guestFps;
+  currentStatus.msPerFrame = snap.p50Ms;
+  currentStatus.p95Ms = snap.p95Ms;
+  currentStatus.p99Ms = snap.p99Ms;
+  currentStatus.maxMs = snap.maxMs;
+  currentStatus.frameMetrics = snap;
+  statusElement.textContent = formatHudStatus(currentStatus.state, snap, currentStatus.dpf ?? 0);
+}
+
+function startRafMeter() {
+  if (rafLoopId) return;
+  const tick = (rafTs) => {
+    if (stopped) { rafLoopId = 0; return; }
+    const deltaPresented = presentedFrames - lastCompositorPresented;
+    if (deltaPresented > 0) {
+      if (lastCompositorRafTs !== null && search.has("benchmark") && compositorSamples.length < benchmarkLimit) {
+        compositorSamples.push({
+          t: Number(rafTs.toFixed(2)),
+          dt: Number((rafTs - lastCompositorRafTs).toFixed(2)),
+          presented: presentedFrames,
+          dropped: deltaPresented - 1,
+          flipId: frameCount,
+          dpf: currentStatus.dpf ?? 0,
+        });
+      }
+      lastCompositorRafTs = rafTs;
+      lastCompositorPresented = presentedFrames;
+    }
+    if (fpsMeter.onRaf(rafTs) && currentStatus.state === "running") {
+      renderHud(rafTs);
+    }
+    rafLoopId = requestAnimationFrame(tick);
+  };
+  rafLoopId = requestAnimationFrame(tick);
+}
+
 function updateStatus(frame) {
   const count = guestFrames(frame);
-  frameWindowCount += Math.max(0, count - frameCount);
   frameCount = count;
+  const now = performance.now();
+  fpsMeter.onGuestFlip(count, now);
   if (!introSkipDone) {
     const drew = frame.directStats?.draws ?? 0;
     const pd = drew - introSkipDraws;
@@ -118,8 +161,7 @@ function updateStatus(frame) {
         detailElement.textContent = `gameplay at guest-frame ${count} (dpf=${Math.round(pd)}/${introDrawsRun}); snapping clocks_scale to 100`;
         worker.postMessage({ type: "set-clock-scale", percent: 100 });
         // Restart the FPS window at the gameplay anchor so the movie is excluded from timing.
-        frameWindowStart = performance.now();
-        frameWindowCount = 0;
+        fpsMeter.reset();
       }
     } else if (pd > 0) {
       introSkipHighCount = 0;
@@ -154,33 +196,23 @@ function updateStatus(frame) {
     ppuRegistered: frame.ppuJitReport?.registered,
     ppuPending: frame.ppuJitReport?.pending,
   });
-  const now = performance.now();
-  const dtMs = now - lastFrameWallMs;
-  lastFrameWallMs = now;
-  if (dtMs > 0 && dtMs < 10_000) {
-    recentFrameIntervals.push(dtMs);
-    if (recentFrameIntervals.length > 120) recentFrameIntervals.shift();
-  }
   const draws = frame.directStats?.draws ?? 0;
   const dpf = Math.max(0, draws - lastTotalDraws);
   lastTotalDraws = draws;
-  const elapsed = now - frameWindowStart;
-  if (elapsed >= 500) {
-    currentStatus.fps = frameWindowCount * 1000 / elapsed;
-    frameWindowStart = now;
-    frameWindowCount = 0;
-  }
-  const sortedDt = recentFrameIntervals.length ? [...recentFrameIntervals].sort((a, b) => a - b) : [];
-  const p50Ms = sortedDt.length ? sortedDt[Math.floor((sortedDt.length - 1) * 0.5)] : 0;
-  const p95Ms = sortedDt.length ? sortedDt[Math.floor((sortedDt.length - 1) * 0.95)] : 0;
+  const snap = fpsMeter.snapshot(now);
   currentStatus = {
     state: draws > 0 ? "running" : "starting",
     frames: frameCount,
     presented: presentedFrames,
-    fps: currentStatus.fps,
+    fps: snap.fps,
+    onePercentLowFps: snap.onePercentLowFps,
+    guestFps: snap.guestFps,
     dpf,
-    msPerFrame: Number(p50Ms.toFixed(1)),
-    p95Ms: Number(p95Ms.toFixed(1)),
+    msPerFrame: snap.p50Ms,
+    p95Ms: snap.p95Ms,
+    p99Ms: snap.p99Ms,
+    maxMs: snap.maxMs,
+    frameMetrics: snap,
     draws,
     ppuInstructions: frame.ppuInstructions,
     spuInstructions: frame.spuInstructions,
@@ -219,7 +251,7 @@ function updateStatus(frame) {
       ppu: frame.spuLlvm.ppu,
     },
   };
-  statusElement.textContent = `${currentStatus.state} · ${currentStatus.fps.toFixed(1)} fps · ${currentStatus.msPerFrame.toFixed(1)}ms (p95 ${currentStatus.p95Ms.toFixed(1)}ms) · ${currentStatus.dpf} dpf`;
+  statusElement.textContent = formatHudStatus(currentStatus.state, snap, currentStatus.dpf);
   const elapsedSec = Math.max(0, performance.now() - sessionStart) / 1000;
   const elapsedMin = Math.floor(elapsedSec / 60);
   detailElement.textContent = `${draws.toLocaleString()} draws · ${(frame.ppuInstructions ?? 0).toLocaleString()} PPU`
@@ -265,6 +297,8 @@ async function start() {
   if (worker) return;
   stopped = false;
   presentedFrames = 0;
+  fpsMeter.reset();
+  startRafMeter();
   await prepareStorage();
   const localAotDisabled = search.get("localAot") === "0";
   // With a suspending core the RSX thread yields between flips, so it can render into the displayed
@@ -351,11 +385,17 @@ async function start() {
     }
     if (event.data?.type === "runtime-present") {
       presentedFrames += 1;
+      fpsMeter.onPresent();
       directView?.transferFromImageBitmap(event.data.bitmap);
       return;
     }
     if (event.data?.type === "runtime-presented") {
       presentedFrames += 1;
+      fpsMeter.onPresent();
+      return;
+    }
+    if (event.data?.type === "runtime-gpu-done") {
+      fpsMeter.onGpuDone(event.data.doneMs ?? performance.now(), event.data.submitMs);
       return;
     }
     if (event.data?.type !== "runtime-result" && event.data?.type !== "runtime-frame") return;
@@ -448,6 +488,7 @@ async function start() {
 
 async function stop(options = {}) {
   stopped = true;
+  if (rafLoopId) { cancelAnimationFrame(rafLoopId); rafLoopId = 0; }
   const active = worker;
   if (!active) return;
   const saveState = Boolean(options?.saveState || search.get("saveState") === "1");
@@ -541,7 +582,7 @@ window.__rpcs3Playable = {
   start,
   stop,
   status: () => ({ ...currentStatus, workerErrorCount: workerErrors.length }),
-  benchmark: () => ({ schemaVersion: 2, frames: benchmarkFrames.slice(), flipTimings: flipTimings.slice(), workerErrors: workerErrors.slice(0, 100), timingDrops: timingDrops + retainedTimingDrops, observationDrops, status: { ...currentStatus } }),
+  benchmark: () => ({ schemaVersion: 3, frames: benchmarkFrames.slice(), compositorSamples: compositorSamples.slice(), flipTimings: flipTimings.slice(), workerErrors: workerErrors.slice(0, 100), timingDrops: timingDrops + retainedTimingDrops, observationDrops, status: { ...currentStatus } }),
   benchmarkLatest: () => ({ lastFrame: benchmarkFrames.at(-1), workerErrorCount: workerErrors.length, status: { ...currentStatus } }),
   setPad: (state) => worker?.postMessage({ type: "pad", state }),
   setClockScale: (percent) => worker?.postMessage({ type: "set-clock-scale", percent }),

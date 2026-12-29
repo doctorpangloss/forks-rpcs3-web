@@ -653,6 +653,13 @@ EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUT
 		}
 		self.postMessage({ rpcs3Capture: bitmap, frame }, [bitmap]);
 	}
+	const gpuForDone = WebGPU.getJsObject(device);
+	const submitMs = performance.now();
+	if (gpuForDone?.queue?.onSubmittedWorkDone) {
+		gpuForDone.queue.onSubmittedWorkDone().then(() => {
+			self.postMessage({ rpcs3GpuDone: { frame, submitMs, doneMs: performance.now() } });
+		}, () => {});
+	}
 	self.postMessage({ rpcs3Presented: frame });
 	await self.__rpcs3YieldPresentation();
 });
@@ -1932,6 +1939,7 @@ u64 WebGPUDirectGSRender::ring_allocate(ring_buffer& ring, u64 bytes, WGPUBuffer
 		const u64 min_initial = compact_host_heap
 			? (&ring == &m_stream_ring ? (8ull << 20)
 				: &ring == &m_transient_ring ? (2ull << 20)
+				: &ring == &m_index_ring ? (4ull << 20)
 				: (usage & WGPUBufferUsage_Storage) ? (4ull << 20) : (2ull << 20))
 			: (&ring == &m_stream_ring ? (64ull << 20)
 				: &ring == &m_transient_ring ? (16ull << 20)
@@ -2573,7 +2581,10 @@ WGPURenderPipeline WebGPUDirectGSRender::get_pipeline(const pipeline_key& key, c
 	descriptor.vertex.entryPoint = sv("vertex_main");
 	descriptor.primitive.topology = topology;
 	descriptor.primitive.stripIndexFormat = strip_index_format;
-	descriptor.primitive.frontFace = state.front_face_mode == 0x0901 ? WGPUFrontFace_CW : WGPUFrontFace_CCW;
+	// CELL_GCM_CW (0x0900) -> WGPUFrontFace_CW, CELL_GCM_CCW (0x0901) -> WGPUFrontFace_CCW.
+	// WebGPU's NDC (+Y up) -> framebuffer (+Y down) viewport transform cancels the shader's -y flip,
+	// so screen-space winding matches Vulkan (VKGSRender.cpp:199-200) identically.
+	descriptor.primitive.frontFace = state.front_face_mode == 0x0901 ? WGPUFrontFace_CCW : WGPUFrontFace_CW;
 	descriptor.primitive.cullMode = !state.cull_face_enabled ? WGPUCullMode_None : state.cull_face_mode == 0x0404 ? WGPUCullMode_Front : WGPUCullMode_Back;
 	descriptor.multisample.count = 1;
 	descriptor.multisample.mask = 0xffffffff;
@@ -3407,7 +3418,9 @@ void WebGPUDirectGSRender::end()
 	m_stats.draw_attempts++;
 	const bool valid_target = m_ready && m_graphics_state.test(rsx::rtt_config_valid);
 	const bool disabled = cond_render_ctrl.disable_rendering();
-	if (skip_current_frame || !valid_target || disabled)
+	const bool cull_all = rsx::method_registers.cull_face_enabled()
+		&& rsx::method_registers.cull_face_mode() == rsx::cull_face::front_and_back;
+	if (skip_current_frame || !valid_target || disabled || cull_all)
 	{
 		m_stats.draws_skipped++;
 		m_stats.draws_incomplete_target += !valid_target;
@@ -4011,41 +4024,51 @@ void WebGPUDirectGSRender::end()
 		}
 
 		draw_scope.next(utils::frame_timing::phase::draw_bind);
-		std::array<WGPUBindGroupEntry, 37> entries{};
-		usz entry_count = 0;
-		auto buffer_entry = [&](u32 binding, WGPUBuffer buffer, u64 offset, u64 size)
-		{
-			WGPUBindGroupEntry entry{};
-			entry.binding = binding;
-			entry.buffer = buffer;
-			entry.offset = m_bind_cache_enabled ? 0 : offset;
-			entry.size = size;
-			entries[entry_count++] = entry;
-		};
 		WGPUBindGroup group = nullptr;
 		WGPUBindGroup texture_group = clause_texture_group;
 		if (m_bind_cache_enabled)
 		{
 			if (m_buffer_bind_groups.size() >= 4096) clear_buffer_bind_groups();
-			buffer_entry(31, m_uniform_ring.buffer, vconst_offset, vertex_constants_bytes);
-			buffer_entry(32, m_uniform_ring.buffer, uniform_offset, vertex_env_layout_bytes);
 			WGPUBuffer persistent_buf = persistent_in_transient ? m_transient_ring.buffer : m_stream_ring.buffer;
-			buffer_entry(34, persistent_buf, persistent_offset, persistent_span);
-			buffer_entry(35, m_transient_ring.buffer, transient_offset, transient_span);
-			buffer_entry(33, m_uniform_ring.buffer, frag_offset, fragment_state_bytes);
 			const auto buffer_key = rsx::webgpu::buffer_binding_key(
 				reinterpret_cast<uintptr_t>(m_draw_buffer_layout), reinterpret_cast<uintptr_t>(m_uniform_ring.buffer),
 				reinterpret_cast<uintptr_t>(persistent_buf) ^ (reinterpret_cast<uintptr_t>(m_transient_ring.buffer) * 1315423911ull),
 				persistent_span, transient_span);
-			WGPUBindGroupDescriptor group_descriptor{};
-			group_descriptor.layout = m_draw_buffer_layout;
-			group_descriptor.entryCount = 5;
-			group_descriptor.entries = entries.data();
-			group = cached_draw_bind_group(m_buffer_bind_groups, buffer_key, group_descriptor,
-				m_stats.bind_group_hits, m_stats.bind_group_creates);
+			if (const auto found = m_buffer_bind_groups.find(buffer_key); found != m_buffer_bind_groups.end()) [[likely]]
+			{
+				m_stats.bind_group_hits++;
+				group = found->second;
+			}
+			else
+			{
+				std::array<WGPUBindGroupEntry, 5> entries{};
+				entries[0] = { nullptr, 31, m_uniform_ring.buffer, 0, vertex_constants_bytes, nullptr, nullptr };
+				entries[1] = { nullptr, 32, m_uniform_ring.buffer, 0, vertex_env_layout_bytes, nullptr, nullptr };
+				entries[2] = { nullptr, 34, persistent_buf, 0, persistent_span, nullptr, nullptr };
+				entries[3] = { nullptr, 35, m_transient_ring.buffer, 0, transient_span, nullptr, nullptr };
+				entries[4] = { nullptr, 33, m_uniform_ring.buffer, 0, fragment_state_bytes, nullptr, nullptr };
+				WGPUBindGroupDescriptor group_descriptor{};
+				group_descriptor.layout = m_draw_buffer_layout;
+				group_descriptor.entryCount = 5;
+				group_descriptor.entries = entries.data();
+				group = wgpuDeviceCreateBindGroup(m_device, &group_descriptor);
+				m_buffer_bind_groups.emplace(buffer_key, group);
+				m_stats.bind_group_creates++;
+			}
 		}
 		else
 		{
+			std::array<WGPUBindGroupEntry, 37> entries{};
+			usz entry_count = 0;
+			auto buffer_entry = [&](u32 binding, WGPUBuffer buffer, u64 offset, u64 size)
+			{
+				WGPUBindGroupEntry entry{};
+				entry.binding = binding;
+				entry.buffer = buffer;
+				entry.offset = offset;
+				entry.size = size;
+				entries[entry_count++] = entry;
+			};
 			buffer_entry(32, m_uniform_ring.buffer, uniform_offset, vertex_state_bytes);
 			WGPUBuffer persistent_buf = persistent_in_transient ? m_transient_ring.buffer : m_stream_ring.buffer;
 			buffer_entry(34, persistent_buf, persistent_offset, utils::align(std::max<usz>(requirements.first, 16), 16));

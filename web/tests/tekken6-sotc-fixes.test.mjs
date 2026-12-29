@@ -120,3 +120,18 @@ test("SPUWasmRecompiler regression: rpcs3-runtime-session preserves explicit spu
   const session = readFileSync(new URL("../public/rpcs3-runtime-session.mjs", import.meta.url), "utf8");
   assert.match(session, /overrides\.spuDecoder === "asmjit" \? "asmjit"/);
 });
+
+test("SPU hot overlay regression: SPUThread keys hot-probe by (pc, content sig) and skips 1-shot cold blocks", () => {
+  const spu = readFileSync(new URL("../../rpcs3/Emu/Cell/SPUThread.cpp", import.meta.url), "utf8");
+  assert.match(spu, /atomic_t<u32> g_spu_web_hot_threshold\{4\};/);
+  assert.match(spu, /struct spu_hot_probe_slot/);
+  assert.match(spu, /std::array<spu_hot_probe_slot, 4096>/);
+  assert.match(spu, /try_hot_overlay_compile/);
+});
+
+test("RSX WebGPU regression: front_and_back cull skips draw and onSubmittedWorkDone reports rpcs3GpuDone", () => {
+  const wg = readFileSync(new URL("../../rpcs3/Emu/RSX/WG/WebGPUDirectGSRender.cpp", import.meta.url), "utf8");
+  assert.match(wg, /rsx::cull_face::front_and_back/);
+  assert.match(wg, /onSubmittedWorkDone[\s\S]*rpcs3GpuDone/);
+  assert.match(wg, /front_face_mode == 0x0901 \? WGPUFrontFace_CCW : WGPUFrontFace_CW/);
+});

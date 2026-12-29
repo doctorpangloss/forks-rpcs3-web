@@ -623,6 +623,8 @@ Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield = "
     } else if (data.rpcs3Presented !== undefined && Module["rpcs3OnPresented"]) {
       // A transferred canvas presents itself; this only reports that a frame went out
       Module["rpcs3OnPresented"](data.rpcs3Presented);
+    } else if (data.rpcs3GpuDone && Module["rpcs3OnGpuDone"]) {
+      Module["rpcs3OnGpuDone"](data.rpcs3GpuDone);
     } else if (typeof data.rpcs3WorkerError === "string") {
       if (Module["rpcs3OnWorkerError"]) Module["rpcs3OnWorkerError"](data.rpcs3WorkerError);
       else console.error(`[rpcs3 gpu worker error] ${data.rpcs3WorkerError}`);
