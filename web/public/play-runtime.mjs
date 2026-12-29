@@ -36,7 +36,10 @@ let frameCount = 0;
 let presentedFrames = 0;
 let frameWindowStart = performance.now();
 let frameWindowCount = 0;
-let currentStatus = { state: "booting", frames: 0, fps: 0 };
+let lastFrameWallMs = performance.now();
+let lastTotalDraws = 0;
+const recentFrameIntervals = [];
+let currentStatus = { state: "booting", frames: 0, fps: 0, dpf: 0, msPerFrame: 0, p95Ms: 0 };
 // Monotonic session timer: performance.now() is not affected by wall-clock adjustments, so it is
 // the stable reference for "how long has the session been running" (movie streaming included).
 const sessionStart = performance.now();
@@ -152,23 +155,38 @@ function updateStatus(frame) {
     ppuPending: frame.ppuJitReport?.pending,
   });
   const now = performance.now();
+  const dtMs = now - lastFrameWallMs;
+  lastFrameWallMs = now;
+  if (dtMs > 0 && dtMs < 10_000) {
+    recentFrameIntervals.push(dtMs);
+    if (recentFrameIntervals.length > 120) recentFrameIntervals.shift();
+  }
+  const draws = frame.directStats?.draws ?? 0;
+  const dpf = Math.max(0, draws - lastTotalDraws);
+  lastTotalDraws = draws;
   const elapsed = now - frameWindowStart;
   if (elapsed >= 500) {
     currentStatus.fps = frameWindowCount * 1000 / elapsed;
     frameWindowStart = now;
     frameWindowCount = 0;
   }
-  const draws = frame.directStats?.draws ?? 0;
+  const sortedDt = recentFrameIntervals.length ? [...recentFrameIntervals].sort((a, b) => a - b) : [];
+  const p50Ms = sortedDt.length ? sortedDt[Math.floor((sortedDt.length - 1) * 0.5)] : 0;
+  const p95Ms = sortedDt.length ? sortedDt[Math.floor((sortedDt.length - 1) * 0.95)] : 0;
   currentStatus = {
     state: draws > 0 ? "running" : "starting",
     frames: frameCount,
     presented: presentedFrames,
     fps: currentStatus.fps,
+    dpf,
+    msPerFrame: Number(p50Ms.toFixed(1)),
+    p95Ms: Number(p95Ms.toFixed(1)),
     draws,
     ppuInstructions: frame.ppuInstructions,
     spuInstructions: frame.spuInstructions,
     ppuLastPc: frame.ppuLastPc,
     ppuLastFunction: frame.ppuLastFunction,
+    spuHot: frame.spuHotReport,
     traceHits: frame.traceHits,
     threads: frame.threads,
     droppedPackets: frame.droppedPackets,
@@ -201,7 +219,7 @@ function updateStatus(frame) {
       ppu: frame.spuLlvm.ppu,
     },
   };
-  statusElement.textContent = `${currentStatus.state} · ${currentStatus.fps.toFixed(1)} fps`;
+  statusElement.textContent = `${currentStatus.state} · ${currentStatus.fps.toFixed(1)} fps · ${currentStatus.msPerFrame.toFixed(1)}ms (p95 ${currentStatus.p95Ms.toFixed(1)}ms) · ${currentStatus.dpf} dpf`;
   const elapsedSec = Math.max(0, performance.now() - sessionStart) / 1000;
   const elapsedMin = Math.floor(elapsedSec / 60);
   detailElement.textContent = `${draws.toLocaleString()} draws · ${(frame.ppuInstructions ?? 0).toLocaleString()} PPU`
@@ -399,6 +417,7 @@ async function start() {
     spuBlockSize: ["safe", "mega", "giga"].includes(search.get("spuBlockSize")) ? search.get("spuBlockSize") : undefined,
     spuFallbackHistogram: search.get("spuFallbackHistogram") === "1",
     spuHotThreshold: Number(search.get("spuHotThreshold")) || 0,
+    pthreadPoolSize: Number(search.get("pthreadPoolSize")) || undefined,
     ppuJit: search.has("ppuJit") ? search.get("ppuJit") === "1" : undefined,
     ppuJitThreshold: Number(search.get("ppuJitThreshold")) || 0,
     autoRecomp: search.has("autoRecomp") ? search.get("autoRecomp") === "1" : undefined,

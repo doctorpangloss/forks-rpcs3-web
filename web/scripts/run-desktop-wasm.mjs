@@ -761,6 +761,7 @@ async function main() {
     const steadyWallSec = Math.max(0.001, (performance.now() - steadyWallStart) / 1000);
     const steadyFrames = Math.max(0, opts.frames - 1);
     const heavyIntervals = [];
+    const heavyDpfs = [];
     let dpfMax = 0;
     let anchorFlip = null;
     for (let i = 1; i < gameplaySamples.length; i++) {
@@ -771,14 +772,18 @@ async function main() {
       if (de <= 0 || dt <= 0) continue;
       const dpf = b.draws;
       if (dpf > dpfMax) dpfMax = dpf;
-      if (dpf >= 300) {
+      if (dpf >= 100) {
         if (anchorFlip === null) anchorFlip = b.emuFlipId;
         heavyIntervals.push(dt / de);
+        heavyDpfs.push(dpf);
       }
     }
     const heavyMeanMs = heavyIntervals.length
       ? heavyIntervals.reduce((acc, v) => acc + v, 0) / heavyIntervals.length
       : null;
+    const heavyDpfMean = heavyDpfs.length
+      ? heavyDpfs.reduce((acc, v) => acc + v, 0) / heavyDpfs.length
+      : 0;
     let gameplayWindow;
     if (opts.gameplayWindow) {
       const { start, end } = opts.gameplayWindow;
@@ -859,9 +864,14 @@ async function main() {
       gameplay: heavyIntervals.length ? {
         stretchFrames: heavyIntervals.length,
         anchorFlip,
+        dpfMean: Number(heavyDpfMean.toFixed(1)),
         dpfMax,
         meanMsPerFrame: Number(heavyMeanMs.toFixed(2)),
+        p50Ms: Number(percentile(heavyIntervals, 0.5).toFixed(2)),
+        p95Ms: Number(percentile(heavyIntervals, 0.95).toFixed(2)),
+        p99Ms: Number(percentile(heavyIntervals, 0.99).toFixed(2)),
         fps: Number((1000 / heavyMeanMs).toFixed(2)),
+        p95Fps: Number((1000 / Math.max(0.001, percentile(heavyIntervals, 0.95))).toFixed(2)),
       } : undefined,
       totalElapsedMs: Math.round(performance.now() - startedAt),
       ppuInstructionsTotal: lastFrameResult.ppuInstructions,

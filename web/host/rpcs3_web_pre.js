@@ -719,6 +719,33 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
       if (held) unused.push(held);
     }
   };
+  const isSafari = typeof navigator !== "undefined"
+    && /Safari/i.test(navigator.userAgent)
+    && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
+  if (isSafari && typeof PThread.returnWorkerToPool === "function" && !PThread.__rpcs3TrimHook) {
+    PThread.__rpcs3TrimHook = true;
+    const maxIdleWorkers = 0;
+    const originalReturnWorkerToPool = PThread.returnWorkerToPool.bind(PThread);
+    PThread.returnWorkerToPool = (worker) => {
+      originalReturnWorkerToPool(worker);
+      // Mobile Safari / WebKit retains ~90-100 MiB of physical footprint per
+      // instantiated static-title Wasm worker and Jetsam-kills WebContent at
+      // 5,120 MiB. Trim excess idle workers after bursty short-lived guest
+      // threads (e.g. Tekken 6's 21 hddfile_load threads) exit so physical
+      // RAM stays well below the Jetsam ceiling. Never terminate the GPU worker.
+      const pool = PThread.unusedWorkers;
+      if (!pool) return;
+      while (pool.length > maxIdleWorkers) {
+        const idx = pool.findIndex((w) => w && !w.__rpcs3GpuDevice && w !== Module["__rpcs3GpuWorker"]);
+        if (idx < 0) break;
+        const [victim] = pool.splice(idx, 1);
+        try {
+          victim.terminate();
+          victim.onmessage = () => {};
+        } catch (_) {}
+      }
+    };
+  }
 };
 
 if (typeof self !== "undefined" && typeof self.addEventListener === "function") {

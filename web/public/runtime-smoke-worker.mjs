@@ -1128,7 +1128,13 @@ scope.addEventListener("message", async (event) => {
       // Emscripten workers started up front; RPCS3's homebrew boot uses 7-8
       // threads and commercial titles like LBP2 reach ~69 threads. Pre-warming
       // 72 workers avoids cold Worker creation + Wasm/AOT cloning mid-gameplay.
-      pthreadPoolSize: Math.max(2, Math.min(96, Number(event.data.pthreadPoolSize) || 72)),
+      // Safari/WebKit enforces a 5,120 MiB ActiveHard Jetsam limit per WebContent
+      // process and allocates ~90-100 MiB per instantiated static-title Wasm worker,
+      // so keep the pre-warmed Safari pool compact (16; extra threads spawn on demand
+      // and idle workers above 4 are trimmed in PThread.returnWorkerToPool).
+      pthreadPoolSize: Math.max(2, Math.min(96, Number(event.data.pthreadPoolSize) || (
+        typeof navigator !== "undefined" && /Safari/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg/i.test(navigator.userAgent) ? 16 : 72
+      ))),
       print: recordLog,
       printErr: recordLog,
       ...(mainWasm ? {
@@ -1192,7 +1198,10 @@ scope.addEventListener("message", async (event) => {
       module.rpcs3OnFrameHash = (hash) => scope.postMessage({ type: "runtime-frame-hash", hash });
       module.rpcs3OnPresented = (frame) => scope.postMessage({ type: "runtime-presented", frame });
       module.rpcs3OnWorkerError = (err) => {
-        const msg = String(err || "").slice(0, 2000);
+        const memBytes = (mainMemory ?? module?.wasmMemory ?? module?.HEAPU8)?.buffer?.byteLength ?? 0;
+        const heapInfo = memBytes ? ` [wasmHeap=${(memBytes / 1048576).toFixed(1)}MiB]` : "";
+        const tail = logs.slice(-8).join(" | ");
+        const msg = `${String(err || "")}${heapInfo}${tail ? ` [logs: ${tail}]` : ""}`.slice(0, 2000);
         recordLog(`[rpcs3 gpu worker error] ${msg}`);
         console.error(`[rpcs3 gpu worker error] ${msg}`);
         scope.postMessage({ type: "worker-error", error: msg });
@@ -1541,9 +1550,10 @@ scope.addEventListener("message", async (event) => {
       if (module._rpcs3_web_ppu_set_backend) {
         module.ccall("rpcs3_web_ppu_set_backend", null, ["number", "number"], [ppuBackend === "aot" ? 1 : 0, ppuFailClosed ? 1 : 0]);
       }
+      const isSafariUa = typeof navigator !== "undefined" && /Safari/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
       const effectiveSpuHotThreshold = Number(event.data.spuHotThreshold) > 0
         ? Number(event.data.spuHotThreshold)
-        : (autoRecomp ? 1 : 0);
+        : (isSafariUa && spuDecoder === "asmjit" ? 128 : (autoRecomp ? 1 : 0));
       if (effectiveSpuHotThreshold > 0) {
         module.ccall("rpcs3_web_spu_set_hot_threshold", null, ["number"], [effectiveSpuHotThreshold]);
       }

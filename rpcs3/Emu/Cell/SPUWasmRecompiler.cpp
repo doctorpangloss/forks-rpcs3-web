@@ -4,6 +4,7 @@
 #include "SPUOpcodes.h"
 #include "SPUWasmAbi.h"
 #include "Emu/IdManager.h"
+#include "Emu/Memory/vm.h"
 #include "Emu/system_config.h"
 
 #include <cstring>
@@ -2565,6 +2566,19 @@ spu_function_t spu_wasm_recompiler::compile(spu_program&& _func)
 		return compiled;
 	}
 
+#ifdef RPCS3_WEB_MEMORY64
+	// Mobile Safari / WebKit retains ~400-600 KiB of JSC Wasm module/instance/JIT
+	// footprint per hot SPU module per active SPU worker and Jetsam-kills WebContent
+	// at 5,120 MiB. On compact 4 GiB Mobile Safari heaps, cap hot SPU modules at 900
+	// so all hot 3D/audio kernels compile to Wasm while physical RAM stays safely bounded.
+	if (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL && g_spu_web_hot_count.load() >= 900u)
+	{
+		add_loc->compiled = spu_runtime::tr_interpreter;
+		add_loc->compiled.notify_all();
+		return nullptr;
+	}
+#endif
+
 	const spu_program& func = add_loc->data;
 	if (g_spu_web_fallback_histogram)
 	{
@@ -2601,6 +2615,12 @@ spu_function_t spu_wasm_recompiler::compile(spu_program&& _func)
 // Dispatch miss in spu_web_interpreter_loop: the sequence of spu_recompiler_base::dispatch
 extern bool spu_web_try_compile(spu_thread& spu)
 {
+#ifdef RPCS3_WEB_MEMORY64
+	if (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL && g_spu_web_hot_count.load() >= 900u)
+	{
+		return false;
+	}
+#endif
 	if (!spu.jit || !g_spu_web_hot_base.load() || spu._ref<u32>(spu.pc) == 0u)
 	{
 		return false;

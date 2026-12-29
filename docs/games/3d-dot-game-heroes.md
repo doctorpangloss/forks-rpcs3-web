@@ -9,10 +9,19 @@
 
 ---
 
-## 1. Current Verified Metrics (Chrome WebGPU)
-- **FPS**: **`24.8–30.5 FPS`** (locked 30 FPS target) across `9,409` frames (`600` draws/flip in active 3D overworld)
-- **PPU / SPU Interpretation**: **`0` PPU / `0` SPU** (`strictAotVerified: true`, `0` `workerErrors`)
-- **RSX Backend Stats**: `programs: 57`, `pipelines: 66`, `textureUploads: 6,015`, `textureHits: 3,199,367`, `surfaceHits: 390,965`, `translationFailures: 0`, **`unsupported: 1,025,813`**.
+## 1. Honest Active-3D Benchmarks (Desktop Dawn Wasm, `6,200` frames, `4,098` active 3D frames, `dpfMean=455`)
+
+| Metric | Before Pass 3 (`active-3d-baseline.json`) | After Pass 3 + Index Cache (`active-3d-pass3.json`) | Improvement |
+|---|---:|---:|---:|
+| **`indexUploadBytes`** | `8.70 GB` (`8,699,292,676`) | **`1.11 MB` (`1,111,592`)** | **7,826× reduction (-99.987%)** |
+| **`ringUploadBytes`** | `16.49 GB` | **`7.47 GB`** | **-54.7%** |
+| **`submitUploads`** | `1,108.4 µs/frame` | **`252.5 µs/frame`** | **4.39× faster (-77.2%)** |
+| **`submitQueue`** | `1,122.7 µs/frame` | **`515.9 µs/frame`** | **2.18× faster (-54.1%)** |
+| **Active 3D `p95Ms` / `p99Ms`** | `62.60 ms` / `82.25 ms` | **`55.66 ms` / `69.66 ms`** | **-11.1% p95 / -15.3% p99** |
+| **Active 3D `fps` (`p50Ms`)** | `23.94 FPS` (`37.62 ms`) | **`25.14 FPS` (`37.41 ms`)** | **+5.0%** (79% PPU/VBlank-bound) |
+| **`unsupported` RSX count** | `0` (fixed by Depth-RTT sampling; was `1,025,813`!) | **`0`** (`surfaceHits: 649,825`, `strictAotVerified: true`) | **100% resolved** |
+
+- **M4 iPad Pro Mobile Safari (`iPadOS 27.3.1`, `wasm64 + JSPI + WebGPU`)**: Title screen locked **`30.05 FPS`** (`0` PPU/SPU interpreted, `0` errors), full-color overworld/desert/lava dungeon gameplay (`ipad-3ddot-live-1.png`, `ipad-3ddot-gameplay.mp4`). Note: attract-mode `DEMO PLAY` is a 1-dpf `cellVdec` software-decoded FMV (`5.5–13.2 FPS`), not 3D rendering.
 
 ---
 

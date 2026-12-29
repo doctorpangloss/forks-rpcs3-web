@@ -25,5 +25,11 @@
   - `0` PPU interpreted, `0` `workerErrors`, `0` `unsupported`, `0` `translationFailures`, `167` programs, `213` pipelines
   - Video: `test-results/workstream-evidence/videos/tekken6-3d-fight-fps.mp4` (`1280×720`, `201.6s`)
   - Trace: `web/public/traces/tekken6-3d-fight.json` (`132` entries)
+- **M4 iPad Pro Mobile Safari (`iPadOS 27.3.1`, `wasm64 + JSPI + WebGPU`)**:
+  - Menus: locked **`59.8–60.2 FPS`** (`16.6–16.7ms`, `p95 16.9–17.8ms`, `180–241 dpf`)
+  - Character Select (`Lars` 3D): **`59.6–59.9 FPS`** (`16.7ms`, `569–1,098 dpf`)
+  - Stage 1 Live 3D Fight (`Lars vs. Lee` / `Lars vs. Baek`): **`30.3–35.1 FPS`** steady-state (`32.6–33.6ms`, `445–788 dpf`, `4,727` frames, `1.21M` draws, `0` PPU interpreted, `0` `unsupported`, `0` `workerErrors`)
+  - Smooth 30 FPS `MediaRecorder` MP4 (`1570×1080`, `17.97s`, `8.5 MB`, zero black screens): `test-results/workstream-evidence/ipad/ipad-tekken6-gameplay.mp4`
+  - Live DVT screenshots: `test-results/workstream-evidence/ipad/ipad-tekken6-3d-fight-action.png`
 - **Desktop Dawn Wasm (`4,500` frames)**: `dpfMax: 1,291`, `1.325M` draws, `32.76 FPS` gameplay / `43.41 FPS` steady-state, `0` PPU interpreted, `0` `unsupported`, `1,086` `SPUWasmRecompiler` blocks / `194.6M` hot dispatches.
 - **Next Visual Target**: Investigate transient fighter limb/facial mesh offset during 3D fights (likely SPU skinning/bone-matrix sync or vertex winding).

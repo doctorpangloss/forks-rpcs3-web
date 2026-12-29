@@ -2792,16 +2792,18 @@ namespace vm
 					}
 					else
 					{
-						constexpr usz mobile_cap_with_headroom = 0xF0000000ULL; // 3.75 GiB (leaves >= 256 MiB below 4 GiB)
+						constexpr usz mobile_cap_with_headroom = 0xE5000000ULL; // 3.58 GiB (leaves >= 432 MiB below 4 GiB)
 						constexpr usz compact_sizes[] = {
 							0xE0000000ULL, // 3.50 GiB: RAM + VRAM + full 256 MiB stacks
 							0xD8000000ULL, // 3.375 GiB: RAM + VRAM + 128 MiB stacks
 							0xD4000000ULL, // 3.3125 GiB: RAM + VRAM + 64 MiB stacks
 							0xD2000000ULL, // 3.28125 GiB: RAM + VRAM + 32 MiB stacks
+							0xD1000000ULL, // 3.265625 GiB: RAM + VRAM + 16 MiB stacks
+							0xD0800000ULL, // 3.2578125 GiB: RAM + VRAM + 8 MiB stacks
 						};
 						for (const usz arena_size : compact_sizes)
 						{
-							if (addr + pad + arena_size > mobile_cap_with_headroom && arena_size != 0xD2000000ULL)
+							if (addr + pad + arena_size > mobile_cap_with_headroom && arena_size != 0xD0800000ULL)
 								continue;
 							if (sbrk(static_cast<std::ptrdiff_t>(pad + arena_size)) != reinterpret_cast<void*>(-1))
 							{

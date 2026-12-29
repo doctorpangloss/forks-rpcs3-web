@@ -10409,7 +10409,14 @@ s64 spu_thread::get_ch_value_impl(u32 ch)
 
 			if (raddr && (mask1 & ~SPU_EVENT_TM) == SPU_EVENT_LR)
 			{
-				if (u32 max_threads = std::min<u32>(g_cfg.core.max_spurs_threads, group ? group->max_num : u32{umax}); group && group->max_run != max_threads)
+#ifdef RPCS3_WEB_MEMORY64
+				const u32 cfg_max_spurs = (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL)
+					? std::min<u32>(g_cfg.core.max_spurs_threads, 2u)
+					: static_cast<u32>(g_cfg.core.max_spurs_threads);
+#else
+				const u32 cfg_max_spurs = static_cast<u32>(g_cfg.core.max_spurs_threads);
+#endif
+				if (u32 max_threads = std::min<u32>(cfg_max_spurs, group ? group->max_num : u32{umax}); group && group->max_run != max_threads)
 				{
 					constexpr std::string_view spurs_suffix = "CellSpursKernelGroup"sv;
 

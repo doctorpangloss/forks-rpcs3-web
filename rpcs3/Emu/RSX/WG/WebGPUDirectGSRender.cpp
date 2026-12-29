@@ -939,6 +939,7 @@ void WebGPUDirectGSRender::reset_pass_state() noexcept
 	m_pass_blend_mask = 0;
 	m_pass_blend_constant = {};
 	m_pass_texture_group = nullptr;
+	m_pass_buffer_group = nullptr;
 	m_pass_index_slab_bound = false;
 }
 
@@ -1001,6 +1002,7 @@ void WebGPUDirectGSRender::clear_draw_bind_groups()
 	for (auto& [key, group] : m_draw_bind_groups) wgpuBindGroupRelease(group);
 	m_draw_bind_groups.clear();
 	m_pass_texture_group = nullptr;
+	m_pass_buffer_group = nullptr;
 }
 
 void WebGPUDirectGSRender::clear_buffer_bind_groups()
@@ -1055,9 +1057,18 @@ void WebGPUDirectGSRender::replay_command_list()
 				wgpuRenderPassEncoderSetBindGroup(m_pass, 0, record.texture_group, 0, nullptr);
 				m_pass_texture_group = record.texture_group;
 			}
+			if (record.group != m_pass_buffer_group || record.offsets != m_pass_buffer_offsets)
+			{
+				wgpuRenderPassEncoderSetBindGroup(m_pass, 1, record.group, 5, record.offsets.data());
+				m_pass_buffer_group = record.group;
+				m_pass_buffer_offsets = record.offsets;
+			}
 		}
-		wgpuRenderPassEncoderSetBindGroup(m_pass, record.bind_cache ? 1 : 0, record.group,
-			record.bind_cache ? 5 : 0, record.bind_cache ? record.offsets.data() : nullptr);
+		else
+		{
+			wgpuRenderPassEncoderSetBindGroup(m_pass, 0, record.group, 0, nullptr);
+			m_pass_buffer_group = nullptr;
+		}
 		if (record.indexed)
 		{
 			if (!m_pass_index_slab_bound || m_index_slab_format != record.index_format || m_index_slab_buffer != m_index_ring.buffer)
@@ -1173,6 +1184,7 @@ void WebGPUDirectGSRender::submit(bool recycle_rings)
 	m_last_fragment_buffer = nullptr;
 	m_last_vertex_env_buffer = nullptr;
 	m_uniform_dedup_cache.fill({});
+	m_vconst_dedup_cache.fill({});
 	m_last_texture_bind_group = nullptr;
 	// Transient vertex streams are per-frame; reset every flip without touching
 	// the persistent static geometry slab.
@@ -1190,8 +1202,16 @@ void WebGPUDirectGSRender::submit(bool recycle_rings)
 		m_stream_ring.uploaded = uniform_alignment;
 		invalidate_stream_cache();
 	}
-	m_index_ring.offset = 0;
-	m_index_ring.uploaded = 0;
+	if (m_index_ring.size && m_index_ring.offset >= m_index_ring.size - m_index_ring.size / 8)
+	{
+		m_index_ring.offset = 0;
+		m_index_ring.uploaded = 0;
+		if (++m_index_cache_generation == 0)
+		{
+			m_index_cache.fill({});
+			m_index_cache_generation = 1;
+		}
+	}
 	m_index_slab_base = 0;
 	m_index_slab_used = 0;
 	m_index_slab_size = 0;
@@ -1902,11 +1922,32 @@ u64 WebGPUDirectGSRender::ring_allocate(ring_buffer& ring, u64 bytes, WGPUBuffer
 	const u64 required_space = std::max(needed, utils::align(guard_slack, align));
 	if (!ring.buffer || ring.offset + required_space > ring.size)
 	{
-		// Grow: the previous buffer stays referenced by the bind groups and commands of this frame
-		const u64 min_initial = &ring == &m_stream_ring ? (64ull << 20)
-			: &ring == &m_transient_ring ? (16ull << 20)
-			: (usage & WGPUBufferUsage_Storage) ? (32ull << 20) : (8ull << 20);
-		const u64 size = std::max<u64>({ ring.size * 2, std::max(ring.offset, reserved) + required_space, min_initial });
+		// Grow (or recycle under compact 4 GiB Mobile Safari heaps): the previous buffer stays
+		// referenced by the bind groups and commands of this frame until retired.
+#ifdef RPCS3_WEB_MEMORY64
+		const bool compact_host_heap = vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL;
+#else
+		constexpr bool compact_host_heap = false;
+#endif
+		const u64 min_initial = compact_host_heap
+			? (&ring == &m_stream_ring ? (8ull << 20)
+				: &ring == &m_transient_ring ? (2ull << 20)
+				: (usage & WGPUBufferUsage_Storage) ? (4ull << 20) : (2ull << 20))
+			: (&ring == &m_stream_ring ? (64ull << 20)
+				: &ring == &m_transient_ring ? (16ull << 20)
+				: (usage & WGPUBufferUsage_Storage) ? (32ull << 20) : (8ull << 20));
+		const u64 recycle_cap = compact_host_heap
+			? (&ring == &m_stream_ring ? (16ull << 20)
+				: &ring == &m_transient_ring ? (4ull << 20)
+				: (4ull << 20))
+			: 0ull;
+		const u64 min_needed = reserved + required_space;
+		const u64 growth_target = (recycle_cap && ring.size >= recycle_cap && min_needed <= ring.size)
+			? ring.size
+			: std::max<u64>({ ring.size * 2, compact_host_heap ? min_needed : (std::max(ring.offset, reserved) + required_space), min_initial });
+		const u64 size = recycle_cap && growth_target > recycle_cap && min_needed <= recycle_cap
+			? recycle_cap
+			: growth_target;
 		WGPUBufferDescriptor descriptor{};
 		descriptor.label = sv(label);
 		descriptor.usage = usage | WGPUBufferUsage_CopyDst;
@@ -1925,17 +1966,35 @@ u64 WebGPUDirectGSRender::ring_allocate(ring_buffer& ring, u64 bytes, WGPUBuffer
 		ring.buffer = buffer;
 		ring.size = size;
 		if (&ring == &m_stream_ring) invalidate_stream_cache();
+		if (&ring == &m_index_ring)
+		{
+			if (++m_index_cache_generation == 0)
+			{
+				m_index_cache.fill({});
+				m_index_cache_generation = 1;
+			}
+		}
 		if (&ring == &m_uniform_ring)
 		{
 			m_last_fragment_buffer = nullptr;
 			m_last_vertex_env_buffer = nullptr;
 	m_uniform_dedup_cache.fill({});
+	m_vconst_dedup_cache.fill({});
 	m_last_texture_bind_group = nullptr;
 		}
 		// Keep offset zero as zero-initialized storage for unused vertex streams.
 		ring.offset = reserved;
 		ring.uploaded = reserved;
-		ring.staging.resize(size);
+		if (ring.staging.size() != size)
+		{
+			// Previous staging bytes were already flushed above; drop old capacity before growing
+			// so peak linear memory does not hold both old and new ring buffers simultaneously.
+			if (ring.staging.capacity() < size)
+			{
+				decltype(ring.staging)().swap(ring.staging);
+			}
+			ring.staging.resize(size);
+		}
 	}
 	const u64 offset = ring.offset;
 	ring.offset += needed;
@@ -2969,10 +3028,17 @@ WebGPUDirectGSRender::gpu_texture* WebGPUDirectGSRender::upload_texture(const rs
 		return &found->second;
 	}
 
-	// Budget: retire the least recently used uploads beyond 512 MiB
-	if (m_texture_bytes > (512ull << 20))
+	// Budget: retire the least recently used uploads beyond 512 MiB (160 MiB on compact 4 GiB Mobile Safari heaps)
+#ifdef RPCS3_WEB_MEMORY64
+	const bool compact_tex_budget = vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL;
+#else
+	constexpr bool compact_tex_budget = false;
+#endif
+	const u64 tex_budget_hi = compact_tex_budget ? (96ull << 20) : (512ull << 20);
+	const u64 tex_budget_lo = compact_tex_budget ? (64ull << 20) : (384ull << 20);
+	if (m_texture_bytes > tex_budget_hi)
 	{
-		for (auto it = m_textures.begin(); it != m_textures.end() && m_texture_bytes > (384ull << 20);)
+		for (auto it = m_textures.begin(); it != m_textures.end() && m_texture_bytes > tex_budget_lo;)
 		{
 			if (it->second.last_use + 2 < m_frame_serial)
 			{
@@ -3773,13 +3839,27 @@ void WebGPUDirectGSRender::end()
 			if (need_vconst_upload)
 			{
 				const u32 upload_vconsts = subdraw_vconst_dirty ? needed_vconsts : std::max<u32>(needed_vconsts, m_last_vconst_count);
-				const u64 vconst_write_bytes = std::max<u64>(static_cast<u64>(upload_vconsts) * 16ull, 16ull);
-				vconst_offset = ring_allocate(m_uniform_ring, vconst_write_bytes, WGPUBufferUsage_Uniform, "RPCS3 RSX uniforms", vertex_constants_stride);
-				if (upload_vconsts > 0)
+				const usz vconst_bytes = static_cast<usz>(upload_vconsts) * 16ull;
+				if (vconst_bytes > 0)
 				{
-					std::memcpy(m_uniform_ring.staging.data() + vconst_offset,
-						rsx::method_registers.transform_constants.data(),
-						static_cast<usz>(upload_vconsts) * 16ull);
+					const u64 vc_hash = XXH64(rsx::method_registers.transform_constants.data(), vconst_bytes, upload_vconsts);
+					auto& vc_slot = m_vconst_dedup_cache[vc_hash & (m_vconst_dedup_cache.size() - 1)];
+					if (vc_slot.buffer == m_uniform_ring.buffer && vc_slot.hash == vc_hash && vc_slot.size == vconst_bytes &&
+						!std::memcmp(m_uniform_ring.staging.data() + vc_slot.offset, rsx::method_registers.transform_constants.data(), vconst_bytes))
+					{
+						vconst_offset = vc_slot.offset;
+					}
+					else
+					{
+						const u64 vconst_write_bytes = std::max<u64>(vconst_bytes, 16ull);
+						vconst_offset = ring_allocate(m_uniform_ring, vconst_write_bytes, WGPUBufferUsage_Uniform, "RPCS3 RSX uniforms", vertex_constants_stride);
+						std::memcpy(m_uniform_ring.staging.data() + vconst_offset, rsx::method_registers.transform_constants.data(), vconst_bytes);
+						vc_slot = {vc_hash, vconst_offset, static_cast<u32>(vconst_bytes), m_uniform_ring.buffer};
+					}
+				}
+				else
+				{
+					vconst_offset = ring_allocate(m_uniform_ring, 16ull, WGPUBufferUsage_Uniform, "RPCS3 RSX uniforms", vertex_constants_stride);
 				}
 				m_last_vconst_offset = vconst_offset;
 				m_last_vconst_count = upload_vconsts;
@@ -3811,13 +3891,6 @@ void WebGPUDirectGSRender::end()
 			layout_words[3] = 0;
 			m_draw_processor.fill_vertex_layout_state(m_vertex_layout, current_vp_metadata, upload.first_vertex, upload.allocated_vertex_count, reinterpret_cast<s32*>(layout_words + 4), 0, 0);
 
-			u64 env_hash = 14695981039346656037ull;
-			for (std::byte b : vertex_state)
-			{
-				env_hash ^= static_cast<u8>(b);
-				env_hash *= 1099511628211ull;
-			}
-			auto& dedup_slot = m_uniform_dedup_cache[env_hash & (m_uniform_dedup_cache.size() - 1)];
 			if (m_last_vertex_env_buffer == m_uniform_ring.buffer &&
 				!std::memcmp(vertex_state.data(), m_uniform_ring.staging.data() + m_last_vertex_env_offset, vertex_state.size()))
 			{
@@ -3825,20 +3898,25 @@ void WebGPUDirectGSRender::end()
 				m_uniform_ring.offset = uniform_offset;
 				uniform_offset = m_last_vertex_env_offset;
 			}
-			else if (dedup_slot.buffer == m_uniform_ring.buffer && dedup_slot.hash == env_hash &&
-				dedup_slot.size == vertex_state.size() &&
-				!std::memcmp(vertex_state.data(), m_uniform_ring.staging.data() + dedup_slot.offset, vertex_state.size()))
-			{
-				m_uniform_ring.offset = uniform_offset;
-				uniform_offset = dedup_slot.offset;
-				m_last_vertex_env_buffer = m_uniform_ring.buffer;
-				m_last_vertex_env_offset = uniform_offset;
-			}
 			else
 			{
-				m_last_vertex_env_buffer = m_uniform_ring.buffer;
-				m_last_vertex_env_offset = uniform_offset;
-				dedup_slot = {env_hash, uniform_offset, static_cast<u32>(vertex_state.size()), m_uniform_ring.buffer};
+				const u64 env_hash = XXH64(vertex_state.data(), vertex_state.size(), 0);
+				auto& dedup_slot = m_uniform_dedup_cache[env_hash & (m_uniform_dedup_cache.size() - 1)];
+				if (dedup_slot.buffer == m_uniform_ring.buffer && dedup_slot.hash == env_hash &&
+					dedup_slot.size == vertex_state.size() &&
+					!std::memcmp(vertex_state.data(), m_uniform_ring.staging.data() + dedup_slot.offset, vertex_state.size()))
+				{
+					m_uniform_ring.offset = uniform_offset;
+					uniform_offset = dedup_slot.offset;
+					m_last_vertex_env_buffer = m_uniform_ring.buffer;
+					m_last_vertex_env_offset = uniform_offset;
+				}
+				else
+				{
+					m_last_vertex_env_buffer = m_uniform_ring.buffer;
+					m_last_vertex_env_offset = uniform_offset;
+					dedup_slot = {env_hash, uniform_offset, static_cast<u32>(vertex_state.size()), m_uniform_ring.buffer};
+				}
 			}
 
 			if (!clause_frag_uploaded)
@@ -3901,9 +3979,35 @@ void WebGPUDirectGSRender::end()
 		u64 index_offset = 0;
 		if (upload.indexed)
 		{
-			const u64 aligned_indices_size = utils::align<u64>(upload.indices.size(), 4);
-			index_offset = ring_allocate(m_index_ring, aligned_indices_size, WGPUBufferUsage_Index, "RPCS3 RSX indices");
-			ring_write(m_index_ring, index_offset, upload.indices.data(), upload.indices.size());
+			const usz raw_size = upload.indices.size();
+			const u64 aligned_indices_size = utils::align<u64>(raw_size, 4);
+			const u64 idx_hash = XXH64(upload.indices.data(), raw_size, 0);
+			const usz set = static_cast<usz>(idx_hash ^ (idx_hash >> 32)) % (m_index_cache.size() / 2);
+			auto& slot0 = m_index_cache[2 * set];
+			auto& slot1 = m_index_cache[2 * set + 1];
+			const auto matches = [&](const index_cache_entry& e)
+			{
+				return e.generation == m_index_cache_generation && e.hash == idx_hash && e.size == raw_size
+					&& m_index_ring.buffer && e.offset + raw_size <= m_index_ring.staging.size()
+					&& std::memcmp(m_index_ring.staging.data() + e.offset, upload.indices.data(), raw_size) == 0;
+			};
+			if (matches(slot0))
+			{
+				index_offset = slot0.offset;
+			}
+			else if (matches(slot1))
+			{
+				index_offset = slot1.offset;
+			}
+			else
+			{
+				index_offset = ring_allocate(m_index_ring, aligned_indices_size, WGPUBufferUsage_Index, "RPCS3 RSX indices");
+				ring_write(m_index_ring, index_offset, upload.indices.data(), raw_size);
+				auto& victim = (slot0.generation != m_index_cache_generation) ? slot0
+					: (slot1.generation != m_index_cache_generation) ? slot1
+					: (slot0.offset < slot1.offset ? slot0 : slot1);
+				victim = { idx_hash, index_offset, static_cast<u32>(raw_size), m_index_cache_generation };
+			}
 		}
 
 		draw_scope.next(utils::frame_timing::phase::draw_bind);
@@ -4217,6 +4321,7 @@ void WebGPUDirectGSRender::clear_surface(u32 mask)
 	m_pass_pipeline = pipeline;
 	m_pass_sx = sx; m_pass_sy = sy; m_pass_sw = sx2 - sx; m_pass_sh = sy2 - sy;
 	m_pass_texture_group = nullptr;
+	m_pass_buffer_group = nullptr;
 	if (write_mask != 0)
 	{
 		for (auto* c : targets.colors)

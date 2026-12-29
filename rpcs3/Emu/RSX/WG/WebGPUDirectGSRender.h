@@ -335,6 +335,8 @@ private:
 	u32 m_pass_blend_mask = 0;
 	std::array<f32, 4> m_pass_blend_constant{0.f, 0.f, 0.f, 0.f};
 	WGPUBindGroup m_pass_texture_group = nullptr;
+	WGPUBindGroup m_pass_buffer_group = nullptr;
+	std::array<u32, 5> m_pass_buffer_offsets{};
 	bool m_pass_index_slab_bound = false;
 
 	u64 m_index_slab_base = 0;
@@ -360,12 +362,22 @@ private:
 		WGPUBuffer buffer = nullptr;
 	};
 	std::array<uniform_dedup_entry, 64> m_uniform_dedup_cache{};
+	std::array<uniform_dedup_entry, 64> m_vconst_dedup_cache{};
 	WGPUBindGroup m_last_texture_bind_group = nullptr;
 
 	ring_buffer m_uniform_ring;
 	ring_buffer m_stream_ring;
 	ring_buffer m_transient_ring;
 	ring_buffer m_index_ring;
+	struct index_cache_entry
+	{
+		u64 hash = 0;
+		u64 offset = 0;
+		u32 size = 0;
+		u32 generation = 0;
+	};
+	std::array<index_cache_entry, 4096> m_index_cache{};
+	u32 m_index_cache_generation = 1;
 	struct stream_cache_entry
 	{
 		u64 offset = 0;
