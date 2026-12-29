@@ -100,7 +100,10 @@ namespace vm
 	// the common guest store pays a read-mostly bitmap load instead of an atomic
 	// RMW on a version line shared by every writer thread.
 	extern std::array<std::atomic<u32>, 0x8000> g_web_version_tracked;
+	extern std::array<std::atomic<u32>, 0x8000> g_web_stream_version_tracked;
 	void web_track_page_versions(u32 addr, u32 size) noexcept;
+	void web_track_stream_page_versions(u32 addr, u32 size) noexcept;
+	void web_untrack_stream_page_versions(u32 addr, u32 size) noexcept;
 	// Two-level per-4 KiB page-epoch / active-reservation bypass table covering the hot
 	// 512 MiB guest range (0x00000000..0x20000000). Bit layout:
 	//   [63:24] epoch (40 bits)
@@ -148,7 +151,10 @@ namespace vm
 	{
 		if (page < 0x100000) [[likely]]
 		{
-			if (g_web_version_tracked[page >> 5].load(std::memory_order_relaxed) & (1u << (page & 31))) [[unlikely]]
+			const u32 tracked_bits =
+				g_web_version_tracked[page >> 5].load(std::memory_order_relaxed) |
+				g_web_stream_version_tracked[page >> 5].load(std::memory_order_relaxed);
+			if (tracked_bits & (1u << (page & 31))) [[unlikely]]
 			{
 				g_web_page_versions[page].fetch_add(1, std::memory_order_relaxed);
 			}

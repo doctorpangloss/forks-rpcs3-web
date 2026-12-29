@@ -1457,6 +1457,7 @@ extern u32 spu_web_hot_table_base();
 extern void spu_web_note_hot_dispatch(u32 slot, u32 thread_slot);
 static atomic_t<u32> g_spu_web_hot_skipped{0};
 extern "C" u32 rpcs3_web_spu_hot_sync();
+extern "C" u32 rpcs3_web_spu_hot_ensure(u32 index);
 
 static shared_mutex g_spu_web_aot_writer_mutex;
 
@@ -4261,10 +4262,33 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 #else
 	const bool aot_ready = rpcs3_web_spu_aot_worker_ready() != 0 || registered_hot_base != 0;
 #endif
-	// The highest function table index this worker holds; the registry is in index order, so a
-	// published index at or below it is placed here
-	u32 hot_placed = rpcs3_web_spu_hot_sync();
+	// Per-index lazy placement cache for this worker's function table: hot modules are compiled
+	// once, broadcast across SPU workers as shared WebAssembly.Module objects, and instantiated
+	// into this worker's table only when this worker actually dispatches that index.
+	std::vector<u8> hot_ensured;
+	u32 hot_placed = 0;
 	u32 hot_count_seen = spu_web_hot_count();
+	const auto ensure_hot_index = [&](u32 index) -> bool
+	{
+		if (index < hot_base) return true;
+		const u32 slot = index - hot_base;
+		if (slot < hot_ensured.size() && hot_ensured[slot]) [[likely]]
+		{
+			return true;
+		}
+		if (profile_dispatch) table_syncs++;
+		if (!rpcs3_web_spu_hot_ensure(index))
+		{
+			return false;
+		}
+		if (slot >= hot_ensured.size())
+		{
+			hot_ensured.resize(slot + 1, 0);
+		}
+		hot_ensured[slot] = 1;
+		if (index > hot_placed) hot_placed = index;
+		return true;
+	};
 	// Direct-mapped per-thread hotness/refusal cache keyed by (pc, first-two-word content signature)
 	// so new SPU overlays DMA'd onto reused LS addresses compile cleanly without spinning on refused blocks.
 	struct spu_hot_probe_slot
@@ -4280,13 +4304,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 		const u32 cur_hot_count = spu_web_hot_count();
 		if (cur_hot_count != hot_count_seen)
 		{
-			const u32 synced = rpcs3_web_spu_hot_sync();
 			hot_count_seen = cur_hot_count;
-			if (synced != hot_placed)
-			{
-				hot_placed = synced;
-				return true;
-			}
+			return true;
 		}
 		const u32 w0 = spu._ref<u32>(spu.pc);
 		const u32 w1 = spu._ref<u32>((spu.pc + 4) & 0x3fffc);
@@ -4306,13 +4325,12 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 			return false;
 		}
 		const u32 old_epoch = g_spu_web_aot_list_epoch.load();
-		const u32 old_placed = hot_placed;
 		if (spu_web_try_compile(spu))
 		{
-			const u32 synced = rpcs3_web_spu_hot_sync();
-			hot_count_seen = spu_web_hot_count();
-			if (synced != hot_placed) hot_placed = synced;
-			if (g_spu_web_aot_list_epoch.load() != old_epoch || hot_placed != old_placed)
+			const u32 new_hot_count = spu_web_hot_count();
+			const bool changed = g_spu_web_aot_list_epoch.load() != old_epoch || new_hot_count != hot_count_seen;
+			hot_count_seen = new_hot_count;
+			if (changed)
 			{
 				return true;
 			}
@@ -4575,14 +4593,9 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 					aot_last_candidate = index;
 					if (index >= hot_base) [[unlikely]]
 					{
-						// A program one of the recompilers built: this worker must have placed its
-						// registry entry, and the registry only ever grows
-						if (index > hot_placed)
-						{
-							hot_placed = rpcs3_web_spu_hot_sync();
-							if (profile_dispatch) table_syncs++;
-						}
-						if (index > hot_placed)
+						// Lazily instantiate this hot SPU module into this worker's function table
+						// (reusing the shared compiled WebAssembly.Module if already broadcast).
+						if (!ensure_hot_index(index))
 						{
 							if (g_spu_web_hot_skipped++ < 16)
 							{
@@ -4789,7 +4802,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						if (!next_list || !candidate_cache.cached_candidate(step_pc, next_list, next_list->count, cand)) break;
 						const u32 next_index = next_list->indices[cand];
 						if (chain_spans && next_index < hot_base) break;
-						if (next_index >= hot_base && next_index > hot_placed) [[unlikely]] break;
+						if (next_index >= hot_base && !ensure_hot_index(next_index)) [[unlikely]] break;
 						const u64 step_failures = spu.block_failure;
 						const u32 step_opcode = capture_dispatch ? +spu._ref<be_t<u32>>(step_pc) : 0;
 						reinterpret_cast<spu_web_aot_func_t>(static_cast<uptr>(next_index))(&spu, ls_ptr, 0);
@@ -4942,10 +4955,18 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 		}
 #endif
 
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+		const bool force_reenter_aot = aot_same_pc;
+		aot_same_pc = false;
+#endif
 		const u32 op = spu._ref<be_t<u32>>(spu.pc);
 		at_branch_target = !table.decode(op)(spu, {op});
 		if (!at_branch_target)
 			spu.pc += 4;
+#if defined(RPCS3_WEB_INTERPRETER_ONLY)
+		if (force_reenter_aot)
+			at_branch_target = true;
+#endif
 
 #if defined(RPCS3_WEB_INTERPRETER_ONLY)
 		if (profile_dispatch) interpreted++;
@@ -10460,7 +10481,7 @@ s64 spu_thread::get_ch_value_impl(u32 ch)
 			{
 #ifdef RPCS3_WEB_MEMORY64
 				const u32 cfg_max_spurs = (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL)
-					? std::min<u32>(g_cfg.core.max_spurs_threads, 2u)
+					? std::min<u32>(g_cfg.core.max_spurs_threads, 4u)
 					: static_cast<u32>(g_cfg.core.max_spurs_threads);
 #else
 				const u32 cfg_max_spurs = static_cast<u32>(g_cfg.core.max_spurs_threads);

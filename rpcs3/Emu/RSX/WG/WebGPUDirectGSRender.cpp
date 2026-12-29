@@ -1008,6 +1008,7 @@ void WebGPUDirectGSRender::clear_draw_bind_groups()
 {
 	for (auto& [key, group] : m_draw_bind_groups) wgpuBindGroupRelease(group);
 	m_draw_bind_groups.clear();
+	m_last_tex_bind_group = nullptr;
 	m_pass_texture_group = nullptr;
 	m_pass_buffer_group = nullptr;
 }
@@ -1155,6 +1156,7 @@ void WebGPUDirectGSRender::submit(bool recycle_rings)
 			if (uses_retired)
 			{
 				if (m_pass_texture_group == it->second) m_pass_texture_group = nullptr;
+				if (m_last_tex_bind_group == it->second) m_last_tex_bind_group = nullptr;
 				wgpuBindGroupRelease(it->second);
 				it = m_draw_bind_groups.erase(it);
 			}
@@ -2540,16 +2542,24 @@ WGPURenderPipeline WebGPUDirectGSRender::get_pipeline(const pipeline_key& key, c
 		return found->second;
 	}
 
+	const bool logic_noop = state.logic_op_enabled && state.logic_operation == CELL_GCM_NOOP;
+	const bool logic_clear = state.logic_op_enabled && state.logic_operation == CELL_GCM_CLEAR;
 	std::array<WGPUColorTargetState, 4> color_targets{};
 	std::array<WGPUBlendState, 4> blends{};
 	for (usz i = 0; i < targets.colors.size(); i++)
 	{
 		color_targets[i].format = targets.colors[i]->format;
 		const u32 output = (targets.color_output_map >> (i * 2)) & 3;
-		const u32 mask = state.color_write_mask[output];
+		const u32 mask = logic_noop ? 0u : state.color_write_mask[output];
 		color_targets[i].writeMask = (mask & 1 ? WGPUColorWriteMask_Red : 0) | (mask & 2 ? WGPUColorWriteMask_Green : 0) |
 			(mask & 4 ? WGPUColorWriteMask_Blue : 0) | (mask & 8 ? WGPUColorWriteMask_Alpha : 0);
-		if (state.blend_enabled_mask & (1u << output))
+		if (logic_clear)
+		{
+			blends[i].color = { WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_Zero };
+			blends[i].alpha = { WGPUBlendOperation_Add, WGPUBlendFactor_Zero, WGPUBlendFactor_Zero };
+			color_targets[i].blend = &blends[i];
+		}
+		else if (state.blend_enabled_mask & (1u << output))
 		{
 			blends[i].color = { blend_operation(state.blend_equation_rgb), blend_factor(state.blend_sfactor_rgb), blend_factor(state.blend_dfactor_rgb) };
 			blends[i].alpha = { blend_operation(state.blend_equation_a), blend_factor(state.blend_sfactor_a), blend_factor(state.blend_dfactor_a) };
@@ -3573,8 +3583,25 @@ void WebGPUDirectGSRender::end()
 
 	if (state.logic_op_enabled)
 	{
-		// WebGPU has no logic operations
-		m_stats.unsupported++;
+		if (state.logic_operation != CELL_GCM_COPY
+			&& state.logic_operation != CELL_GCM_NOOP
+			&& state.logic_operation != CELL_GCM_CLEAR)
+		{
+			// WebGPU has no general bitwise logic operations
+			m_stats.unsupported++;
+			static std::array<u32, 16> logged_unsupported_logic_ops{};
+			static u32 logged_unsupported_logic_op_count = 0;
+			bool already_logged = false;
+			for (u32 k = 0; k < logged_unsupported_logic_op_count; ++k)
+			{
+				if (logged_unsupported_logic_ops[k] == state.logic_operation) { already_logged = true; break; }
+			}
+			if (!already_logged && logged_unsupported_logic_op_count < logged_unsupported_logic_ops.size())
+			{
+				logged_unsupported_logic_ops[logged_unsupported_logic_op_count++] = state.logic_operation;
+				rsx_log.error("WebGPU direct: unsupported logic_operation=0x%x", state.logic_operation);
+			}
+		}
 	}
 
 	// Build texture bind group (group 0) once per end() call when bind caching is active.
@@ -3583,28 +3610,51 @@ void WebGPUDirectGSRender::end()
 	{
 		draw_scope.next(utils::frame_timing::phase::draw_bind);
 		if (m_draw_bind_groups.size() >= 16384) clear_draw_bind_groups();
-		std::array<WGPUBindGroupEntry, 32> tex_entries{};
-		usz tex_entry_count = 0;
 		draw_bind_key texture_key{};
 		texture_key[0] = reinterpret_cast<uintptr_t>(program.bind_group_layout);
 		for (u32 slot : program.texture_slots)
 		{
-			auto& view = tex_entries[tex_entry_count++];
-			view.binding = slot * 2;
-			view.textureView = textures[slot].view ? textures[slot].view : null_texture_view(program.texture_dimensions[slot]);
-			texture_key[5 + view.binding] = reinterpret_cast<uintptr_t>(static_cast<void*>(view.textureView));
-
-			auto& sampler = tex_entries[tex_entry_count++];
-			sampler.binding = slot * 2 + 1;
-			sampler.sampler = textures[slot].sampler ? textures[slot].sampler : null_sampler();
-			texture_key[5 + sampler.binding] = reinterpret_cast<uintptr_t>(static_cast<void*>(sampler.sampler));
+			const WGPUTextureView view = textures[slot].view ? textures[slot].view : null_texture_view(program.texture_dimensions[slot]);
+			const WGPUSampler sampler = textures[slot].sampler ? textures[slot].sampler : null_sampler();
+			texture_key[5 + slot * 2] = reinterpret_cast<uintptr_t>(static_cast<void*>(view));
+			texture_key[5 + slot * 2 + 1] = reinterpret_cast<uintptr_t>(static_cast<void*>(sampler));
 		}
-		WGPUBindGroupDescriptor tex_group_desc{};
-		tex_group_desc.layout = program.bind_group_layout;
-		tex_group_desc.entryCount = tex_entry_count;
-		tex_group_desc.entries = tex_entries.data();
-		clause_texture_group = cached_draw_bind_group(m_draw_bind_groups, texture_key, tex_group_desc,
-			m_stats.texture_bind_group_hits, m_stats.texture_bind_group_creates);
+		if (m_last_tex_bind_group && texture_key == m_last_tex_bind_key)
+		{
+			clause_texture_group = m_last_tex_bind_group;
+			m_stats.texture_bind_group_hits++;
+		}
+		else if (auto found = m_draw_bind_groups.find(texture_key); found != m_draw_bind_groups.end())
+		{
+			clause_texture_group = found->second;
+			m_last_tex_bind_key = texture_key;
+			m_last_tex_bind_group = clause_texture_group;
+			m_stats.texture_bind_group_hits++;
+		}
+		else
+		{
+			std::array<WGPUBindGroupEntry, 32> tex_entries{};
+			usz tex_entry_count = 0;
+			for (u32 slot : program.texture_slots)
+			{
+				auto& view = tex_entries[tex_entry_count++];
+				view.binding = slot * 2;
+				view.textureView = reinterpret_cast<WGPUTextureView>(texture_key[5 + slot * 2]);
+
+				auto& sampler = tex_entries[tex_entry_count++];
+				sampler.binding = slot * 2 + 1;
+				sampler.sampler = reinterpret_cast<WGPUSampler>(texture_key[5 + slot * 2 + 1]);
+			}
+			WGPUBindGroupDescriptor tex_group_desc{};
+			tex_group_desc.layout = program.bind_group_layout;
+			tex_group_desc.entryCount = tex_entry_count;
+			tex_group_desc.entries = tex_entries.data();
+			clause_texture_group = wgpuDeviceCreateBindGroup(m_device, &tex_group_desc);
+			m_draw_bind_groups.emplace(texture_key, clause_texture_group);
+			m_last_tex_bind_key = texture_key;
+			m_last_tex_bind_group = clause_texture_group;
+			m_stats.texture_bind_group_creates++;
+		}
 	}
 
 	const bool vconst_dirty = m_graphics_state.test(rsx::transform_constants_dirty);
@@ -3714,7 +3764,7 @@ void WebGPUDirectGSRender::end()
 				const auto [first, count] = block->calculate_required_range(upload.first_vertex, upload.allocated_vertex_count);
 				const u32 address = block->real_offset_address + first * block->attribute_stride;
 				const u32 bytes = count * block->attribute_stride;
-				if (bytes) vm::web_track_page_versions(address, bytes);
+				if (bytes) vm::web_track_stream_page_versions(address, bytes);
 				if (bytes) current_page_version += vm::web_page_version_sum(address, bytes);
 			}
 		}
@@ -3807,6 +3857,19 @@ void WebGPUDirectGSRender::end()
 		else
 		{
 			const u8 next_mutations = (mutated_dynamic && cached_stream) ? static_cast<u8>(std::min<u32>(255u, cached_stream->mutations + 1u)) : 0u;
+			if (mutated_dynamic && next_mutations >= 2)
+			{
+				// Stream promoted to dynamic (e.g. SPU-skinned / ring vertex buffer):
+				// untrack its pages from stream version tracking so Memory64 flat
+				// fast-write speed is restored for PPU stores and SPU MFC PUT DMAs.
+				for (auto* block : m_vertex_layout.interleaved_blocks)
+				{
+					const auto [first, count] = block->calculate_required_range(upload.first_vertex, upload.allocated_vertex_count);
+					const u32 address = block->real_offset_address + first * block->attribute_stride;
+					const u32 bytes = count * block->attribute_stride;
+					if (bytes) vm::web_untrack_stream_page_versions(address, bytes);
+				}
+			}
 			if (requirements.first)
 			{
 				persistent_offset = ring_allocate(m_stream_ring, persistent_alloc, WGPUBufferUsage_Storage, "RPCS3 RSX vertex streams", persistent_span);
@@ -4095,14 +4158,17 @@ void WebGPUDirectGSRender::end()
 		// Canonicalize pipeline_key to match only state consumed by get_pipeline(),
 		// avoiding duplicate wgpuDeviceCreateRenderPipeline compilations from stale
 		// blend/depth/unused-MRT state during cold 3D shader warm-up.
+		const bool logic_noop = state.logic_op_enabled && state.logic_operation == CELL_GCM_NOOP;
+		const bool logic_clear = state.logic_op_enabled && state.logic_operation == CELL_GCM_CLEAR;
 		u32 canonical_blend_mask = 0;
 		u32 canonical_color_write = 0;
 		for (usz i = 0; i < targets.colors.size(); i++)
 		{
 			const u32 output = (targets.color_output_map >> (i * 2)) & 3u;
-			if (state.blend_enabled_mask & (1u << output))
+			if (logic_clear || (state.blend_enabled_mask & (1u << output)))
 				canonical_blend_mask |= (1u << i);
-			canonical_color_write |= (state.color_write_mask[output] & 0xfu) << (i * 4);
+			if (!logic_noop)
+				canonical_color_write |= (state.color_write_mask[output] & 0xfu) << (i * 4);
 		}
 		pipeline_key pipeline_id{};
 		pipeline_id.program = &program;
@@ -4115,7 +4181,13 @@ void WebGPUDirectGSRender::end()
 			? (1u | (state.depth_write_enabled ? 2u : 0u) | ((state.depth_func & 0xffffu) << 2))
 			: 0u;
 		pipeline_id.blend_mask = canonical_blend_mask;
-		if (canonical_blend_mask)
+		if (logic_clear && canonical_blend_mask)
+		{
+			// Encode Add(Zero, Zero) (sfactor=0, dfactor=0, equation=0x8006)
+			pipeline_id.blend_rgb = 0x8006u << 16;
+			pipeline_id.blend_alpha = 0x8006u << 16;
+		}
+		else if (canonical_blend_mask)
 		{
 			pipeline_id.blend_rgb = state.blend_sfactor_rgb | (state.blend_dfactor_rgb << 8) | (state.blend_equation_rgb << 16);
 			pipeline_id.blend_alpha = state.blend_sfactor_a | (state.blend_dfactor_a << 8) | (state.blend_equation_a << 16);

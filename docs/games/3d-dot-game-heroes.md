@@ -25,7 +25,8 @@
 
 ---
 
-## 2. Visual & Compatibility Diagnosis
-- **Title Screen**: Reference quality — bright voxel terrain, blue sky, water reflections, crisp gold castle doors, smooth tilt-shift depth-of-field.
-- **Active 3D Overworld**: Full player control, smooth camera pan, giant sword swings, and enemy encounters work at ~28–30 FPS, **but** horizontal ground/grass/water surfaces and HUD hearts/MP bar render pitch black while white dialogue text is `#FFFFFF`.
-- **Root Cause Lead**: Strongly correlates with **`unsupported: 1,025,813`** appearing specifically when gameplay 3D shaders load (depth-texture sampling for tilt-shift DoF/shadows or stencil/logic-op mask). Next step: add depth-to-filterable-color scratch aliasing in `alias_surface_texture` and `Depth24PlusStencil8` support.
+## 2. Wave-1 + Wave-2 Honest Active-3D Benchmarks (Chrome WebGPU & M4 iPad Pro)
+- **Desktop Chrome WebGPU (`wave2-rebench/3ddot`, `1,269` active-3D samples)**: **`29.8 FPS`**, **`1% low 30.0`**, **`p50/p95/p99 33.3ms`**, **`0` stalls ≥250ms**, `dpfMean 142.5`, `0` PPU interpreted, `101k` SPU interpreted, `0` `unsupported`, `0` `translationFailures`.
+- **M4 iPad Pro Mobile Safari (`ipad-3ddot-overworld-v3.summary.json`, `1,060` active-3D samples in 3D Dotnia Castle overworld at `648.5 dpf` mean / `666 dpf` peak)**: **Locked `29.9–30.0 FPS`**, `1% low 20.0`, `p50 33.3ms`, `p95 33.8ms`, `max 93ms`, **`0` stalls ≥100ms**, `gpuFps 29.5`, `jetsamReloaded: false`, `0` PPU interpreted.
+- **Visual Fix Verified**: Fixing inverted WebGPU `frontFace` winding (`CW`/`CCW`) resolved the black horizontal ground/grass/water surfaces in the 3D Dotnia Castle overworld (verified visually in `ipad-3ddot-overworld-v3.mp4`!).
+- **60 FPS HUD MP4 Evidence**: `test-results/workstream-evidence/videos/3ddot-active-play-v2-fps.mp4` (`1280×720 @ 60 FPS`, `604` unique frames / `20.03s`) and `test-results/workstream-evidence/ipad/ipad-3ddot-overworld-v3.mp4` (`1280×720 @ 60 FPS`, `832` unique frames / `26.91s`).

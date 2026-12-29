@@ -2332,8 +2332,9 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	const auto state = ppu.state.load();
 	if (!target_pc || state) [[unlikely]]
 	{
+		const bool expected_stop = target_pc != 0 && (is_stopped(state) || !!(state & cpu_flag::ret));
 		const u64 key = (u64{target_pc} << 32) | fnid;
-		if (entry.logged_state_abort_key != key)
+		if (!expected_stop && entry.logged_state_abort_key != key)
 		{
 			const u64 saved_r1 = ppu.gpr[1];
 			u64 frame_lr = 0;
@@ -2680,7 +2681,8 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 
 		return expected_ret;
 	}
-	if (should_log_return())
+	const bool expected_exit = fnid == 0xaff080a4u || is_stopped(state_after_call) || !!(state_after_call & cpu_flag::ret);
+	if (!expected_exit && should_log_return())
 	{
 		std::fprintf(stderr,
 			"RPCS3 Web PPU direct HLE unwind: target=0x%08x fnid=0x%08x exec=0x%08x expected=0x%08x actual=0x%08x state=0x%x\n",
@@ -4106,6 +4108,10 @@ void ppu_thread::cpu_task()
 	}
 
 	// Execute cmd_queue
+	const auto cmd_op_ptr = [&]() -> decltype(vm::_ptr<u32>(0))
+	{
+		return (cia >= 4 && vm::check_addr(cia - 4)) ? vm::_ptr<u32>(cia - 4) : nullptr;
+	};
 	while (cmd64 cmd = cmd_wait())
 	{
 		const u32 arg = cmd.arg2<u32>(); // 32-bit arg extracted
@@ -4114,7 +4120,7 @@ void ppu_thread::cpu_task()
 		{
 		case ppu_cmd::opcode:
 		{
-			cmd_pop(), g_fxo->get<ppu_interpreter_rt>().decode(arg)(*this, {arg}, vm::_ptr<u32>(cia - 4), &ppu_ret);
+			cmd_pop(), g_fxo->get<ppu_interpreter_rt>().decode(arg)(*this, {arg}, cmd_op_ptr(), &ppu_ret);
 			break;
 		}
 		case ppu_cmd::set_gpr:
@@ -4196,7 +4202,7 @@ void ppu_thread::cpu_task()
 		}
 		case ppu_cmd::hle_call:
 		{
-			cmd_pop(), ::at32(ppu_function_manager::get(), arg)(*this, {arg}, vm::_ptr<u32>(cia - 4), &ppu_ret);
+			cmd_pop(), ::at32(ppu_function_manager::get(), arg)(*this, {arg}, cmd_op_ptr(), &ppu_ret);
 			break;
 		}
 		case ppu_cmd::opd_call:
@@ -4208,7 +4214,7 @@ void ppu_thread::cpu_task()
 		case ppu_cmd::ptr_call:
 		{
 			const ppu_intrp_func_t func = cmd_get(1).as<ppu_intrp_func_t>();
-			cmd_pop(1), func(*this, {}, vm::_ptr<u32>(cia - 4), &ppu_ret);
+			cmd_pop(1), func(*this, {}, cmd_op_ptr(), &ppu_ret);
 			break;
 		}
 		case ppu_cmd::cia_call:

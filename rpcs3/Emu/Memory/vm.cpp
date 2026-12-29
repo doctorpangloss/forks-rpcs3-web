@@ -92,6 +92,7 @@ namespace vm
 	// Write version per guest page (web_note_write / web_page_version_sum)
 	std::array<std::atomic<u32>, 0x100000> g_web_page_versions{};
 	std::array<std::atomic<u32>, 0x8000> g_web_version_tracked{};
+	std::array<std::atomic<u32>, 0x8000> g_web_stream_version_tracked{};
 	std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state{};
 	std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k{};
 	std::array<std::atomic<u64>, 16384> g_web_flat_fast_write_4k{};
@@ -277,7 +278,8 @@ namespace vm
 		const bool fast_w32 = host_page && !(flags & page_executable) && !watched && !reserved;
 		__atomic_store_n(&g_web_write_pages[page], fast_w32 ? host_page : nullptr, __ATOMIC_RELEASE);
 #ifdef RPCS3_WEB_MEMORY64
-		const bool tracked = (g_web_version_tracked[page >> 5].load(std::memory_order_acquire) & (1u << (page & 31))) != 0;
+		const bool tracked = ((g_web_version_tracked[page >> 5].load(std::memory_order_acquire)
+			| g_web_stream_version_tracked[page >> 5].load(std::memory_order_acquire)) & (1u << (page & 31))) != 0;
 		const bool flat_ok = fast_w32 && !tracked && page < 0xe0000u && g_web_flat_guest_base
 			&& host_page == g_web_flat_guest_base + (static_cast<u64>(page) << 12);
 		const u64 bit = 1ull << (page & 63);
@@ -357,6 +359,40 @@ namespace vm
 		}
 	}
 
+	void web_track_stream_page_versions(u32 addr, u32 size) noexcept
+	{
+		if (!size) return;
+		const u32 first = addr >> 12;
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		for (u32 page = first; page <= last && page < 0x100000; page++)
+		{
+			const u32 bit = 1u << (page & 31);
+			auto& word = g_web_stream_version_tracked[page >> 5];
+			if (!(word.load(std::memory_order_relaxed) & bit)) [[unlikely]]
+			{
+				word.fetch_or(bit, std::memory_order_release);
+				web_refresh_write_page(page);
+			}
+		}
+	}
+
+	void web_untrack_stream_page_versions(u32 addr, u32 size) noexcept
+	{
+		if (!size) return;
+		const u32 first = addr >> 12;
+		const u32 last = static_cast<u32>((static_cast<u64>(addr) + size - 1) >> 12);
+		for (u32 page = first; page <= last && page < 0x100000; page++)
+		{
+			const u32 bit = 1u << (page & 31);
+			auto& word = g_web_stream_version_tracked[page >> 5];
+			if (word.load(std::memory_order_relaxed) & bit) [[unlikely]]
+			{
+				word.fetch_and(~bit, std::memory_order_release);
+				web_refresh_write_page(page);
+			}
+		}
+	}
+
 	u64 web_page_version_sum(u32 addr, u32 size) noexcept
 	{
 		if (!size) return 0;
@@ -367,7 +403,9 @@ namespace vm
 		{
 			const u32 bit = 1u << (page & 31);
 			auto& word = g_web_version_tracked[page >> 5];
-			if (!(word.load(std::memory_order_relaxed) & bit)) [[unlikely]]
+			const u32 tracked = word.load(std::memory_order_relaxed)
+				| g_web_stream_version_tracked[page >> 5].load(std::memory_order_relaxed);
+			if (!(tracked & bit)) [[unlikely]]
 			{
 				word.fetch_or(bit, std::memory_order_release);
 				web_refresh_write_page(page);
@@ -430,6 +468,7 @@ namespace vm
 
 			g_web_mapped_pages--;
 			g_web_version_tracked[guest_page >> 5].fetch_and(~(1u << (guest_page & 31)), std::memory_order_relaxed);
+			g_web_stream_version_tracked[guest_page >> 5].fetch_and(~(1u << (guest_page & 31)), std::memory_order_relaxed);
 			g_web_page_versions[guest_page].fetch_add(1, std::memory_order_relaxed);
 			const uptr host_page_index = reinterpret_cast<uptr>(host_page) >> 12;
 

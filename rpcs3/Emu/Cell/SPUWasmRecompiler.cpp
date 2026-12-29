@@ -329,6 +329,14 @@ void spu_wasm_recompiler::bail_to_interpreter()
 	m_code.br(m_exit_depth + m_depth);
 }
 
+void spu_wasm_recompiler::emit_atomic_fence()
+{
+	// Emitted modules import shared env.memory (0x03 / 0x07), so wasm threads atomic.fence is valid.
+	m_code.emit8(0xfe);
+	m_code.emit8(0x03);
+	m_code.emit8(0x00);
+}
+
 void spu_wasm_recompiler::state_test(u32 next_pc)
 {
 	// After a helper that may have changed the thread state: pc must point past the
@@ -712,14 +720,19 @@ void spu_wasm_recompiler::HBRR(spu_opcode_t) {}
 // Rare control instructions: the interpreter executes them
 void spu_wasm_recompiler::STOP(spu_opcode_t) { bail_to_interpreter(); }
 void spu_wasm_recompiler::STOPD(spu_opcode_t) { bail_to_interpreter(); }
-void spu_wasm_recompiler::SYNC(spu_opcode_t) { bail_to_interpreter(); }
-void spu_wasm_recompiler::DSYNC(spu_opcode_t) { bail_to_interpreter(); }
+void spu_wasm_recompiler::SYNC(spu_opcode_t)
+{
+	emit_atomic_fence();
+	store_pc(m_pc + 4);
+	m_code.br(m_exit_depth + m_depth);
+}
+void spu_wasm_recompiler::DSYNC(spu_opcode_t) { emit_atomic_fence(); }
 void spu_wasm_recompiler::MFSPR(spu_opcode_t op) { m_code.v128_const(k_zero16); gpr_store(op.rt); } // all SPRs read as zero
-void spu_wasm_recompiler::MTSPR(spu_opcode_t) { bail_to_interpreter(); }
+void spu_wasm_recompiler::MTSPR(spu_opcode_t) {}
 void spu_wasm_recompiler::IRET(spu_opcode_t) { bail_to_interpreter(); }
 void spu_wasm_recompiler::BISLED(spu_opcode_t) { bail_to_interpreter(); }
 void spu_wasm_recompiler::FSCRRD(spu_opcode_t op) { m_code.v128_const(k_zero16); gpr_store(op.rt); }
-void spu_wasm_recompiler::FSCRWR(spu_opcode_t) { bail_to_interpreter(); }
+void spu_wasm_recompiler::FSCRWR(spu_opcode_t) {}
 
 // Immediates
 void spu_wasm_recompiler::IL(spu_opcode_t op) { splat32(op.si16); gpr_store(op.rt); }
@@ -2519,6 +2532,31 @@ extern void spu_web_hot_info(u32 i, u64* out)
 	out[7] = e.imports_table;
 }
 
+// Nine 64-bit words for per-worker lazy placement (rpcs3_web_pre.js):
+// kind, index, bytes, size, elem base, table size, memory base, imports table, entryIdx
+extern u32 spu_web_hot_find_entry(u32 target_index, u64* out)
+{
+	std::lock_guard lock(g_spu_web_hot_mutex);
+	auto it = std::lower_bound(g_spu_web_hot_entries.begin(), g_spu_web_hot_entries.end(), target_index,
+		[](const spu_web_hot_entry& e, u32 idx) { return e.index < idx; });
+	if (it == g_spu_web_hot_entries.end() || it->index != target_index)
+	{
+		std::fill_n(out, 9, 0);
+		return 0;
+	}
+	const auto& e = *it;
+	out[0] = e.kind;
+	out[1] = e.index;
+	out[2] = static_cast<u64>(reinterpret_cast<uptr>(e.bytes.data()));
+	out[3] = ::size32(e.bytes);
+	out[4] = e.elem_base;
+	out[5] = e.table_size;
+	out[6] = e.memory_base;
+	out[7] = e.imports_table;
+	out[8] = static_cast<u64>(it - g_spu_web_hot_entries.begin());
+	return 1;
+}
+
 void spu_wasm_recompiler::init()
 {
 	if (!m_spurt)
@@ -2567,11 +2605,11 @@ spu_function_t spu_wasm_recompiler::compile(spu_program&& _func)
 	}
 
 #ifdef RPCS3_WEB_MEMORY64
-	// Mobile Safari / WebKit retains ~400-600 KiB of JSC Wasm module/instance/JIT
-	// footprint per hot SPU module per active SPU worker and Jetsam-kills WebContent
-	// at 5,120 MiB. On compact 4 GiB Mobile Safari heaps, cap hot SPU modules at 900
-	// so all hot 3D/audio kernels compile to Wasm while physical RAM stays safely bounded.
-	if (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL && g_spu_web_hot_count.load() >= 900u)
+	// Mobile Safari / WebKit retains JSC Wasm module/instance/JIT footprint per
+	// hot SPU module and Jetsam-kills WebContent at 5,120 MiB. With shared compiled
+	// WebAssembly.Module broadcasting and lazy per-worker instantiation, compact 4 GiB
+	// heaps can safely support up to 2500 hot SPU modules.
+	if (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL && g_spu_web_hot_count.load() >= 2500u)
 	{
 		add_loc->compiled = spu_runtime::tr_interpreter;
 		add_loc->compiled.notify_all();
@@ -2616,7 +2654,7 @@ spu_function_t spu_wasm_recompiler::compile(spu_program&& _func)
 extern bool spu_web_try_compile(spu_thread& spu)
 {
 #ifdef RPCS3_WEB_MEMORY64
-	if (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL && g_spu_web_hot_count.load() >= 900u)
+	if (vm::g_web_flat_guest_size && vm::g_web_flat_guest_size < 0x100000000ULL && g_spu_web_hot_count.load() >= 2500u)
 	{
 		return false;
 	}

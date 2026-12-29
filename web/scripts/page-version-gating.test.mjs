@@ -11,8 +11,8 @@ test("write paths bump page versions only for tracked pages", () => {
   assert.match(vmH, /g_web_version_tracked/, "tracked bitmap must be declared");
   assert.match(
     vmH,
-    /g_web_version_tracked\[page >> 5\]\.load\(std::memory_order_relaxed\) & \(1u << \(page & 31\)\)/,
-    "web_note_write_page must gate the version fetch_add on the tracked bit",
+    /g_web_version_tracked\[page >> 5\]\.load\(std::memory_order_relaxed\)\s*\|\s*g_web_stream_version_tracked\[page >> 5\]\.load\(std::memory_order_relaxed\)[\s\S]*?tracked_bits & \(1u << \(page & 31\)\)/,
+    "web_note_write_page must gate the version fetch_add on the pinned or stream tracked bit",
   );
   assert.match(
     vmH,
@@ -24,7 +24,7 @@ test("write paths bump page versions only for tracked pages", () => {
 test("every web_page_version_sum consumer tracks its pages first", () => {
   const rsx = read("rpcs3/Emu/RSX/WG/WebGPUDirectGSRender.cpp");
   const sums = [...rsx.matchAll(/web_page_version_sum\(/g)].length;
-  const tracks = [...rsx.matchAll(/web_track_page_versions\(/g)].length;
+  const tracks = [...rsx.matchAll(/web_track(?:_stream)?_page_versions\(/g)].length;
   assert.ok(sums >= 3, `expected at least 3 version-sum consumers, got ${sums}`);
   assert.ok(tracks >= sums, `each consumer must track before summing (tracks=${tracks}, sums=${sums})`);
   // Tracking must precede the sum at each site: check local ordering for the

@@ -287,6 +287,8 @@ private:
 	using draw_bind_key = rsx::webgpu::draw_binding_key;
 	using draw_bind_hash = rsx::webgpu::draw_binding_hash;
 	std::unordered_map<draw_bind_key, WGPUBindGroup, draw_bind_hash> m_draw_bind_groups;
+	draw_bind_key m_last_tex_bind_key{};
+	WGPUBindGroup m_last_tex_bind_group = nullptr;
 	std::unordered_map<rsx::webgpu::draw_buffer_binding_key, WGPUBindGroup, draw_bind_hash> m_buffer_bind_groups;
 	void clear_draw_bind_groups();
 	void clear_buffer_bind_groups();

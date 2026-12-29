@@ -54,6 +54,8 @@ static bool has_waitv()
 #include <utility>
 #include <cstdint>
 #include <array>
+#include <atomic>
+#include <cstring>
 #include <random>
 #include <climits>
 #include <mutex>
@@ -61,10 +63,16 @@ static bool has_waitv()
 #if defined(ARCH_WASM32) || defined(ARCH_WASM64)
 namespace utils
 {
+	struct alignas(64) atomic16_stripe
+	{
+		std::mutex mtx;
+	};
+
 	static std::mutex& atomic16_mutex(const void* ptr) noexcept
 	{
-		static std::mutex locks[256];
-		return locks[(reinterpret_cast<uptr>(ptr) >> 4) & 255];
+		static atomic16_stripe stripes[1024];
+		const uptr v = reinterpret_cast<uptr>(ptr);
+		return stripes[((v >> 4) ^ (v >> 12) ^ (v >> 18)) & 1023].mtx;
 	}
 
 	void atomic_load16_web(void* out, const void* src) noexcept
@@ -96,8 +104,10 @@ namespace utils
 	void atomic_exchange16_web(void* out, void* dest, const void* value) noexcept
 	{
 		std::lock_guard lock(atomic16_mutex(dest));
-		std::memcpy(out, dest, 16);
+		u8 prev[16];
+		std::memcpy(prev, dest, 16);
 		std::memcpy(dest, value, 16);
+		std::memcpy(out, prev, 16);
 	}
 }
 #endif

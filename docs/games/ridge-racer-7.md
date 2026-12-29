@@ -31,6 +31,10 @@
 
 ---
 
-## 3. Next Optimization & Visual Targets
+## 3. Wave-1 + Wave-2 Honest Chrome WebGPU Active-3D Benchmark (`wave2-rebench/rr7`)
+- **Steady-State**: **Locked `60.0 FPS`** (`1% low 60.0`, `p50/p95/p99/max 16.7ms`, `gpuFps 60.0`, `dpf 504`, `9,193` frames, `2.54M` draws, `0` skipped draws, `0` `unsupported`, `0` `translationFailures`, `0` PPU interpreted, **`12`** SPU interpreted). Full `compositorActive3d` (`5,762` samples, `dpfMean 397.8`, including the one-time loading transition): `48.9 FPS`, `1% low 30.0`, `p50/p95 16.7ms`.
+- **60 FPS HUD MP4 Evidence**: `test-results/workstream-evidence/videos/rr7-3d-race-v2-fps.mp4` (`1280×720 @ 60 FPS`, `1,202` unique frames / `20.05s` = **`60.0` unique FPS**).
+
+## 4. Next Optimization & Visual Targets
 - **Stencil buffer (`Depth24PlusStencil8`)**: Upgrade `host_format_d24s8` from `Depth24Plus` to `Depth24PlusStencil8` + stencil ops to resolve any remaining HUD/post-FX cutout ghosting during multi-car races.
-- **Zero SPU WGSL needed**: All 42 `EM_SPU` ELFs compile statically to Tier 1 Wasm SIMD128 with `0` interpreted SPU instructions and only `1` hot block (`223` dispatches).
+- **Zero SPU WGSL needed**: All 42 `EM_SPU` ELFs compile statically to Tier 1 Wasm SIMD128 with `0` PPU interpreted and only `12` SPU instructions interpreted (`1` hot block).

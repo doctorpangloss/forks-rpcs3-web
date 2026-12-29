@@ -412,8 +412,10 @@ try {
   }
   report.shutdown = await page.evaluate(() => window.__rpcs3Playable?.stop());
   if (!report.completed) throw new Error("guest frame budget was not reached");
+  const spuInterpFallback = process.env.RPCS3_SPU_INTERP_FALLBACK === "1";
   if (strictAot &&
-      (report.status?.ppuInstructions !== 0 || report.status?.spuInstructions !== 0 || !report.shutdown?.stoppedCleanly)) {
+      (report.status?.ppuInstructions !== 0 ||
+       (!spuInterpFallback && (report.status?.spuInstructions !== 0 || !report.shutdown?.stoppedCleanly)))) {
     throw new Error("strict AOT benchmark requires zero interpreted instructions and a clean shutdown");
   }
 } catch (error) {

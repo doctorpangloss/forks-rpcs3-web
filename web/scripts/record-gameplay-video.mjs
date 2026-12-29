@@ -62,6 +62,8 @@ function parseArgs(argv) {
     stopAfterGameplaySec: 0,
     gameplayDpfThreshold: 50,
     trimStartSec: 0,
+    inPage60Fps: 0,
+    recordDelaySec: 4,
     width: 1280,
     height: 720,
     keyframes: 4,
@@ -191,7 +193,7 @@ const contextOptions = {
   viewport: { width: opts.width, height: opts.height },
   args: hardwareChromeArgs(),
   env: hardwareChromeEnv(),
-  ...(opts.out ? { recordVideo: { dir: rawVideoDir, size: { width: opts.width, height: opts.height } } } : {}),
+  ...(opts.out && !opts.inPage60Fps ? { recordVideo: { dir: rawVideoDir, size: { width: opts.width, height: opts.height } } } : {}),
 };
 
 context = await chromium.launchPersistentContext(opts.profile, contextOptions);
@@ -369,6 +371,9 @@ if (opts.drive) {
 } else {
   const fpsSamples = [];
   let gameplayStartMs = 0;
+  let inPageRecArmed = false;
+  let inPageRecStartMs = 0;
+  let inPageRawPath = "";
   let lastLogMs = 0;
   let lastSnap = null;
   while (true) {
@@ -384,6 +389,55 @@ if (opts.drive) {
     if (dpf >= opts.gameplayDpfThreshold && !gameplayStartMs) {
       gameplayStartMs = now;
     }
+    if (opts.inPage60Fps && opts.out && !inPageRecArmed && gameplayStartMs &&
+        (now - gameplayStartMs) >= opts.recordDelaySec * 1000 && dpf >= opts.gameplayDpfThreshold) {
+      inPageRecArmed = true;
+      inPageRecStartMs = now;
+      const started = await page.evaluate(({ w, h }) => {
+        const src = document.querySelector("#gpu-output");
+        if (!src) return { ok: false, reason: "no #gpu-output" };
+        const comp = document.createElement("canvas");
+        comp.width = w;
+        comp.height = h;
+        const ctx = comp.getContext("2d", { alpha: false });
+        const chunks = [];
+        let active = true;
+        function drawLoop() {
+          if (!active) return;
+          ctx.drawImage(src, 0, 0, comp.width, comp.height);
+          const statusText = document.querySelector("#status")?.textContent || "";
+          const detailText = document.querySelector("#detail")?.textContent || "";
+          ctx.fillStyle = "rgba(0, 0, 0, 0.72)";
+          ctx.fillRect(0, 0, comp.width, 46);
+          ctx.fillStyle = "#5ef2a5";
+          ctx.font = "bold 16px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillText("Chrome WebGPU · " + statusText, 12, 20);
+          ctx.fillStyle = "#d8e6ff";
+          ctx.font = "13px ui-monospace, SFMono-Regular, Menlo, monospace";
+          ctx.fillText(detailText, 12, 39);
+          requestAnimationFrame(drawLoop);
+        }
+        requestAnimationFrame(drawLoop);
+        const mime = ["video/webm;codecs=vp9", "video/webm;codecs=vp8", "video/webm"]
+          .find((m) => typeof MediaRecorder !== "undefined" && MediaRecorder.isTypeSupported(m)) || "";
+        const stream = comp.captureStream(60);
+        const rec = new MediaRecorder(stream, { ...(mime ? { mimeType: mime } : {}), videoBitsPerSecond: 8_000_000 });
+        rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+        const stopped = new Promise((resolve) => {
+          rec.onstop = async () => {
+            active = false;
+            const blob = new Blob(chunks, { type: mime || "video/webm" });
+            const buf = new Uint8Array(await blob.arrayBuffer());
+            window.__rpcs3ChromeVideoBytes = buf;
+            resolve({ bytes: buf.byteLength, mime: blob.type });
+          };
+        });
+        window.__rpcs3ChromeRecorder = { rec, stopped, stop: () => { if (rec.state !== "inactive") rec.stop(); return stopped; } };
+        rec.start(500);
+        return { ok: true, mime, width: comp.width, height: comp.height };
+      }, { w: opts.width, h: opts.height });
+      console.log(`[inPage60Fps] Armed at frame=${frames} dpf=${dpf}: ${JSON.stringify(started)}`);
+    }
     if (gameplayStartMs && fps > 0) fpsSamples.push(fps);
     if (now - lastLogMs >= 5000) {
       lastLogMs = now;
@@ -397,9 +451,12 @@ if (opts.drive) {
       console.log(`Reached targetFrames=${opts.targetFrames} (frame=${frames})`);
       break;
     }
-    if (opts.stopAfterGameplaySec > 0 && gameplayStartMs && (now - gameplayStartMs) / 1000 >= opts.stopAfterGameplaySec) {
-      console.log(`Completed stopAfterGameplaySec=${opts.stopAfterGameplaySec}s of gameplay`);
-      break;
+    if (opts.stopAfterGameplaySec > 0) {
+      const recElapsed = opts.inPage60Fps ? (inPageRecArmed ? (now - inPageRecStartMs) / 1000 : 0) : (gameplayStartMs ? (now - gameplayStartMs) / 1000 : 0);
+      if (recElapsed >= opts.stopAfterGameplaySec) {
+        console.log(`Completed stopAfterGameplaySec=${opts.stopAfterGameplaySec}s of gameplay`);
+        break;
+      }
     }
     if (elapsedSec >= opts.maxSeconds) {
       console.log(`Reached maxSeconds=${opts.maxSeconds}s`);
@@ -407,12 +464,36 @@ if (opts.drive) {
     }
   }
 
+  if (opts.inPage60Fps && inPageRecArmed) {
+    const info = await page.evaluate(() => window.__rpcs3ChromeRecorder?.stop()).catch(() => null);
+    if (info?.bytes > 0) {
+      const total = info.bytes;
+      const chunkSize = 1024 * 1024;
+      const buffers = [];
+      for (let offset = 0; offset < total; offset += chunkSize) {
+        const b64 = await page.evaluate(({ off, end }) => {
+          const u8 = window.__rpcs3ChromeVideoBytes.subarray(off, end);
+          let bin = "";
+          for (let i = 0; i < u8.length; i += 0x8000) {
+            bin += String.fromCharCode(...u8.subarray(i, i + 0x8000));
+          }
+          return btoa(bin);
+        }, { off: offset, end: Math.min(total, offset + chunkSize) });
+        buffers.push(Buffer.from(b64, "base64"));
+      }
+      inPageRawPath = path.join(rawVideoDir, `inpage-${Date.now()}.webm`);
+      await writeFile(inPageRawPath, Buffer.concat(buffers));
+      console.log(`[inPage60Fps] Pulled ${total} bytes to ${inPageRawPath}`);
+    }
+  }
+
   const spuMissInfo = await page.evaluate(() => window.__rpcs3Playable?.exportSpuMisses()).catch(() => null);
   const videoPath = await cleanup();
+  const effectiveVideoPath = inPageRawPath || videoPath;
   let videoInfo = null;
-  if (opts.out && videoPath) {
+  if (opts.out && effectiveVideoPath) {
     const kfDir = path.join(path.dirname(opts.out), "keyframes");
-    videoInfo = await convertAndExtractKeyframes(videoPath, opts.out, kfDir, opts.keyframes, opts.trimStartSec);
+    videoInfo = await convertAndExtractKeyframes(effectiveVideoPath, opts.out, kfDir, opts.keyframes, opts.inPage60Fps ? 0 : opts.trimStartSec);
     // Clean up raw webm files in this dir
     for (const f of await readdir(rawVideoDir).catch(() => [])) {
       if (f.endsWith(".webm")) await unlink(path.join(rawVideoDir, f)).catch(() => {});

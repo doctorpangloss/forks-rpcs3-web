@@ -126,6 +126,7 @@ extern atomic_t<u32> g_spu_web_hot_threshold;
 extern atomic_t<bool> g_web_strict_aot;
 extern atomic_t<bool> g_spu_web_allow_interp_fallback;
 extern void spu_web_hot_info(u32 i, u64* out);
+extern u32 spu_web_hot_find_entry(u32 target_index, u64* out);
 extern void spu_web_llvm_set_enabled(bool enabled);
 extern s32 spu_web_llvm_poll();
 extern const u8* spu_web_llvm_slot_ls(u32 i);
@@ -2135,6 +2136,11 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_hot_info(u32 i, u64* out)
 	{
 		spu_web_hot_info(i, out);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_hot_find_entry(u32 target_index, u64* out)
+	{
+		return spu_web_hot_find_entry(target_index, out);
 	}
 
 	// LLVM tier (web/public/rpcs3-spu-llvm.mjs drives the compiler workers from the module thread)

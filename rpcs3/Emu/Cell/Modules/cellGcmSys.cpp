@@ -1568,9 +1568,11 @@ s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 co
 	const u64 ring_begin = getOffsetFromAddress(cmd_begin);
 	const u64 ring_end = ring_begin + u64{frag_count} * 32 * 1024;
 	const u32 fragment_end = getOffsetFromAddress(newCommandBuffer.second);
+	u32 spin = 0;
 	while (true)
 	{
-		const u32 getPos = ctrl.get.load();
+		const be_t<u32> rawGet = ctrl.get.load();
+		const u32 getPos = +rawGet;
 		// GET can prove this fragment is free only while it points to a
 		// different fragment of the default ring.
 		if (getPos >= ring_begin + 4096 && getPos < ring_end &&
@@ -1582,7 +1584,14 @@ s32 cellGcmCallback(ppu_thread& ppu, vm::ptr<CellGcmContextData> context, u32 co
 			return 0;
 		}
 
-		busy_wait();
+		if (++spin <= 32)
+		{
+			busy_wait();
+		}
+		else
+		{
+			thread_ctrl::wait_on(ctrl.get, rawGet, 250);
+		}
 	}
 
 	return CELL_OK;

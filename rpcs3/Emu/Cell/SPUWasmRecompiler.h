@@ -323,6 +323,7 @@ private:
 	void branch_dynamic();               // pops i32 target
 	void exit_program();                 // store pc local then exit
 	void bail_to_interpreter();          // pc = current instruction; exit (rare/hard instructions)
+	void emit_atomic_fence();            // wasm threads atomic.fence (0xfe 0x03 0x00) for shared memory
 	void state_test(u32 next_pc);        // after a helper: escape if the state requires it
 	void per_lane32(auto&& emit_scalar); // scalar per lane helper (extract/replace)
 	void per_lane16(auto&& emit_scalar);

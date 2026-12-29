@@ -277,40 +277,113 @@ function rpcs3InstantiateSpuSide(module, elemBase, memoryBase, importsTable, tab
   if (!name) throw new Error("SPU side module exports no program");
   return instance.exports[name.name];
 }
-// Called from the SPU thread (C++) on this worker; returns the highest function table index this
-// worker holds. The registry is in index order, so a published index at or below it is placed here.
-function rpcs3SpuHotSyncImpl() {
-  const count = wasmExports["rpcs3_web_spu_hot_count"]() >>> 0;
-  let placed = self.__rpcs3SpuHotPlaced >>> 0;
-  if (placed >= count) return self.__rpcs3SpuHotMaxIndex >>> 0;
+function rpcs3PlaceSpuHotPayload(payload, table, reused) {
+  const need = payload.kind === 1
+    ? Math.max(payload.index + 1, payload.elemBase + payload.tableSize)
+    : payload.index + 1;
+  const curLen = rpcs3TableLen(table);
+  if (curLen < need) rpcs3TableGrow(table, Math.max(need - curLen, 256));
+  const fn = payload.kind === 1
+    ? rpcs3InstantiateSpuSide(payload.module, payload.elemBase, payload.memoryBase, payload.importsTable, table)
+    : rpcs3InstantiateSpuHot(payload.module);
+  table.set(rpcs3TableIdx(table, payload.index), fn);
+  const placedSet = self.__rpcs3SpuHotPlacedSet ??= new Set();
+  placedSet.add(payload.index >>> 0);
+  self.__rpcs3SpuHotPlaced = placedSet.size;
+  if ((payload.index >>> 0) > (self.__rpcs3SpuHotMaxIndex >>> 0)) {
+    self.__rpcs3SpuHotMaxIndex = payload.index >>> 0;
+  }
+  if ((self.__rpcs3SpuHotLogged = (self.__rpcs3SpuHotLogged | 0) + 1) <= 40) {
+    console.log(`[rpcs3 spu hot] worker placed entry ${payload.entryIdx} at table index ${payload.index} (table length ${table.length}, ${reused ? "shared module" : `${payload.size || 0} bytes`})`);
+  }
+}
+
+// Lazily ensures a single hot SPU table index is instantiated in this worker's function table.
+// Reuses the shared compiled WebAssembly.Module received via rpcs3SpuHotModule when available;
+// otherwise compiles once from wasm memory and posts the compiled module to the coordinator
+// so sibling SPU workers skip synchronous WebAssembly.Module compilation.
+function rpcs3SpuHotEnsureImpl(index) {
+  const idx = index >>> 0;
   const table = wasmExports["__indirect_function_table"];
-  const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
-  const info = self.__rpcs3SpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 64n : 64));
-  const infoArg = is64 ? BigInt(info) : (info >>> 0);
-  let maxIndex = self.__rpcs3SpuHotMaxIndex >>> 0;
-  for (; placed < count; placed++) {
-    wasmExports["rpcs3_web_spu_hot_info"](placed, infoArg);
-    const words = new BigUint64Array(wasmMemory.buffer, info, 8);
+  if (idx < rpcs3TableLen(table) && table.get(rpcs3TableIdx(table, idx)) !== null) {
+    return 1;
+  }
+  let payload = self.__rpcs3SpuHotModules?.get(idx);
+  const reused = Boolean(payload && payload.module instanceof WebAssembly.Module);
+  if (!reused) {
+    const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
+    const info = self.__rpcs3SpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 72n : 72));
+    const infoArg = is64 ? BigInt(info) : (info >>> 0);
+    const found = wasmExports["rpcs3_web_spu_hot_find_entry"](idx, infoArg) >>> 0;
+    if (!found) return 0;
+    const words = new BigUint64Array(wasmMemory.buffer, info, 9);
     const kind = Number(words[0]);
-    const index = Number(words[1]);
+    const entryIndex = Number(words[1]) >>> 0;
     const pointer = Number(words[2]);
     const size = Number(words[3]);
-    const elemBase = Number(words[4]);
-    const tableSize = Number(words[5]);
+    const elemBase = Number(words[4]) >>> 0;
+    const tableSize = Number(words[5]) >>> 0;
     const memoryBase = Number(words[6]);
-    const importsTable = Number(words[7]);
+    const importsTable = Number(words[7]) >>> 0;
+    const entryIdx = Number(words[8]) >>> 0;
     const bytes = new Uint8Array(wasmMemory.buffer, pointer, size).slice();
     const module = new WebAssembly.Module(bytes);
-    const need = kind === 1 ? Math.max(index + 1, elemBase + tableSize) : index + 1;
-    const curLen = rpcs3TableLen(table);
-    if (curLen < need) rpcs3TableGrow(table, Math.max(need - curLen, 256));
-    table.set(rpcs3TableIdx(table, index), kind === 1 ? rpcs3InstantiateSpuSide(module, elemBase, memoryBase, importsTable, table) : rpcs3InstantiateSpuHot(module));
-    if (index > maxIndex) maxIndex = index;
-    if ((self.__rpcs3SpuHotLogged = (self.__rpcs3SpuHotLogged | 0) + 1) <= 40) console.log(`[rpcs3 spu hot] worker placed entry ${placed} at table index ${index} (table length ${table.length}, ${size} bytes)`);
+    const sharedPayload = { entryIdx, kind, index: entryIndex, elemBase, tableSize, memoryBase, importsTable, module };
+    (self.__rpcs3SpuHotModules ??= new Map()).set(entryIndex, sharedPayload);
+    try {
+      if (typeof self.postMessage === "function") {
+        self.postMessage({ rpcs3SpuHotModule: sharedPayload });
+      }
+    } catch (_) {}
+    payload = { ...sharedPayload, size };
   }
-  self.__rpcs3SpuHotPlaced = placed;
-  self.__rpcs3SpuHotMaxIndex = maxIndex;
-  return maxIndex;
+  rpcs3PlaceSpuHotPayload(payload, table, reused);
+  return 1;
+}
+
+// Called from the SPU thread (C++) on this worker; returns the highest function table index this
+// worker holds. Reuses shared compiled WebAssembly.Module entries when available.
+function rpcs3SpuHotSyncImpl() {
+  const count = wasmExports["rpcs3_web_spu_hot_count"]() >>> 0;
+  let synced = self.__rpcs3SpuHotSynced >>> 0;
+  if (synced >= count) return self.__rpcs3SpuHotMaxIndex >>> 0;
+  const table = wasmExports["__indirect_function_table"];
+  const is64 = Boolean(wasmExports["rpcs3_web_is_memory64"]?.());
+  const info = self.__rpcs3SpuHotInfo ??= Number(wasmExports["malloc"](is64 ? 72n : 72));
+  const infoArg = is64 ? BigInt(info) : (info >>> 0);
+  for (; synced < count; synced++) {
+    wasmExports["rpcs3_web_spu_hot_info"](synced, infoArg);
+    const words = new BigUint64Array(wasmMemory.buffer, info, 8);
+    const kind = Number(words[0]);
+    const index = Number(words[1]) >>> 0;
+    const pointer = Number(words[2]);
+    const size = Number(words[3]);
+    const elemBase = Number(words[4]) >>> 0;
+    const tableSize = Number(words[5]) >>> 0;
+    const memoryBase = Number(words[6]);
+    const importsTable = Number(words[7]) >>> 0;
+    if (index < rpcs3TableLen(table) && table.get(rpcs3TableIdx(table, index)) !== null) {
+      if (index > (self.__rpcs3SpuHotMaxIndex >>> 0)) self.__rpcs3SpuHotMaxIndex = index;
+      continue;
+    }
+    let payload = self.__rpcs3SpuHotModules?.get(index);
+    const reused = Boolean(payload && payload.module instanceof WebAssembly.Module);
+    if (!reused) {
+      const bytes = new Uint8Array(wasmMemory.buffer, pointer, size).slice();
+      const module = new WebAssembly.Module(bytes);
+      const sharedPayload = { entryIdx: synced, kind, index, elemBase, tableSize, memoryBase, importsTable, module };
+      (self.__rpcs3SpuHotModules ??= new Map()).set(index, sharedPayload);
+      try {
+        if (typeof self.postMessage === "function") {
+          self.postMessage({ rpcs3SpuHotModule: sharedPayload });
+        }
+      } catch (_) {}
+      payload = { ...sharedPayload, size };
+    }
+    rpcs3PlaceSpuHotPayload(payload, table, reused);
+  }
+  self.__rpcs3SpuHotSynced = synced;
+  return self.__rpcs3SpuHotMaxIndex >>> 0;
 }
 Module["rpcs3SpuHotStats"] = () => ({ placedHere: self.__rpcs3SpuHotPlaced >>> 0, count: wasmExports["rpcs3_web_spu_hot_count"]() >>> 0 });
 
@@ -645,12 +718,60 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
   if (flagAddress) Module["__rpcs3RsxSpawnFlag"] = flagAddress >>> 0;
   if (PThread.__rpcs3GpuPinned) return;
   PThread.__rpcs3GpuPinned = true;
+  const spuHotCache = Module["__rpcs3SpuHotCompiledModules"] ??= new Map();
+  const replaySpuHotModules = (worker) => {
+    if (!worker || typeof worker.postMessage !== "function" || !spuHotCache.size) return;
+    const sent = worker.__rpcs3SpuHotSent ??= new Set();
+    for (const [entryIdx, payload] of spuHotCache) {
+      if (sent.has(entryIdx)) continue;
+      sent.add(entryIdx);
+      try {
+        worker.postMessage({ rpcs3SpuHotModule: payload });
+      } catch (_) {
+        sent.delete(entryIdx);
+      }
+    }
+  };
+  const attachSpuHotRelay = (worker) => {
+    if (!worker || worker.__rpcs3SpuHotRelayAttached || typeof worker.addEventListener !== "function") return;
+    worker.__rpcs3SpuHotRelayAttached = true;
+    worker.addEventListener("message", (event) => {
+      const msg = event.data && event.data.rpcs3SpuHotModule;
+      if (!msg || !(msg.module instanceof WebAssembly.Module)) return;
+      const entryIdx = msg.entryIdx >>> 0;
+      const sentByOrigin = worker.__rpcs3SpuHotSent ??= new Set();
+      sentByOrigin.add(entryIdx);
+      if (spuHotCache.has(entryIdx)) return;
+      spuHotCache.set(entryIdx, msg);
+      const targets = new Set();
+      for (const w of PThread.runningWorkers ?? []) if (w) targets.add(w);
+      for (const w of PThread.unusedWorkers ?? []) if (w) targets.add(w);
+      for (const w of Object.values(PThread.pthreads ?? {})) if (w) targets.add(w);
+      for (const target of targets) {
+        if (target === worker || target.__rpcs3GpuDevice) continue;
+        if (PThread.__rpcs3RoleScoped && target.__rpcs3Role !== "spu") continue;
+        const sent = target.__rpcs3SpuHotSent ??= new Set();
+        if (sent.has(entryIdx)) continue;
+        sent.add(entryIdx);
+        try {
+          target.postMessage({ rpcs3SpuHotModule: msg });
+        } catch (_) {
+          sent.delete(entryIdx);
+        }
+      }
+    });
+  };
+  for (const w of PThread.unusedWorkers ?? []) attachSpuHotRelay(w);
+  for (const w of PThread.runningWorkers ?? []) attachSpuHotRelay(w);
+  for (const w of Object.values(PThread.pthreads ?? {})) attachSpuHotRelay(w);
   const originalGetNewWorker = PThread.getNewWorker.bind(PThread);
   const takeRoleWorker = (role, aotKey) => {
     const unused = PThread.unusedWorkers;
     for (let i = 0; i < unused.length; i++) {
       if (unused[i].__rpcs3Role === role && !unused[i].__rpcs3GpuDevice) {
         const [worker] = unused.splice(i, 1);
+        attachSpuHotRelay(worker);
+        if (role === "spu") replaySpuHotModules(worker);
         return worker;
       }
     }
@@ -658,14 +779,18 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
       if (!unused[i].__rpcs3Role && !unused[i].__rpcs3GpuDevice) {
         const [worker] = unused.splice(i, 1);
         worker.__rpcs3Role = role;
+        attachSpuHotRelay(worker);
         PThread.__rpcs3AotSenders?.[aotKey]?.(worker);
+        if (role === "spu") replaySpuHotModules(worker);
         return worker;
       }
     }
     const worker = originalGetNewWorker();
     if (worker) {
       worker.__rpcs3Role = role;
+      attachSpuHotRelay(worker);
       PThread.__rpcs3AotSenders?.[aotKey]?.(worker);
+      if (role === "spu") replaySpuHotModules(worker);
     }
     return worker;
   };
@@ -716,7 +841,12 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
     const heldIndex = unused.findIndex((worker) => worker.__rpcs3GpuDevice);
     const held = heldIndex >= 0 ? unused.splice(heldIndex, 1)[0] : null;
     try {
-      return originalGetNewWorker();
+      const worker = originalGetNewWorker();
+      if (worker) {
+        attachSpuHotRelay(worker);
+        if (!PThread.__rpcs3RoleScoped) replaySpuHotModules(worker);
+      }
+      return worker;
     } finally {
       if (held) unused.push(held);
     }
@@ -787,6 +917,11 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
     if (!data) return;
     if (data.rpcs3SharedHotModule) {
       (self.__rpcs3SharedHotModules ??= new Map()).set(data.rpcs3SharedHotModule.slot >>> 0, data.rpcs3SharedHotModule.mod);
+      return;
+    }
+    if (data.rpcs3SpuHotModule) {
+      const msg = data.rpcs3SpuHotModule;
+      (self.__rpcs3SpuHotModules ??= new Map()).set(msg.index >>> 0, msg);
       return;
     }
     if (data.rpcs3GpuPing) { self.postMessage({ rpcs3GpuPong: 1 }); return; }
