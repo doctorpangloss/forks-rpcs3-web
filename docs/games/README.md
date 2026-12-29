@@ -14,7 +14,7 @@ Each PS3 title has its own dossier below following a standard workflow so we can
 |---|---|---|---:|---|---|
 | **Burnout Paradise (EU)** | `static-burnout-m64` | Playable 3D Open-World Driving | **15.8–33.8 FPS** | `0` PPU / `SPUWasmRecompiler` | [burnout-paradise.md](./burnout-paradise.md) |
 | **Ridge Racer 7 (Asia)** | `static-rr7-m64` | Playable 3D Racing | **59.6 FPS** (locked 60) | `0` PPU / `0` SPU | [ridge-racer-7.md](./ridge-racer-7.md) |
-| **3D Dot Game Heroes (EU)** | `static-3ddot-m64` | Playable 3D Overworld & Sword | **24.8–30.5 FPS** (locked 30) | `0` PPU / `0` SPU | [3d-dot-game-heroes.md](./3d-dot-game-heroes.md) |
-| **Tekken 6 (EU)** | `static-tekken6-m64` | Menus & Practice Load (stall at `dpf=10`) | **59.5–61.3 FPS** | `0` PPU / `SPUWasmRecompiler` | [tekken-6.md](./tekken-6.md) |
+| **3D Dot Game Heroes (EU)** | `static-3ddot-m64` | **Playable 3D (Desktop Chrome & M4 iPad Pro Mobile Safari!)** | **30.0 FPS (M4 iPad Pro)** / **18–30.5 FPS (Chrome)** | `0` PPU / `0` SPU | [3d-dot-game-heroes.md](./3d-dot-game-heroes.md) |
+| **Tekken 6 (EU)** | `static-tekken6-m64` | **Playable Live 3D Fight (Arcade Stage 1)** | **25–34.4 FPS** fight / **60 FPS** menus | `0` PPU / `SPUWasmRecompiler` | [tekken-6.md](./tekken-6.md) |
 
 See also the master architecture & cross-game playbook: [../COMPATIBILITY_AND_SPU_AOT.md](../COMPATIBILITY_AND_SPU_AOT.md).

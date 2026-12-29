@@ -56,6 +56,7 @@ namespace vm
 	// Under Memory64 (i64 linear memory, Safari 27.3+ / Chrome), guest reads can
 	// address a flat sparse 4 GiB window directly with zero 4 KiB page-table lookup.
 	extern u8* g_web_flat_guest_base;
+	extern u64 g_web_flat_guest_size;
 #endif
 	// Soft write-watch page table mirroring g_web_pages. Non-null only for writable,
 	// non-executable pages with no active RSX cache watch or SPU/RSX reservation waiter.
@@ -414,7 +415,7 @@ namespace vm
 		if (g_web_flat_guest_base)
 		{
 			const uptr base = reinterpret_cast<uptr>(g_web_flat_guest_base);
-			if (ptr >= base && ptr - base < 0x100000000ULL)
+			if (ptr >= base && ptr - base < g_web_flat_guest_size)
 			{
 				const u32 guest_addr = static_cast<u32>(ptr - base);
 				if (g_web_pages[guest_addr >> 12] == reinterpret_cast<const u8*>(ptr & ~uptr{0xfff}))

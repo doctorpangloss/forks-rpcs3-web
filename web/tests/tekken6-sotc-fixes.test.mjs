@@ -83,8 +83,9 @@ test("Tekken 6 regression: NV40 r32/r16 register aliasing syncs r32[0].xy writes
     alphaFunc: 0,
     colorOutputMap: 0,
   });
-  assert.match(result.code, /r16\[0\]\.xy = unpack2x16float\(bitcast<u32>\(r32\[0\]\.x\)\);/);
-  assert.match(result.code, /r16\[0\]\.zw = unpack2x16float\(bitcast<u32>\(r32\[0\]\.y\)\);/);
+  assert.match(result.code, /r16\[0\] = vec4f\(unpack2x16float\(bitcast<u32>\(r32\[0\]\.x\)\), r16\[0\]\.zw\);/);
+  assert.match(result.code, /r16\[0\] = vec4f\(r16\[0\]\.xy, unpack2x16float\(bitcast<u32>\(r32\[0\]\.y\)\)\);/);
+  assert.doesNotMatch(result.code, /r16\[\d+\]\.(xy|zw)\s*=/, "WebKit WGSL forbids multi-component swizzle LHS assignments");
   assert.match(result.code, /return r16\[0\];/);
 });
 
@@ -101,6 +102,12 @@ test("Ridge Racer 7 regression: libfontFT/libfreetype/libfreetypeTT match libfon
   assert.match(prx, /\{\s*"libfontFT\.sprx",\s*0\s*\}/);
   assert.match(prx, /\{\s*"libfreetype\.sprx",\s*0\s*\}/);
   assert.match(prx, /\{\s*"libfreetypeTT\.sprx",\s*0\s*\}/);
+});
+
+test("Tekken 6 regression: libatrac3plus and libatxdec are paired as LLE (0) to prevent Arcade/Practice BGM teardown stall", () => {
+  const prx = readFileSync(new URL("../../rpcs3/Emu/Cell/lv2/sys_prx.cpp", import.meta.url), "utf8");
+  assert.match(prx, /\{\s*"libatrac3plus\.sprx",\s*0\s*\}/);
+  assert.match(prx, /\{\s*"libatxdec\.sprx",\s*0\s*\}/);
 });
 
 test("Ridge Racer 7 regression: partial depth-texture blits fall back to shader blit instead of copyTextureToTexture", () => {

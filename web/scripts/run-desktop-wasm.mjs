@@ -176,6 +176,8 @@ function parseArgs(argv) {
     else if (a === "--spu-decoder" && argv[i + 1]) opts.spuDecoder = argv[++i];
     else if (a === "--spu-interp-fallback") opts.spuInterpFallback = true;
     else if (a === "--spu-fallback-hist") opts.spuFallbackHistogram = true;
+    else if (a === "--diagnostics") opts.diagnostics = true;
+    else if (a === "--debug-addresses" && argv[i + 1]) opts.debugAddresses = argv[++i].split(",").map((v) => Number(v) >>> 0);
     else if (a === "--spu-block-size" && argv[i + 1]) opts.spuBlockSize = argv[++i];
     else if (a === "--clock-scale" && argv[i + 1]) opts.clockScale = Number(argv[++i]);
     else if (a === "--accurate-spu-dma") opts.accurateSpuDma = true;
@@ -645,6 +647,8 @@ async function main() {
       spuDecoder: opts.spuDecoder,
       spuInterpFallback: opts.spuInterpFallback === true,
       spuFallbackHistogram: opts.spuFallbackHistogram === true,
+      diagnostics: false,
+      debugAddresses: opts.debugAddresses,
       spuBlockSize: opts.spuBlockSize,
       clockScale: bundleOptions.clockScale,
       accurateSpuDma: bundleOptions.accurateSpuDma,
@@ -896,6 +900,9 @@ async function main() {
         dispatches: lastFrameResult.spuHotReport.dispatches,
         misses: lastFrameResult.spuHotReport.misses,
       } : undefined,
+      spuFallbackReport: opts.spuFallbackHistogram ? lastFrameResult.spuFallbackReport : undefined,
+      threads: opts.diagnostics ? lastFrameResult.threads : undefined,
+      debugWords: opts.debugAddresses?.length ? lastFrameResult.debugWords : undefined,
       webgpu: opts.directRenderer ? {
         mode: "direct",
         adapter: lastFrameResult.directGpu,
@@ -918,6 +925,13 @@ async function main() {
       const profile = waitNextResult("spu-dispatch-profile", opts.timeoutMs);
       worker.postMessage({ type: "spu-dispatch-profile" });
       report.spuDispatchProfile = (await profile).report;
+    }
+    if (opts.diagnostics) {
+      const snap = waitNextResult("thread-snapshot", opts.timeoutMs);
+      worker.postMessage({ type: "thread-snapshot" });
+      const snapMsg = await snap;
+      report.threads = snapMsg?.threads;
+      if (opts.spuFallbackHistogram && snapMsg?.spuFallbackReport) report.spuFallbackReport = snapMsg.spuFallbackReport;
     }
     const shutdownPromise = stopRuntime(opts.saveState);
     const shutdown = await shutdownPromise;

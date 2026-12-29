@@ -848,8 +848,12 @@ function compileFragmentProgram(packet) {
         // (e.g. Tekken 6 packs FP16 outputs into r32[0].xy via PK2H while ROP reads r16[0]).
         if (registerFile === "r32" && destination < 32) {
           const hReg = destination * 2 + (component >> 1);
-          const hPair = (component & 1) === 0 ? "xy" : "zw";
-          writes.push(`r16[${hReg}].${hPair} = unpack2x16float(bitcast<u32>(r32[${destination}].${channel}));`);
+          const pairExpr = `unpack2x16float(bitcast<u32>(r32[${destination}].${channel}))`;
+          if ((component & 1) === 0) {
+            writes.push(`r16[${hReg}] = vec4f(${pairExpr}, r16[${hReg}].zw);`);
+          } else {
+            writes.push(`r16[${hReg}] = vec4f(r16[${hReg}].xy, ${pairExpr});`);
+          }
         } else if (registerFile === "r16") {
           const fReg = destination >> 1;
           const fComp = ((destination & 1) << 1) | (component >> 1);

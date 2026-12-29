@@ -872,6 +872,16 @@ scope.addEventListener("message", async (event) => {
     return;
   }
 
+  if (event.data?.type === "thread-snapshot") {
+    scope.postMessage({
+      type: "thread-snapshot",
+      threads: module ? module.ccall("rpcs3_web_thread_snapshot", "string", [], []) : "",
+      spuFallbackReport: spuFallbackHistogram && module?._rpcs3_web_spu_aot_fallback_report
+        ? module.ccall("rpcs3_web_spu_aot_fallback_report", "string", ["number"], [48]) : undefined,
+    });
+    return;
+  }
+
   if (event.data?.type === "shutdown") {
     shuttingDown = true;
     try {

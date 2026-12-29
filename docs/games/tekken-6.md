@@ -18,9 +18,12 @@
 
 ---
 
-## 2. Open Blocker: `ARCADE BATTLE` & `PRACTICE` Stall at `dpf = 10`
-- **Symptom**: Selecting either `ARCADE BATTLE` or `PRACTICE` transitions to a black screen locked at `59.8 FPS` and **exactly `10` draws/flip** (`programs: 21`, `pipelines: 25`, `textureUploads` frozen, `workerErrors: []`). `NOW LOADING` also remains visible in the corner during `OFFLINE MODE` menu navigation.
-- **Console Signature**:
-  - `RPCS3 Web PPU direct HLE unwind: fnid=0xe9a1bd84 (sys_lwcond_signal_all)` / `fnid=0x21ac3697` / `fnid=0xf31731bb` / `fnid=0x373523d4`
-  - `RPCS3 Web PPU direct HLE state abort: fnid=0x6d2d9339` / `0x7de6dced` / `0xa703a51d` (`state=0x20`)
-- **Next Investigation**: Trace Tekken 6's background loader thread (`NOW LOADING` never clears even on the main menu — likely waiting on `cellGameData` / `cellSysCache` / `cellFs` async I/O or a `sys_lwcond` wakeup).
+## 2. Verified Live 3D Fight Metrics (Chrome WebGPU + Desktop Dawn Wasm)
+- **Root Cause Fixed (`rpcs3/Emu/Cell/lv2/sys_prx.cpp:50-51`)**: Paired `libatrac3plus.sprx` (`0`) + `libatxdec.sprx` (`0`) as LLE (both already precompiled in `firmware-wasm-m64/index.json`). Previously, RPCS3's HLE `cellAtrac.cpp` stub left `CnuSound2Thread` & `bnusCoreDecoderAT3PThread` permanently asleep in `sys_cond_wait`, blocking menu BGM teardown (`sys_fs_close(DATA214.BIN)`) — even on native RPCS3 LLVM!
+- **Chrome WebGPU Live 3D Fight (`STAGE 1`, Lars vs Lili)**:
+  - `6,703` frames, `2,436,957` draws (`~702` dpf), **`25–34.4 FPS`** live 3D fighting (`41.9 FPS` Character Select, `39–61 FPS` menus)
+  - `0` PPU interpreted, `0` `workerErrors`, `0` `unsupported`, `0` `translationFailures`, `167` programs, `213` pipelines
+  - Video: `test-results/workstream-evidence/videos/tekken6-3d-fight-fps.mp4` (`1280×720`, `201.6s`)
+  - Trace: `web/public/traces/tekken6-3d-fight.json` (`132` entries)
+- **Desktop Dawn Wasm (`4,500` frames)**: `dpfMax: 1,291`, `1.325M` draws, `32.76 FPS` gameplay / `43.41 FPS` steady-state, `0` PPU interpreted, `0` `unsupported`, `1,086` `SPUWasmRecompiler` blocks / `194.6M` hot dispatches.
+- **Next Visual Target**: Investigate transient fighter limb/facial mesh offset during 3D fights (likely SPU skinning/bone-matrix sync or vertex winding).

@@ -80,6 +80,7 @@ namespace vm
 	std::array<u8*, 0x100000> g_web_write_pages{};
 #ifdef RPCS3_WEB_MEMORY64
 	u8* g_web_flat_guest_base = nullptr;
+	u64 g_web_flat_guest_size = 0;
 	extern "C" u8* __rpcs3_guest_flat_base __attribute__((alias("_ZN2vm21g_web_flat_guest_baseE")));
 #endif
 #ifdef RPCS3_STATIC_TITLE_LINK
@@ -1315,7 +1316,8 @@ namespace vm
 		const u32 mapped_addr = addr - guard_size;
 		const u32 mapped_size = size + guard_size * 2;
 		u8* backing = shm->get();
-		if (!backing && g_web_flat_guest_base)
+		const u64 mapped_end = static_cast<u64>(mapped_addr) + mapped_size;
+		if (!backing && g_web_flat_guest_base && mapped_end <= g_web_flat_guest_size)
 		{
 			backing = g_web_flat_guest_base + mapped_addr;
 			std::memset(backing, 0, mapped_size);
@@ -2770,24 +2772,51 @@ namespace vm
 #ifdef RPCS3_WEB_MEMORY64
 			if (!g_web_flat_guest_base)
 			{
-				// Reserve one contiguous 4 GiB flat guest address space directly via sbrk
+				// Reserve one contiguous flat guest address space directly via sbrk
 				// (bypasses mimalloc's single-object cap; Wasm64 linear memory is zero-initialized
 				// and OS-demand-paged, so no memset is needed).
-				constexpr usz arena_size = 0x100000000ULL;
+				// Desktop browsers (6 GiB max) fit the full 4 GiB arena; Mobile Safari on iPadOS
+				// enforces a 4 GiB linear-memory ceiling, so fall back to a compact arena covering
+				// main RAM, user/RSX I/O, RSX VRAM (0xC0000000), and thread stacks (0xD0000000+)
+				// while leaving at least 256 MiB of dynamic host heap headroom below 4 GiB.
 				void* cur = sbrk(0);
 				if (cur != reinterpret_cast<void*>(-1))
 				{
 					const usz addr = reinterpret_cast<usz>(cur);
 					const usz pad = (0x10000 - (addr & 0xffff)) & 0xffff;
-					void* res = sbrk(static_cast<std::ptrdiff_t>(pad + arena_size));
-					if (res != reinterpret_cast<void*>(-1))
+					constexpr usz full_arena = 0x100000000ULL;
+					if (sbrk(static_cast<std::ptrdiff_t>(pad + full_arena)) != reinterpret_cast<void*>(-1))
 					{
 						g_web_flat_guest_base = reinterpret_cast<u8*>(addr + pad);
+						g_web_flat_guest_size = full_arena;
+					}
+					else
+					{
+						constexpr usz mobile_cap_with_headroom = 0xF0000000ULL; // 3.75 GiB (leaves >= 256 MiB below 4 GiB)
+						constexpr usz compact_sizes[] = {
+							0xE0000000ULL, // 3.50 GiB: RAM + VRAM + full 256 MiB stacks
+							0xD8000000ULL, // 3.375 GiB: RAM + VRAM + 128 MiB stacks
+							0xD4000000ULL, // 3.3125 GiB: RAM + VRAM + 64 MiB stacks
+							0xD2000000ULL, // 3.28125 GiB: RAM + VRAM + 32 MiB stacks
+						};
+						for (const usz arena_size : compact_sizes)
+						{
+							if (addr + pad + arena_size > mobile_cap_with_headroom && arena_size != 0xD2000000ULL)
+								continue;
+							if (sbrk(static_cast<std::ptrdiff_t>(pad + arena_size)) != reinterpret_cast<void*>(-1))
+							{
+								g_web_flat_guest_base = reinterpret_cast<u8*>(addr + pad);
+								g_web_flat_guest_size = arena_size;
+								break;
+							}
+						}
 					}
 				}
 				ensure(g_web_flat_guest_base);
 			}
-			vm_log.notice("Guest memory uses flat 4 GiB Memory64 arena at %p", g_web_flat_guest_base);
+			vm_log.notice("Guest memory uses flat %.2f GiB Memory64 arena at %p (end=%p)",
+				static_cast<double>(g_web_flat_guest_size) / 1073741824.0,
+				g_web_flat_guest_base, sbrk(0));
 			std::memset(&g_web_pages, 0, sizeof(g_web_pages));
 			std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
 			std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));

@@ -183,6 +183,26 @@ struct BlitOut { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 }
 )";
 
+	const char* depth_to_color_wgsl = R"(
+struct BlitRect { source: vec4f };
+@group(0) @binding(0) var blitDepth: texture_depth_2d;
+@group(0) @binding(2) var<uniform> blitRect: BlitRect;
+struct BlitOut { @builtin(position) position: vec4f, @location(0) uv: vec2f };
+@vertex fn vertex_main(@builtin(vertex_index) index: u32) -> BlitOut {
+  var out: BlitOut;
+  let x = f32(i32(index & 1u) * 4 - 1);
+  let y = f32(i32(index >> 1u) * 4 - 1);
+  out.position = vec4f(x, y, 0.0, 1.0);
+  out.uv = vec2f((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+  return out;
+}
+@fragment fn fragment_main(input: BlitOut) -> @location(0) vec4f {
+  let texel = vec2i(floor(mix(blitRect.source.xy, blitRect.source.zw, input.uv)));
+  let d = textureLoad(blitDepth, texel, 0);
+  return vec4f(d, d, d, 1.0);
+}
+)";
+
 	// Host image formats of rsx::webgpu::host_surface_format (R5G6B5 and A1R5G5B5 render as
 	// BGRA8, the way the Vulkan backend falls back without the packed formats)
 	WGPUTextureFormat surface_texture_format(u32 host_format)
@@ -261,7 +281,9 @@ struct BlitOut { @builtin(position) position: vec4f, @location(0) uv: vec2f };
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT1: return WGPUTextureFormat_BC1RGBAUnorm;
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT23: return WGPUTextureFormat_BC2RGBAUnorm;
 		case CELL_GCM_TEXTURE_COMPRESSED_DXT45: return WGPUTextureFormat_BC3RGBAUnorm;
-		case CELL_GCM_TEXTURE_G8B8: return WGPUTextureFormat_RG8Unorm;
+		case CELL_GCM_TEXTURE_G8B8:
+		case CELL_GCM_TEXTURE_COMPRESSED_HILO8:
+		case CELL_GCM_TEXTURE_COMPRESSED_HILO_S8: return WGPUTextureFormat_RG8Unorm;
 		case CELL_GCM_TEXTURE_W16_Z16_Y16_X16_FLOAT: return WGPUTextureFormat_RGBA16Float;
 		case CELL_GCM_TEXTURE_W32_Z32_Y32_X32_FLOAT: return WGPUTextureFormat_RGBA32Float;
 		case CELL_GCM_TEXTURE_X32_FLOAT: return WGPUTextureFormat_R32Float;
@@ -2699,9 +2721,10 @@ WGPURenderPipeline WebGPUDirectGSRender::get_blit_pipeline(WGPUTextureFormat for
 		m_depth_blit_layout = wgpuDeviceCreateBindGroupLayout(m_device, &depth_descriptor);
 	}
 
+	const bool depth_target = depth && (format == WGPUTextureFormat_Depth16Unorm || format == WGPUTextureFormat_Depth24Plus);
 	WGPUShaderSourceWGSL source{};
 	source.chain.sType = WGPUSType_ShaderSourceWGSL;
-	source.code = sv(depth ? depth_blit_wgsl : blit_wgsl);
+	source.code = sv(depth_target ? depth_blit_wgsl : (depth ? depth_to_color_wgsl : blit_wgsl));
 	WGPUShaderModuleDescriptor module_descriptor{};
 	module_descriptor.nextInChain = &source.chain;
 	WGPUShaderModule module = wgpuDeviceCreateShaderModule(m_device, &module_descriptor);
@@ -2717,10 +2740,10 @@ WGPURenderPipeline WebGPUDirectGSRender::get_blit_pipeline(WGPUTextureFormat for
 	WGPUFragmentState fragment{};
 	fragment.module = module;
 	fragment.entryPoint = sv("fragment_main");
-	fragment.targetCount = depth ? 0 : 1;
-	fragment.targets = depth ? nullptr : &color_target;
+	fragment.targetCount = depth_target ? 0 : 1;
+	fragment.targets = depth_target ? nullptr : &color_target;
 	WGPUDepthStencilState depth_state{};
-	if (depth)
+	if (depth_target)
 	{
 		depth_state.format = format;
 		depth_state.depthWriteEnabled = WGPUOptionalBool_True;
@@ -2737,7 +2760,7 @@ WGPURenderPipeline WebGPUDirectGSRender::get_blit_pipeline(WGPUTextureFormat for
 	descriptor.primitive.cullMode = WGPUCullMode_None;
 	descriptor.multisample.count = 1;
 	descriptor.multisample.mask = 0xffffffff;
-	descriptor.depthStencil = depth ? &depth_state : nullptr;
+	descriptor.depthStencil = depth_target ? &depth_state : nullptr;
 	descriptor.fragment = &fragment;
 	const u64 t_pl0 = get_system_time();
 	WGPURenderPipeline pipeline = wgpuDeviceCreateRenderPipeline(m_device, &descriptor);
@@ -3040,7 +3063,14 @@ void WebGPUDirectGSRender::release_surface_copies(gpu_surface& surface)
 bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_packet_record& record, u32 address, u32 gcm_format, sampled_texture& result)
 {
 	// vk::get_compatible_sampler_format of the texture must be the surface's image format
-	const WGPUTextureFormat expected = texture_format(gcm_format);
+	const bool is_depth_tex = gcm_format == CELL_GCM_TEXTURE_DEPTH24_D8
+		|| gcm_format == CELL_GCM_TEXTURE_DEPTH24_D8_FLOAT
+		|| gcm_format == CELL_GCM_TEXTURE_DEPTH16
+		|| gcm_format == CELL_GCM_TEXTURE_DEPTH16_FLOAT;
+	const WGPUTextureFormat expected = is_depth_tex
+		? ((gcm_format == CELL_GCM_TEXTURE_DEPTH16 || gcm_format == CELL_GCM_TEXTURE_DEPTH16_FLOAT)
+			? WGPUTextureFormat_Depth16Unorm : WGPUTextureFormat_Depth24Plus)
+		: texture_format(gcm_format);
 	if (expected == WGPUTextureFormat_Undefined) return false;
 	const u32 depth = record.dimension == 3 ? std::max<u32>(record.depth, 1) : 1;
 
@@ -3049,7 +3079,8 @@ bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_pack
 	u32 row_offset = 0;
 	m_rtts.for_each_overlapping(rsx::address_range32::start_length(address, 1), [&](rsx::webgpu::render_target* surface)
 	{
-		if (hit || surface->is_depth_surface()) return;
+		if (hit) return;
+		if (is_depth_tex != surface->is_depth_surface()) return;
 		auto image = surface_by_id(surface->id);
 		if (!image || image->format != expected || !image->pitch) return;
 		// texture_cache_helpers::check_framebuffer_resource compares in rsx::surface_metrics::samples
@@ -3079,6 +3110,73 @@ bool WebGPUDirectGSRender::alias_surface_texture(const rsx::webgpu::texture_pack
 	{
 		if (bound.second && bound.second->id == hit_id) cyclic = true;
 	}
+	// Depth surfaces cannot be bound directly to a filterable float texture_2d<f32> binding
+	// in WebGPU: materialize into a cached RGBA16Float scratch copy via depth_to_color_wgsl.
+	if (hit->depth)
+	{
+		if (hit->scratch.texture && hit->scratch.width == hit->width && hit->scratch.height == hit->height && hit->scratch.source_write_seq == hit->write_seq)
+		{
+			result.view = hit->scratch.view;
+			return true;
+		}
+		replay_command_list();
+		end_pass();
+		if (hit->scratch.texture && (hit->scratch.width != hit->width || hit->scratch.height != hit->height))
+		{
+			m_retired_views.push_back(hit->scratch.view);
+			m_retired_textures.push_back(hit->scratch.texture);
+			hit->scratch = {};
+		}
+		if (!hit->scratch.texture)
+		{
+			WGPUTextureDescriptor descriptor{};
+			descriptor.label = sv("RPCS3 RSX depth-as-color scratch");
+			descriptor.usage = WGPUTextureUsage_TextureBinding | WGPUTextureUsage_RenderAttachment;
+			descriptor.dimension = WGPUTextureDimension_2D;
+			descriptor.size = { hit->width, hit->height, 1 };
+			descriptor.format = WGPUTextureFormat_RGBA16Float;
+			descriptor.mipLevelCount = 1;
+			descriptor.sampleCount = 1;
+			hit->scratch.texture = wgpuDeviceCreateTexture(m_device, &descriptor);
+			hit->scratch.view = wgpuTextureCreateView(hit->scratch.texture, nullptr);
+			hit->scratch.width = hit->width;
+			hit->scratch.height = hit->height;
+		}
+		const u64 rect_offset = ring_allocate(m_uniform_ring, 16, WGPUBufferUsage_Uniform, "RPCS3 RSX uniforms");
+		const f32 rect[4] = { 0.f, 0.f, static_cast<f32>(hit->width), static_cast<f32>(hit->height) };
+		ring_write(m_uniform_ring, rect_offset, rect, sizeof(rect));
+		WGPURenderPipeline pipeline = get_blit_pipeline(WGPUTextureFormat_RGBA16Float, true);
+		WGPURenderPassColorAttachment color_attachment{};
+		color_attachment.view = hit->scratch.view;
+		color_attachment.depthSlice = WGPU_DEPTH_SLICE_UNDEFINED;
+		color_attachment.loadOp = WGPULoadOp_Clear;
+		color_attachment.storeOp = WGPUStoreOp_Store;
+		color_attachment.clearValue = WGPUColor{ 1.0, 1.0, 1.0, 1.0 };
+		WGPURenderPassDescriptor pass_desc{};
+		pass_desc.colorAttachmentCount = 1;
+		pass_desc.colorAttachments = &color_attachment;
+		WGPURenderPassEncoder pass = wgpuCommandEncoderBeginRenderPass(encoder(), &pass_desc);
+		wgpuRenderPassEncoderSetPipeline(pass, pipeline);
+		wgpuRenderPassEncoderSetViewport(pass, 0.f, 0.f, static_cast<f32>(hit->width), static_cast<f32>(hit->height), 0.f, 1.f);
+		wgpuRenderPassEncoderSetScissorRect(pass, 0, 0, hit->width, hit->height);
+		std::array<WGPUBindGroupEntry, 2> entries{};
+		entries[0].binding = 0; entries[0].textureView = hit->view;
+		entries[1].binding = 2; entries[1].buffer = m_uniform_ring.buffer; entries[1].offset = rect_offset; entries[1].size = 16;
+		WGPUBindGroupDescriptor group_desc{};
+		group_desc.layout = m_depth_blit_layout;
+		group_desc.entryCount = 2;
+		group_desc.entries = entries.data();
+		WGPUBindGroup group = wgpuDeviceCreateBindGroup(m_device, &group_desc);
+		wgpuRenderPassEncoderSetBindGroup(pass, 0, group, 0, nullptr);
+		wgpuRenderPassEncoderDraw(pass, 3, 1, 0, 0);
+		wgpuRenderPassEncoderEnd(pass);
+		wgpuRenderPassEncoderRelease(pass);
+		wgpuBindGroupRelease(group);
+		hit->scratch.source_write_seq = hit->write_seq;
+		result.view = hit->scratch.view;
+		return true;
+	}
+
 	if (whole && !cyclic)
 	{
 		result.view = hit->view;
