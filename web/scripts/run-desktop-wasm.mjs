@@ -97,7 +97,7 @@ function parseArgs(argv) {
     autoRecomp: true,
     workers: Math.min(16, Math.max(2, os.cpus().length)),
     pthreadPoolSize: 72,
-    spuDecoder: "asmjit",
+    spuDecoder: undefined,
     spuBlockSize: "mega",
     clockScale: undefined,
     accurateSpuDma: undefined,
@@ -644,7 +644,7 @@ async function main() {
       autoRecomp: opts.autoRecomp,
       spuLlvmWorkers: opts.workers,
       pthreadPoolSize: opts.pthreadPoolSize,
-      spuDecoder: opts.spuDecoder,
+      spuDecoder: opts.spuDecoder ?? (bundleOptions.strictAot ? "static" : "asmjit"),
       spuInterpFallback: opts.spuInterpFallback === true,
       spuFallbackHistogram: opts.spuFallbackHistogram === true,
       diagnostics: false,
@@ -678,7 +678,10 @@ async function main() {
       watchSpuFaultEas: opts.watchSpuFaultEas,
       watchPpuDescriptorPublish: opts.watchPpuDescriptorPublish,
       descriptorWatchStartFlip: opts.descriptorWatchStartFlip,
-      benchmark: true,
+      // The browser's full benchmark mode also enables SPU dispatch profiling
+      // from boot and serializes its report every flip. Desktop uses the
+      // explicit frameTiming and spuProfileStartFlip controls above.
+      benchmark: false,
       progressIntervalMs: 1_000,
     });
 
@@ -986,6 +989,7 @@ async function main() {
       const failedChecks = [
         ["interpreted PPU instructions", report.ppuInstructionsTotal],
         ["interpreted SPU instructions", report.spuInstructionsTotal],
+        ["runtime SPU blocks", report.spuHot?.compiled],
         ["unregistered PPU HLE calls", report.ppuUnregisteredHleCalls],
         ["dropped packets", report.droppedPackets ?? 0],
       ].filter(([, count]) => count !== 0);

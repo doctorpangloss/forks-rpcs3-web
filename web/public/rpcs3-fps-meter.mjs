@@ -1,17 +1,8 @@
-// Honest display-side FPS & frametime meter for browser WebGPU emulation.
-//
-// Measures three distinct signals instead of conflating CPU flip submissions with display output:
-// 1. Compositor-presented display frames (onPresent + onRaf): actual wall-clock intervals between
-//    rAF vsyncs that received a new presented frame. Reports true FPS, 1% low FPS, p50/p95/p99/max
-//    frametimes, stall counts (>100ms / >250ms), and live stall duration while frozen.
-// 2. GPU completion (onGpuDone): passive WebGPU queue.onSubmittedWorkDone() intervals and queue
-//    latency so Metal/Vulkan/D3D12 shader or queue stalls are directly visible.
-// 3. Guest flip rate (onGuestFlip): emulator flip counter rate, kept separate so dropped/overwritten
-//    frames (guestFps > presentFps) are immediately exposed.
+// Measure rAF ticks with a surface update notification, queue completions and
+// guest flips separately. None of these is a physical display timestamp.
 
 function percentile(sorted, p) {
   if (!sorted.length) return 0;
-  // Nearest-rank percentile so a 1% tail stall in <=100 samples is never dropped from p99 / 1% low.
   const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1));
   return sorted[idx];
 }
@@ -35,10 +26,11 @@ function summarize(samples) {
   const p95Ms = percentile(sorted, 0.95);
   const p99Ms = percentile(sorted, 0.99);
   const maxMs = sorted[sorted.length - 1];
+  const slow = sorted.slice(-Math.ceil(sorted.length / 100));
   return {
     count: sorted.length,
     fps: meanMs > 0 ? 1000 / meanMs : 0,
-    onePercentLowFps: p99Ms > 0 ? 1000 / p99Ms : 0,
+    onePercentLowFps: 1000 * slow.length / slow.reduce((a, b) => a + b, 0),
     meanMs,
     p50Ms,
     p95Ms,
@@ -57,7 +49,9 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
   const presentIntervals = [];
   const gpuIntervals = [];
   const gpuLatencies = [];
-  const guestIntervals = [];
+  let startFlip = 0;
+  let startTime = null;
+  let fps = 0;
 
   let presentedCount = 0;
   let lastRafObservedPresented = 0;
@@ -82,7 +76,9 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
       presentIntervals.length = 0;
       gpuIntervals.length = 0;
       gpuLatencies.length = 0;
-      guestIntervals.length = 0;
+      startFlip = 0;
+      startTime = null;
+      fps = 0;
       presentedCount = 0;
       lastRafObservedPresented = 0;
       lastPresentedRafTs = null;
@@ -96,13 +92,13 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
       lastGuestFlipTs = null;
     },
 
-    // Called whenever the renderer presents a new frame (runtime-present / runtime-presented).
+    // Called once per direct submit notification or transferred display bitmap.
     onPresent() {
       presentedCount += 1;
     },
 
     // Called on every main-thread requestAnimationFrame(rafTs).
-    // Returns true if the HUD should refresh (either a new frame was displayed or we are in a stall).
+    // Coalesced notifications need not imply dropped physical frames.
     onRaf(rafTs) {
       lastRafTs = rafTs;
       const deltaPresented = presentedCount - lastRafObservedPresented;
@@ -138,20 +134,16 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
       }
     },
 
-    // Called on worker runtime-frame updates to track emulator flip rate separately from display FPS.
+    // Same half-second counter/timer as gs_frame::flip. The worker reads
+    // command_queue::note_flip's cumulative counter, even after a batch.
     onGuestFlip(flipId, wallTs) {
-      const delta = flipId - lastGuestFlipId;
-      if (delta > 0 && lastGuestFlipTs !== null) {
-        const dt = wallTs - lastGuestFlipTs;
-        if (dt > 0) {
-          const perFlip = dt / delta;
-          const samplesToPush = Math.min(delta, 8);
-          for (let i = 0; i < samplesToPush; i++) pushCapped(guestIntervals, perFlip);
-        }
-      }
-      if (delta > 0 || lastGuestFlipTs === null) {
-        lastGuestFlipId = flipId;
-        lastGuestFlipTs = wallTs;
+      if (!Number.isSafeInteger(flipId) || flipId <= lastGuestFlipId || !Number.isFinite(wallTs)) return;
+      lastGuestFlipId = flipId;
+      lastGuestFlipTs = wallTs;
+      if (startTime === null || wallTs - startTime >= 500) {
+        if (startTime !== null) fps = 1000 * (flipId - startFlip) / (wallTs - startTime);
+        startTime = wallTs;
+        startFlip = flipId;
       }
     },
 
@@ -159,15 +151,18 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
       const present = summarize(presentIntervals);
       const gpu = summarize(gpuIntervals);
       const gpuLat = summarize(gpuLatencies);
-      const guest = summarize(guestIntervals);
+      const guestFps = lastGuestFlipTs !== null && nowTs - lastGuestFlipTs < 1000 ? round1(fps) : 0;
       const currentStallMs = (lastPresentedRafTs !== null && Number.isFinite(nowTs))
         ? Math.max(0, nowTs - lastPresentedRafTs)
         : 0;
       const effectiveFps = currentStallMs >= 1000 ? 0 : present.fps;
       return {
+        source: "rsx-emu-flip",
+        coalescedNotifications: droppedPresents,
         presentedFrames: presentedCount,
         droppedPresents,
-        fps: round1(effectiveFps),
+        fps: guestFps,
+        surfaceHz: round1(effectiveFps),
         onePercentLowFps: round1(currentStallMs >= 1000 ? 0 : present.onePercentLowFps),
         meanMs: round1(present.meanMs),
         p50Ms: round1(present.p50Ms),
@@ -185,16 +180,14 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
         gpuP95Ms: round1(gpu.p95Ms),
         gpuMaxMs: round1(gpu.maxMs),
         gpuLatencyP95Ms: round1(gpuLat.p95Ms),
-        guestFps: round1(guest.fps),
+        guestFps,
       };
     },
   };
 }
 
-export function formatHudStatus(state, snap, dpf) {
+export function formatHudStatus(state, snap, dpf, mode = "direct") {
   const stallTag = snap.currentStallMs >= 250 ? ` · STALL ${Math.round(snap.currentStallMs)}ms` : "";
-  const guestDiff = snap.guestFps > 0 && Math.abs(snap.guestFps - snap.fps) >= 3
-    ? ` (emu ${snap.guestFps.toFixed(1)})`
-    : "";
-  return `${state} · ${snap.fps.toFixed(1)} fps${guestDiff} · 1% low ${snap.onePercentLowFps.toFixed(1)} · ${snap.p50Ms.toFixed(1)}ms (p95 ${snap.p95Ms.toFixed(1)}ms, max ${Math.round(snap.maxMs)}ms) · ${dpf} dpf${stallTag}`;
+  const source = mode === "direct" ? "submit/rAF" : "bitmap/rAF";
+  return `${state} · ${snap.fps.toFixed(1)} FPS · ${source} ${snap.surfaceHz.toFixed(1)} Hz · ${snap.p50Ms.toFixed(1)}ms (p95 ${snap.p95Ms.toFixed(1)}ms, max ${Math.round(snap.maxMs)}ms) · ${dpf} dpf${stallTag}`;
 }

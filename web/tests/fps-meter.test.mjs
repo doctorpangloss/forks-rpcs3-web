@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createFpsMeter, formatHudStatus } from "../public/rpcs3-fps-meter.mjs";
 
-test("steady 60 FPS compositor presentation reports 60.0 fps and 16.7ms", () => {
+test("steady 60 Hz surface notifications report 60.0 fps and 16.7ms", () => {
   const meter = createFpsMeter({ windowSize: 120 });
   let ts = 1000;
   for (let i = 0; i < 61; i++) {
@@ -11,7 +11,8 @@ test("steady 60 FPS compositor presentation reports 60.0 fps and 16.7ms", () => 
     ts += 1000 / 60;
   }
   const snap = meter.snapshot(ts - 1000 / 60);
-  assert.equal(snap.fps, 60.0);
+  assert.equal(snap.surfaceHz, 60.0);
+  assert.equal(snap.fps, 0);
   assert.equal(snap.onePercentLowFps, 60.0);
   assert.equal(snap.p50Ms, 16.7);
   assert.equal(snap.p95Ms, 16.7);
@@ -19,7 +20,7 @@ test("steady 60 FPS compositor presentation reports 60.0 fps and 16.7ms", () => 
   assert.equal(snap.droppedPresents, 0);
 });
 
-test("21 FPS with a 1500ms freeze reports honest fps, 1% low, maxMs, and stall count", () => {
+test("a 1500ms freeze contributes to the interval rate, 1% low, maximum and stall count", () => {
   const meter = createFpsMeter({ windowSize: 120 });
   let ts = 0;
   meter.onPresent();
@@ -36,7 +37,7 @@ test("21 FPS with a 1500ms freeze reports honest fps, 1% low, maxMs, and stall c
 
   const snap = meter.snapshot(ts);
   // Total wall time = 50 * 33.333 + 1500 = 3166.7ms over 51 intervals => ~16.1 fps
-  assert.ok(snap.fps < 17 && snap.fps > 15, `expected ~16.1 fps, got ${snap.fps}`);
+  assert.ok(snap.surfaceHz < 17 && snap.surfaceHz > 15);
   assert.equal(snap.maxMs, 1500);
   assert.equal(snap.stalls100ms, 1);
   assert.equal(snap.stalls250ms, 1);
@@ -59,11 +60,11 @@ test("active freeze (>250ms without new present) surfaces live STALL and drops f
   // 1200ms later, still frozen -> fps drops to 0 instead of showing stale 60 fps
   assert.equal(meter.onRaf(2216.7), true);
   snap = meter.snapshot(2216.7);
-  assert.equal(snap.fps, 0);
+  assert.equal(snap.surfaceHz, 0);
   assert.equal(snap.maxMs, 1200);
 });
 
-test("dropped presents (guestFps > display fps) and GPU completion latency are tracked separately", () => {
+test("coalesced notifications and GPU completion latency are tracked separately", () => {
   const meter = createFpsMeter({ windowSize: 120 });
   // Emulator flips 2 frames per single 33.3ms rAF -> 60 guest fps, 30 displayed fps
   let ts = 0;
@@ -77,10 +78,27 @@ test("dropped presents (guestFps > display fps) and GPU completion latency are t
     ts += 33.333;
   }
   const snap = meter.snapshot(ts - 33.333);
-  assert.equal(snap.fps, 30.0);
+  assert.equal(snap.surfaceHz, 30.0);
+  assert.equal(snap.source, "rsx-emu-flip");
+  assert.equal(snap.fps, 60);
+  assert.equal(snap.coalescedNotifications, snap.droppedPresents);
   assert.ok(snap.guestFps >= 58 && snap.guestFps <= 62, `expected ~60 guestFps, got ${snap.guestFps}`);
   assert.ok(snap.droppedPresents >= 30, `expected >= 30 dropped presents, got ${snap.droppedPresents}`);
   assert.equal(snap.gpuFps, 30.0);
   assert.equal(snap.gpuLatencyP95Ms, 25.0);
-  assert.match(formatHudStatus("running", snap, 500), /30\.0 fps \(emu 60\.0\)/);
+  assert.match(formatHudStatus("running", snap, 500), /60\.0 FPS · submit\/rAF 30\.0 Hz/);
+});
+
+test("guest rate weights the full flip count when a worker batches status messages", () => {
+  const meter = createFpsMeter();
+  meter.onGuestFlip(1, 0);
+  meter.onGuestFlip(31, 500);
+  meter.onGuestFlip(32, 600);
+  assert.equal(meter.snapshot(600).fps, 60);
+  meter.onGuestFlip(32, 950); // Repeated status does not restart the timer.
+  meter.onGuestFlip(36, 1000);
+  assert.equal(meter.snapshot(1000).fps, 10);
+  assert.equal(meter.snapshot(2100).fps, 0);
+  meter.reset();
+  assert.equal(meter.snapshot(0).fps, 0);
 });

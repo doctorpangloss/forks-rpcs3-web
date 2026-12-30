@@ -28,13 +28,13 @@ it("applies inline stores only to the indexed PPU bundle that requires them", as
   expect((await runtimeOptions(target, { suspending: false, ppuInlineWrites: false })).ppuInlineWrites).toBe(false);
 });
 
-it("uses the verified LBP2 settings for its strict JSPI bundle and honors overrides", async () => {
+it("uses the LBP2 defaults for its strict JSPI bundle and honors overrides", async () => {
   const target = "/opfs/rpcs3/savestates/BCUS98372/BCUS98372_1_4.SAVESTAT.zst";
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ titles: [
     { serial: "BCUS98372", ppu: "ppu.json", spu: "spu.json", strictAot: true },
   ] }) })));
   const options = await runtimeOptions(target);
-  expect(options).toMatchObject({ strictAot: true, suspending: true, directSubmitDraws: 96, accurateSpuDma: true, clockScale: 100 });
+  expect(options).toMatchObject({ strictAot: true, suspending: true, directSubmitDraws: 512, accurateSpuDma: true, clockScale: 100 });
   expect(options.spuMlaaMode).toBeUndefined();
   expect((await runtimeOptions(target, { spuMlaaMode: "hle" })).spuMlaaMode).toBe("hle");
   expect(await runtimeOptions(target, { spuMlaaMode: "off", directSubmitDraws: 0, clockScale: 50 }))

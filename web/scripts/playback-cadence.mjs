@@ -1,0 +1,119 @@
+// Count every RSX flip, including those batched into one worker update.
+// Report the actual boundaries. Never interpolate a missed flip timestamp.
+export function emulationRate(samples, from = 0, to = Infinity, now = performance.now()) {
+  const begin = samples?.findIndex(s => s.flipId >= from);
+  if (begin == null || begin < 0) return null;
+  const end = samples.findIndex((s, i) => i >= begin && s.flipId >= to);
+  const first = samples[begin], last = end < 0 ? samples.at(-1) : samples[end];
+  const elapsedMs = (end < 0 ? now : last.t) - first.t;
+  const flips = last.flipId - first.flipId;
+  if (!(elapsedMs > 0) || flips < 0) return null;
+  return {
+    firstFlip: first.flipId, lastFlip: last.flipId, flips,
+    reachedEnd: end >= 0, exactWindow: first.flipId === from && last.flipId === to,
+    elapsedMs: Number(elapsedMs.toFixed(3)), fps: Number((1000 * flips / elapsedMs).toFixed(3)),
+  };
+}
+
+// Sent to both Playwright and Mobile Safari. These are worker notifications
+// coalesced by main-thread rAF. Only the compositor knows physical scanout.
+// Select one contiguous interval. A draw threshold drops the very stalls
+// we want to measure and cannot discriminate a cinematic from gameplay.
+export function playbackCadence(benchmark, from = 0, to = Infinity, now = performance.now()) {
+  const all = benchmark?.notificationSamples ?? [];
+  const begin = all.findIndex(s => s.flipId >= from);
+  if (begin === -1) return null;
+  const end = all.findIndex((s, i) => i >= begin && s.flipId >= to);
+  const closed = end !== -1;
+  const samples = all.slice(begin, closed ? end + 1 : undefined);
+  const first = samples[0], last = samples.at(-1);
+  const elapsed = (closed ? last.t : now) - first.t;
+  if (!(elapsed > 0)) return null;
+  const round = n => Math.round(n * 100) / 100;
+  const intervals = [];
+  let coalesced = 0, dpfSum = 0;
+  for (let i = 1; i < samples.length; i++) {
+    const s = samples[i];
+    if (!(s.t > samples[i - 1].t) || s.presented <= samples[i - 1].presented) {
+      throw new Error("Non-monotonic notification timeline");
+    }
+    intervals.push(s.t - samples[i - 1].t);
+    coalesced += s.dropped ?? 0;
+    dpfSum += s.dpf;
+  }
+  const tailMs = closed ? 0 : now - last.t;
+  if (tailMs < 0) throw new Error("Incompatible clock origins");
+  const sorted = intervals.toSorted((a, b) => a - b);
+  const pct = p => sorted.length ? round(sorted[Math.ceil(p * sorted.length) - 1]) : null;
+  const phases = {};
+  const timings = (benchmark.flipTimings ?? []).filter(t => t.emuFlipId > first.flipId && t.emuFlipId <= last.flipId);
+  for (const t of timings) {
+    for (const [name, us] of Object.entries(t.phasesUs ?? {})) phases[name] = (phases[name] ?? 0) + us;
+  }
+  const count = intervals.length;
+  return {
+    firstFlip: first.flipId, lastFlip: last.flipId, reachedEnd: closed,
+    elapsedMs: round(elapsed), intervals: count, coalesced, tailMs: round(tailMs),
+    notificationsPerSecond: round(1000 * (last.presented - first.presented) / elapsed),
+    rafWithNotificationPerSecond: round(1000 * count / elapsed),
+    p50Ms: pct(0.5), p95Ms: pct(0.95), p99Ms: pct(0.99),
+    maxGapMs: round(Math.max(tailMs, sorted.at(-1) ?? 0)),
+    gaps100ms: sorted.filter(dt => dt >= 100).length + Number(tailMs >= 100),
+    gaps250ms: sorted.filter(dt => dt >= 250).length + Number(tailMs >= 250),
+    meanDraws: count ? round(dpfSum / count) : null,
+    timingSamples: timings.length, timingDrops: benchmark.timingDrops,
+    meanUs: Object.fromEntries(Object.entries(phases).map(([k, us]) => [k, round(us / timings.length)])),
+  };
+}
+
+// Diagnostic only. drawImage/getImageData can synchronize with the GPU.
+// Sample the game canvas directly, before the recorder adds a changing HUD.
+// A repeated image can be intentional. Never call pixel changes display FPS.
+export function probeCanvas(seconds) {
+  const source = document.querySelector("#gpu-output");
+  if (!source || !source.width || !source.height) throw new Error("Missing game canvas");
+  const canvas = document.createElement("canvas");
+  canvas.width = 160;
+  canvas.height = 90;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  let previous, first, last, lastChange, longest = 0, cost = 0;
+  let samples = 0, changes = 0, black = 0, motion = 0;
+  const start = window.__rpcs3Playable.status();
+  return new Promise((resolve, reject) => {
+    function tick(t) {
+      try {
+        if (document.hidden) throw new Error("Page hidden during pixel probe");
+        const before = performance.now();
+        context.drawImage(source, 0, 0, canvas.width, canvas.height);
+        const pixels = context.getImageData(0, 0, canvas.width, canvas.height).data;
+        let changed = 0, lit = false;
+        for (let i = 0; i < pixels.length; i += 4) {
+          if (pixels[i] + pixels[i + 1] + pixels[i + 2] > 48) lit = true;
+          if (previous && (pixels[i] !== previous[i] || pixels[i+1] !== previous[i+1] || pixels[i+2] !== previous[i+2])) changed++;
+        }
+        first ??= t;
+        lastChange ??= t;
+        longest = Math.max(longest, t - lastChange);
+        if (!lit) black++;
+        if (changed) { changes++; lastChange = t; }
+        if (changed >= canvas.width * canvas.height * 0.01) motion++;
+        samples++;
+        previous = pixels;
+        last = t;
+        cost += performance.now() - before;
+        const elapsed = last - first;
+        if (elapsed < seconds * 1000) return requestAnimationFrame(tick);
+        const end = window.__rpcs3Playable.status();
+        const rate = n => Math.round(100000 * n / elapsed) / 100;
+        resolve({
+          firstFlip: start.frames, lastFlip: end.frames, elapsedMs: Math.round(elapsed),
+          samples, changes, black, sampleHz: rate(samples - 1),
+          canvasChangesPerSecond: rate(changes), onePercentAreaChangesPerSecond: rate(motion),
+          notificationsPerSecond: rate(end.presented - start.presented),
+          longestHoldMs: Math.round(longest), meanProbeMs: Math.round(100 * cost / samples) / 100,
+        });
+      } catch (err) { reject(err); }
+    }
+    requestAnimationFrame(tick);
+  });
+}

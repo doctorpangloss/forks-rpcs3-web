@@ -1,5 +1,6 @@
 // Headful playback benchmark. Usage: node scripts/run-performance.mjs <target> <output-directory>
 import { sampleThreads } from "./linux-thread-sampler.mjs";
+import { emulationRate, playbackCadence } from "./playback-cadence.mjs";
 import { hardwareChromeArgs } from "./chrome-gpu.mjs";
 import { chromium } from "@playwright/test";
 import { mkdir, readFile, writeFile, open, unlink } from "node:fs/promises";
@@ -211,6 +212,13 @@ try {
     if (value) query.set(key, value);
   }
   if (process.env.RPCS3_STRICT_AOT !== undefined) query.set("strictAot", process.env.RPCS3_STRICT_AOT);
+  const profiling = streaming || report.spuChainEdges || process.env.RPCS3_PROFILE === "1" ||
+    process.env.RPCS3_PERF === "1" || process.env.RPCS3_PPU_PROFILE === "1" ||
+    ["1", "waits", "readback"].includes(process.env.RPCS3_FRAME_TIMING);
+  report.telemetry = process.env.RPCS3_TELEMETRY ?? (profiling ? "profile" : "timing");
+  report.diagnostic = profiling || report.telemetry === "profile";
+  if (!["profile", "timing"].includes(report.telemetry)) throw new Error("Unknown RPCS3_TELEMETRY");
+  query.set("telemetry", report.telemetry);
   if (process.env.RPCS3_FRAME_TIMING !== undefined) query.set("frameTiming", process.env.RPCS3_FRAME_TIMING);
   if (process.env.RPCS3_PRX_AOT_INDEX) query.set("prxAotIndex", process.env.RPCS3_PRX_AOT_INDEX);
   if (process.env.RPCS3_PPU_EXEC_INVENTORY) query.set("ppuExecInventory", process.env.RPCS3_PPU_EXEC_INVENTORY);
@@ -351,35 +359,15 @@ try {
       report.profileWindow = { ...report.profileWindow, stoppedAtFrame: report.status?.frames, stoppedAt };
     }
   }
-  const benchmark = await page.evaluate(() => {
-    const b = window.__rpcs3Playable?.benchmark();
-    if (!b) return b;
-    const active3d = (b.compositorSamples ?? []).filter((s) => s.dpf >= 100 && s.dt > 0);
-    let compositorActive3d = null;
-    if (active3d.length) {
-      const sorted = active3d.map((s) => s.dt).sort((a, b) => a - b);
-      const pct = (p) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
-      const meanMs = sorted.reduce((a, v) => a + v, 0) / sorted.length;
-      const p99Ms = pct(0.99);
-      compositorActive3d = {
-        samples: active3d.length,
-        fps: Number((1000 / meanMs).toFixed(1)),
-        onePercentLowFps: Number((1000 / p99Ms).toFixed(1)),
-        meanMs: Number(meanMs.toFixed(1)),
-        p50Ms: Number(pct(0.5).toFixed(1)),
-        p95Ms: Number(pct(0.95).toFixed(1)),
-        p99Ms: Number(p99Ms.toFixed(1)),
-        maxMs: Number(sorted[sorted.length - 1].toFixed(1)),
-        stalls100ms: sorted.filter((v) => v >= 100).length,
-        stalls250ms: sorted.filter((v) => v >= 250).length,
-        droppedPresents: active3d.reduce((a, s) => a + (s.dropped ?? 0), 0),
-        dpfMean: Number((active3d.reduce((a, s) => a + s.dpf, 0) / active3d.length).toFixed(1)),
-      };
-    }
-    return { ...b, compositorSamples: undefined, compositorActive3d };
-  });
-  report.frames = benchmark?.frames ?? [];
-  report.compositorActive3d = benchmark?.compositorActive3d ?? null;
+  const benchmark = await page.evaluate(() => ({
+    ...window.__rpcs3Playable.benchmark(), endTime: performance.now(),
+  }));
+  report.frames = benchmark.frames;
+  const from = Number(process.env.RPCS3_MEASURE_FROM_FLIP ?? 0);
+  const to = Number(process.env.RPCS3_MEASURE_TO_FLIP ?? Infinity);
+  report.emulation = emulationRate(benchmark.flipSamples, from, to, benchmark.endTime);
+  report.cadence = playbackCadence(benchmark, from, to, benchmark.endTime);
+  if (process.env.RPCS3_MEASURE_TO_FLIP && !report.emulation?.reachedEnd) report.completed = false;
   report.flipTimings = benchmark?.flipTimings;
   report.workerErrors = benchmark?.workerErrors ?? [];
   report.timingDrops = benchmark?.timingDrops;
@@ -412,11 +400,13 @@ try {
   }
   report.shutdown = await page.evaluate(() => window.__rpcs3Playable?.stop());
   if (!report.completed) throw new Error("guest frame budget was not reached");
-  const spuInterpFallback = process.env.RPCS3_SPU_INTERP_FALLBACK === "1";
-  if (strictAot &&
-      (report.status?.ppuInstructions !== 0 ||
-       (!spuInterpFallback && (report.status?.spuInstructions !== 0 || !report.shutdown?.stoppedCleanly)))) {
-    throw new Error("strict AOT benchmark requires zero interpreted instructions and a clean shutdown");
+  const staticOnly = strictAot && (process.env.RPCS3_SPU_DECODER ?? "static") === "static" &&
+    process.env.RPCS3_SPU_INTERP_FALLBACK !== "1";
+  report.strictAotVerified = staticOnly && report.status?.ppuInstructions === 0 &&
+    report.status?.spuInstructions === 0 && report.status?.spuHot?.compiled === 0 &&
+    report.shutdown?.stoppedCleanly === true && !report.workerErrors.length;
+  if (staticOnly && !report.strictAotVerified) {
+    throw new Error("Strict AOT requires zero interpretation, zero runtime SPU compilation and a clean shutdown");
   }
 } catch (error) {
   report.failures.push({ type: "runner", message: error.stack });
@@ -465,4 +455,4 @@ try {
   await lock.close();
   await unlink(lockPath);
 }
-console.log(JSON.stringify({ output, completed: report.completed, compositorActive3d: report.compositorActive3d, status: report.status, failures: report.failures }));
+console.log(JSON.stringify({ output, completed: report.completed, emulation: report.emulation, cadence: report.cadence, status: report.status, failures: report.failures }));

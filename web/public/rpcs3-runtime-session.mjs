@@ -72,6 +72,21 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
   return options;
 }
 
+// A standalone canvas publishes only the explicitly copied ImageBitmaps.
+// Benchmarking must keep JSPI on the same transferred surface as normal play.
+export function playbackPlan(search, suspending) {
+  const capture = search.has("capture");
+  const every = Number(search.get("captureEvery") ?? 1);
+  const timing = search.get("frameTiming");
+  if (capture && (!Number.isSafeInteger(every) || every < 1)) throw new Error("Invalid captureEvery");
+  return {
+    transfer: suspending && !capture,
+    capture: capture ? { frame: 0, every } : undefined,
+    profile: search.has("benchmark") && search.get("telemetry") !== "timing",
+    frameTiming: ["waits", "readback"].includes(timing) ? timing : timing === "1",
+  };
+}
+
 export function presentationCanvas(canvas, suspending) {
   return {
     gpuCanvas: suspending ? canvas.transferControlToOffscreen() : new OffscreenCanvas(canvas.width, canvas.height),

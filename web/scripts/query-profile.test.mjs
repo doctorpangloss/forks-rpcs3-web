@@ -39,3 +39,21 @@ test("report without a sibling summary keeps its own FPS", async t => {
   assert.equal(result.fpsSource, undefined);
   assert.ok(result.gameplayFps > 0);
 });
+
+test("timing-only Safari reports retain the measured window without deriving gameplay from draw counts", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rpcs3-query-profile-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const report = join(directory, "ipad.summary.json");
+  const cadence = { firstFlip: 3000, lastFlip: 3600, intervals: 600, rafWithNotificationPerSecond: 29.8 };
+  await writeFile(report, JSON.stringify({
+    completed: true, cadence, emulation: { flips: 600, elapsedMs: 20000, fps: 30 }, telemetry: "timing",
+    lastStatus: { frames: 3612, ppuInstructions: 0, spuInstructions: 0, spuHot: { compiled: 0 } },
+  }));
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  const result = JSON.parse(execFileSync(process.execPath, [query.pathname, report], { encoding: "utf8" }));
+  assert.deepEqual(result.cadence, cadence);
+  assert.equal(result.emulation.fps, 30);
+  assert.equal(result.totalFrames, 3612);
+  assert.equal(result.runtimeSpuBlocks, 0);
+  assert.equal(result.gameplayFps, undefined);
+});

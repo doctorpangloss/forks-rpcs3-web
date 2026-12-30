@@ -244,6 +244,21 @@ function summarizeReportJson(data, opts) {
   const result = data.result ?? data;
   if (opts.descriptorTimeline) return summarizeDescriptorTimeline(data, result, opts);
   const frames = result.frames ?? data.frames ?? [];
+  if ((data.emulation || data.cadence) && !frames.length) {
+    // A timing-only report intentionally has no draw-by-draw history.
+    // Avoid inventing zero frame times or selecting "gameplay" by draw density.
+    const s = data.status ?? data.lastStatus;
+    return {
+      type: "rpcs3-playback-cadence", ok: Boolean(data.completed && !data.failures?.length),
+      telemetry: data.telemetry, diagnostic: data.diagnostic, emulation: data.emulation,
+      presentationMode: s?.presentationMode, totalFrames: s?.frames, cadence: data.cadence,
+      padScheduleApplied: s?.padScheduleApplied, ppuInstructions: s?.ppuInstructions,
+      spuInstructions: s?.spuInstructions, runtimeSpuBlocks: s?.spuHot?.compiled,
+      ppuAotDispatches: s?.ppuAotDispatches, spuAotDispatches: s?.spuAotDispatches,
+      ppuDirectHleCalls: s?.ppuDirectHleCalls, ppuFirmwareHleCalls: s?.ppuFirmwareHleCalls,
+      spursTasksetHleCreations: s?.spursTasksetHleCreations, spursHandlerHleEntries: s?.spursHandlerHleEntries,
+    };
+  }
   if (opts.stateReference) {
     const nativeReport = JSON.parse(fs.readFileSync(opts.stateReference, "utf8"));
     const probe = nativeReport.stateProbe ?? nativeReport.flips?.stateProbe;
@@ -500,6 +515,8 @@ function summarizeReportJson(data, opts) {
     ...(data.traceWindow ? { traceWindow: data.traceWindow } : {}),
     ...(result.flipTimings ? { recordedFlipTimings: result.flipTimings.length } : {}),
     totalFrames: data.framesCaptured ?? frames.length,
+    ...(data.emulation || data.cadence ? { emulation: data.emulation, cadence: data.cadence, telemetry: data.telemetry,
+      presentationMode: (data.status ?? data.lastStatus)?.presentationMode } : {}),
     padScheduleApplied: lastFrame.padScheduleApplied,
     ...(!ok && progress ? { lastProgress: {
       bootResult: progress.bootResult,
@@ -548,15 +565,16 @@ function summarizeReportJson(data, opts) {
         meanUs: Object.fromEntries([...rsxPhases].map(([phase, duration]) => [phase, Math.round(duration / timedFlips)])) },
     } : {}),
     dpfMax: data.gameplay?.dpfMax ?? gameplaySummary?.dpfMax ?? maxDpf,
-    gameplayFps: probe ? null : siblingSummary?.fps ?? data.gameplay?.fps ?? gameplaySummary?.fps ?? (meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : 0),
+    gameplayFps: probe ? null : siblingSummary?.fps ?? data.gameplay?.fps ?? gameplaySummary?.fps ??
+      (data.cadence ? null : meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : 0),
     ...(siblingSummary ? { fpsSource: "gameplay-summary.json (full elapsed, includes unobserved flips)",
       reportGameplayFps: data.gameplay?.fps ?? (meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : undefined), summaryGameplayFlips: siblingSummary.gameplayFlips,
       summaryUnobservedFlips: siblingSummary.msPerFrame?.unobserved } : {}),
     meanMsPerFrame: probe ? null : Number(meanMs.toFixed(2)),
     ppuInstructions: lastFrame?.ppuInstructions ?? data.ppuInstructionsTotal ?? data.workingSet?.ppuInstructions ?? data.status?.ppuInstructions,
     spuInstructions: lastFrame?.spuInstructions ?? data.spuInstructionsTotal ?? data.workingSet?.spuInstructions ?? data.status?.spuInstructions,
-    ppuDirectHleCalls: lastFrame?.ppuDirectHleCalls ?? data.ppuDirectHleCallsTotal,
-    ppuFirmwareHleCalls: lastFrame?.ppuFirmwareHleCalls ?? data.ppuFirmwareHleCallsTotal,
+    ppuDirectHleCalls: lastFrame?.ppuDirectHleCalls ?? data.ppuDirectHleCallsTotal ?? data.status?.ppuDirectHleCalls,
+    ppuFirmwareHleCalls: lastFrame?.ppuFirmwareHleCalls ?? data.ppuFirmwareHleCallsTotal ?? data.status?.ppuFirmwareHleCalls,
     spursTasksetHleCreations: lastFrame?.spursTasksetHleCreations ?? data.spursTasksetHleCreations,
     spursHandlerHleEntries: lastFrame?.spursHandlerHleEntries ?? data.spursHandlerHleEntries,
     spursTasksetAttributeHleCreations: lastFrame?.spursTasksetAttributeHleCreations ?? data.spursTasksetAttributeHleCreations,

@@ -1,5 +1,10 @@
 #!/usr/bin/env node
-// Reusable M4 iPad Pro Mobile Safari CDP benchmark & 60 FPS HUD gameplay video recorder.
+// Mobile Safari CDP runner. The DOM canvas stays live on timing runs.
+// --fromFlip 3000 --toFlip 3600 selects one contiguous RSX counter window.
+// emulation.fps uses the worker's flip counter and elapsed time. cadence
+// describes separate rAF observations of surface notifications. Use
+// --telemetry profile separately for RSX phases. --probeSeconds 10 samples
+// the current tab in place with GPU readback and never navigates.
 // Connects to ios-safari-debug-cdp.service (default http://127.0.0.1:9333).
 //
 // Examples:
@@ -12,8 +17,9 @@
 //     --recordOut test-results/workstream-evidence/ipad/ipad-tekken6-gameplay-v2.mp4 \
 //     --summaryOut test-results/workstream-evidence/ipad/ipad-tekken6-v2.summary.json
 
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { emulationRate, playbackCadence, probeCanvas } from "./playback-cadence.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -23,8 +29,10 @@ function parseArgs(argv) {
     coreUrl: "",
     prxAotIndex: "firmware-wasm-m64/index.json",
     trace: "",
-    spuDecoder: "asmjit",
-    spuInterpFallback: "1",
+    traceOut: "",
+    livePad: "",
+    spuDecoder: "static",
+    spuInterpFallback: "0",
     strictAot: "1",
     duration: 150,
     minDpf: 100,
@@ -34,17 +42,35 @@ function parseArgs(argv) {
     summaryOut: "",
     autoDrive: "",
     listOpfs: false,
+    inspect: false,
+    attach: false,
+    snapshotDir: "",
+    probeSeconds: 0,
+    telemetry: "timing",
+    captureEvery: 0,
+    fromFlip: 0,
+    toFlip: Infinity,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "--listOpfs") { opts.listOpfs = true; continue; }
-    if (!a.startsWith("--")) continue;
+    if (a === "--inspect") { opts.inspect = true; continue; }
+    if (a === "--attach") { opts.attach = true; continue; }
+    if (!a.startsWith("--")) throw new Error(`Unexpected argument ${a}`);
     const key = a.slice(2);
     const val = argv[++i];
-    if (key in opts) {
-      opts[key] = typeof opts[key] === "number" ? Number(val) : val;
-    }
+    if (!Object.hasOwn(opts, key) || val === undefined || val.startsWith("--")) throw new Error(`Invalid option ${a}`);
+    opts[key] = typeof opts[key] === "number" ? Number(val) : val;
   }
+  if (!Number.isSafeInteger(opts.fromFlip) || opts.fromFlip < 0 || opts.toFlip <= opts.fromFlip ||
+      !(opts.toFlip === Infinity || Number.isSafeInteger(opts.toFlip))) throw new Error("Invalid flip window");
+  if (!["timing", "profile"].includes(opts.telemetry)) throw new Error("Expected --telemetry timing or profile");
+  if (!Number.isFinite(opts.duration) || opts.duration <= 0 || !Number.isSafeInteger(opts.captureEvery) ||
+      opts.captureEvery < 0 || !Number.isFinite(opts.probeSeconds) || opts.probeSeconds < 0 || opts.probeSeconds > 120) {
+    throw new Error("Invalid duration, capture interval or probe length");
+  }
+  if (opts.trace && opts.autoDrive) throw new Error("Scheduled replay owns the pad. Choose --trace or --autoDrive.");
+  if (opts.livePad && (!opts.attach || opts.autoDrive)) throw new Error("--livePad requires --attach without --autoDrive");
   return opts;
 }
 
@@ -151,24 +177,65 @@ class CdpClient {
   }
 }
 
-async function discoverTarget(cdpUrl) {
+async function listTargets(cdpUrl) {
   const res = await fetch(`${cdpUrl}/json`);
   if (!res.ok) throw new Error(`CDP discovery ${cdpUrl}/json returned ${res.status}`);
-  const targets = await res.json();
-  const page = targets.find((t) => t.type === "page" && t.webSocketDebuggerUrl);
-  if (!page) throw new Error(`No inspectable Safari page found at ${cdpUrl}/json (found ${targets.length} targets)`);
+  return res.json();
+}
+
+async function discoverTarget(cdpUrl, origin) {
+  const targets = await listTargets(cdpUrl);
+  const pages = targets.filter((t) => t.type === "page" && t.webSocketDebuggerUrl &&
+    URL.canParse(t.url) && new URL(t.url).origin === new URL(origin).origin);
+  if (pages.length !== 1) throw new Error(`Expected one Safari page for ${origin}, found ${pages.length}`);
+  const [page] = pages;
   return page;
+}
+
+function inspectPlayback() {
+  const api = window.__rpcs3Playable;
+  const b = api?.benchmark();
+  const s = api?.status();
+  return {
+    state: s?.state, frames: s?.frames, visible: document.visibilityState,
+    runtimeDetail: s?.detail?.slice(-1024), padScheduleApplied: s?.padScheduleApplied,
+    detail: document.querySelector("#detail")?.textContent?.slice(-1024),
+    status: document.querySelector("#status")?.textContent?.slice(-1024),
+    errors: b?.workerErrors?.slice(-3), lastEvent: b?.notificationSamples?.at(-1),
+    presentationMode: s?.presentationMode, spuInstructions: s?.spuInstructions, spuCompiled: s?.spuHot?.compiled,
+    timing: b?.flipTimings?.at(-1), fields: Object.keys(s ?? {}),
+  };
 }
 
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  const target = await discoverTarget(opts.cdpUrl);
-  const cdp = new CdpClient(target.webSocketDebuggerUrl);
+  for (const output of [opts.summaryOut, opts.traceOut]) {
+    if (output) await mkdir(path.dirname(path.resolve(output)), { recursive: true });
+  }
+  const target = await discoverTarget(opts.cdpUrl, opts.origin);
+  let cdp = new CdpClient(target.webSocketDebuggerUrl);
   await cdp.connect();
   await cdp.send("Runtime.enable");
   await cdp.send("Page.enable");
+  if (opts.probeSeconds) {
+    const result = await cdp.evalJson(`(${probeCanvas})(${opts.probeSeconds})`, true, 15000 + opts.probeSeconds * 1000);
+    const summary = JSON.stringify(result, null, 2);
+    if (opts.summaryOut) await writeFile(opts.summaryOut, summary + "\n");
+    console.log(summary);
+    cdp.close();
+    return;
+  }
+  if (opts.inspect) {
+    if (opts.traceOut) {
+      const trace = await cdp.evalJson("window.__rpcs3Playable.exportInputTrace()");
+      await writeFile(opts.traceOut, JSON.stringify(trace, null, 2) + "\n");
+    }
+    console.log(JSON.stringify(await cdp.evalJson(`(${inspectPlayback})()`, false), null, 2));
+    cdp.close();
+    return;
+  }
 
   if (opts.listOpfs) {
     await cdp.send("Page.navigate", { url: `${opts.origin}/storage.html?headless=1` });
@@ -194,6 +261,15 @@ async function main() {
     return;
   }
 
+  if (opts.attach) {
+    const params = new URL(target.url).searchParams;
+    opts.telemetry = params.get("telemetry") ?? "profile";
+    opts.captureEvery = params.has("capture") ? Number(params.get("captureEvery") ?? 1) : 0;
+    if (!opts.fromFlip) opts.fromFlip = await cdp.evalJson("window.__rpcs3Playable.status().frames", false);
+    for (const key of ["boot", "coreUrl", "prxAotIndex", "spuDecoder", "spuInterpFallback", "strictAot", "trace"]) {
+      opts[key] = params.get(key) ?? "";
+    }
+  }
   if (!opts.boot || !opts.coreUrl) {
     throw new Error("Required: --boot <opfs-path> --coreUrl <relative-mjs> (or --listOpfs)");
   }
@@ -209,33 +285,78 @@ async function main() {
     spuDispatchCache: "1",
     spuExecutionSlices: "1",
     benchmark: `ipad-${Date.now()}`,
+    telemetry: opts.telemetry,
   });
+  if (opts.captureEvery) {
+    query.set("capture", "1");
+    query.set("captureEvery", String(opts.captureEvery));
+  }
   if (opts.trace) {
     query.set("trace", opts.trace.startsWith("http") ? opts.trace : `${opts.origin}/${opts.trace.replace(/^\//, "")}`);
   }
   const playUrl = `${opts.origin}/play.html?${query}`;
-  await cdp.evalJson(`window.__rpcs3Playable && window.__rpcs3Playable.stop ? window.__rpcs3Playable.stop() : true`, true, 8000).catch(() => null);
-  await delay(1200);
-  console.error(`[ipad-cdp] Navigating to ${playUrl}`);
-  try {
-    await cdp.send("Page.navigate", { url: playUrl });
-  } catch (navErr) {
-    console.error(`[ipad-cdp] Page.navigate warning (continuing): ${navErr.message}`);
-    await delay(2500);
+  let startupReload = false;
+  if (!opts.attach) {
+    await cdp.evalJson(`window.__rpcs3Playable && window.__rpcs3Playable.stop ? window.__rpcs3Playable.stop() : true`, true, 8000).catch(() => null);
+    await delay(1200);
+    console.error(`[ipad-cdp] Navigating to ${playUrl}`);
+    try {
+      await cdp.send("Page.navigate", { url: playUrl });
+    } catch (navErr) {
+      console.error(`[ipad-cdp] Page.navigate warning: ${navErr.message}`);
+      await delay(2500);
+      // Safari can lose the WebContent process between two large Wasm boots.
+      // Retry only the same crashed tab and only before starting a window.
+      const current = (await listTargets(opts.cdpUrl)).find(t => t.id === target.id);
+      if (current?.title === "Webpage Crashed" && current.url === "about:blank") {
+        startupReload = true;
+        console.error("[ipad-cdp] Reloading crashed tab before measurement");
+        // The inspector socket can outlive the old WebContent process but
+        // no longer route commands. Reattach before sending Page.reload.
+        cdp.close();
+        await delay(1000);
+        cdp = new CdpClient(current.webSocketDebuggerUrl);
+        await cdp.connect();
+        await cdp.send("Page.reload", { ignoreCache: true });
+        await delay(2500);
+        await cdp.send("Runtime.enable");
+        await cdp.send("Page.enable");
+      }
+    }
   }
 
   const startMs = Date.now();
   const deadlineMs = startMs + opts.duration * 1000;
-  let active3dFirstSeenMs = 0;
+  let recordThresholdMs = 0;
   let recordingArmed = false;
   let recordingStartedAt = 0;
   let recordingDone = false;
   let lastStatus = null;
-  let jetsamReloaded = false;
-  const active3dSamples = [];
+  let sessionInterrupted = false;
   let driveStep = 0;
   let tekkenMenuDownSent = false;
   let tekkenMenu3dPolls = 0;
+
+  // Explore beyond the end of an existing replay. Record what the worker
+  // actually received with --traceOut before making a cold input schedule.
+  if (opts.livePad) {
+    const { entries } = JSON.parse(await readFile(opts.livePad, "utf8"));
+    if (!Array.isArray(entries) || !entries.length || entries.some((e, i) =>
+      !Number.isSafeInteger(e.frame) || e.frame < (entries[i - 1]?.frame ?? 0))) throw new Error("Invalid relative pad trace");
+    await cdp.evalJson(`(() => {
+      const game = window.__rpcs3Playable;
+      const initial = game.status().frames;
+      const entries = ${JSON.stringify(entries)};
+      let next = 0;
+      function drive() {
+        const elapsed = game.status().frames - initial;
+        while (next < entries.length && entries[next].frame <= elapsed) game.setPad(entries[next++]);
+        if (next < entries.length && game.status().state === "running") requestAnimationFrame(drive);
+      }
+      drive();
+      return initial;
+    })()`, false);
+  }
 
   async function tapKey(code, holdMs = 140) {
     await cdp.evalJson(`(() => {
@@ -249,35 +370,64 @@ async function main() {
     })()`, false, 5000);
   }
 
-  cdp.onEvent = (method) => {
+  const diagnostics = [];
+  await cdp.send("Console.enable").catch(() => {});
+  cdp.onEvent = (method, params) => {
+    const message = params?.message?.text ?? params?.args?.[0]?.value;
+    if (typeof message === "string" && /fail-closed|fatal|AOT fail|exception|unreachable/i.test(message) && diagnostics.length < 12) {
+      diagnostics.push(message.slice(0, 1024));
+    }
     if (method === "Page.frameNavigated" && Date.now() - startMs > 8000) {
-      jetsamReloaded = true;
+      sessionInterrupted = true;
     }
   };
 
   while (Date.now() < deadlineMs) {
     await delay(2000);
-    if (cdp.closed) { jetsamReloaded = true; break; }
+    if (cdp.closed) { sessionInterrupted = true; break; }
     let st;
     try {
-      st = await cdp.evalJson(`window.__rpcs3Playable ? window.__rpcs3Playable.status() : null`, false, 15_000);
+      st = await cdp.evalJson(`(() => {
+        if (!window.__rpcs3Playable) return null;
+        return { ...window.__rpcs3Playable.status(), hidden: document.hidden, run: new URLSearchParams(location.search).get("benchmark") };
+      })()`, false, 15_000);
     } catch (err) {
       console.error(`[ipad-cdp] status poll error: ${err.message}`);
-      if (cdp.closed) { jetsamReloaded = true; break; }
+      diagnostics.push(err.message);
+      const pages = await listTargets(opts.cdpUrl).catch(() => []);
+      if (cdp.closed || !pages.some(page => page.id === target.id && page.url !== "about:blank")) {
+        sessionInterrupted = true;
+        break;
+      }
       continue;
     }
     if (!st) continue;
+    if (st.hidden || (!opts.attach && st.run !== query.get("benchmark"))) {
+      diagnostics.push(st.hidden ? "Tab hidden during playback" : "Safari did not load the requested run");
+      sessionInterrupted = true;
+      break;
+    }
     lastStatus = st;
+    if (opts.snapshotDir && st.frames > 0) {
+      const jpeg = await cdp.evalJson(`(() => {
+        const canvas = document.createElement("canvas");
+        canvas.width = 480; canvas.height = 270;
+        canvas.getContext("2d").drawImage(document.querySelector("#gpu-output"), 0, 0, 480, 270);
+        return canvas.toDataURL("image/jpeg", 0.85).split(",")[1];
+      })()`, false);
+      await mkdir(opts.snapshotDir, { recursive: true });
+      await writeFile(path.join(opts.snapshotDir, String(st.frames).padStart(6, "0") + ".jpg"), Buffer.from(jpeg, "base64"));
+    }
     const fm = st.frameMetrics || {};
-    console.error(`[ipad-cdp] t+${((Date.now() - startMs) / 1000).toFixed(0)}s state=${st.state} frames=${st.frames} dpf=${st.dpf} fps=${fm.fps ?? st.fps} 1%low=${fm.onePercentLowFps ?? 0} p50=${fm.p50Ms ?? 0}ms p95=${fm.p95Ms ?? 0}ms max=${fm.maxMs ?? 0}ms gpuFps=${fm.gpuFps ?? 0} spuHot=${st.spuHot?.compiled ?? 0} spuInterp=${st.spuInstructions ?? 0}`);
+    console.error(`[ipad-cdp] t+${((Date.now() - startMs) / 1000).toFixed(0)}s state=${st.state} frames=${st.frames} dpf=${st.dpf} fps=${st.fps} surfaceHz=${fm.surfaceHz ?? 0} 1%low=${fm.onePercentLowFps ?? 0} p50=${fm.p50Ms ?? 0}ms p95=${fm.p95Ms ?? 0}ms max=${fm.maxMs ?? 0}ms gpuFps=${fm.gpuFps ?? 0} spuHot=${st.spuHot?.compiled ?? 0} spuInterp=${st.spuInstructions ?? 0}`);
     if (st.state === "failed") {
       const detail = await cdp.evalJson(`document.querySelector("#detail")?.textContent || ""`, false, 5000).catch(() => "");
       console.error(`[ipad-cdp] FAILED detail: ${detail}`);
       break;
     }
-    if ((st.dpf ?? 0) >= opts.minDpf && (fm.fps ?? 0) > 0) {
-      if (!active3dFirstSeenMs) active3dFirstSeenMs = Date.now();
-      active3dSamples.push({ frames: st.frames, dpf: st.dpf, fps: fm.fps, onePercentLowFps: fm.onePercentLowFps, p50Ms: fm.p50Ms, p95Ms: fm.p95Ms, gpuFps: fm.gpuFps });
+    if (st.frames > opts.toFlip && !opts.recordOut) break;
+    if ((st.dpf ?? 0) >= opts.minDpf && st.frames >= opts.fromFlip && !recordThresholdMs) {
+      recordThresholdMs = Date.now();
     }
 
     if (opts.autoDrive && st.state === "running" && st.frames >= 120) {
@@ -321,12 +471,12 @@ async function main() {
       } catch (_) {}
     }
 
-    // Start 60 FPS HUD-composited MediaRecorder once we are inside real steady-state 3D gameplay
-    const readyToRecord = active3dFirstSeenMs > 0 && (Date.now() - active3dFirstSeenMs) >= opts.recordDelaySec * 1000;
+    // Draw density only arms recording. A dialogue can clear this threshold.
+    const readyToRecord = recordThresholdMs > 0 && (Date.now() - recordThresholdMs) >= opts.recordDelaySec * 1000;
     if (opts.recordOut && !recordingArmed && readyToRecord && st.state === "running" && (st.dpf ?? 0) >= opts.minDpf) {
       recordingArmed = true;
       recordingStartedAt = Date.now();
-      console.error(`[ipad-cdp] Arming 60 FPS HUD-composited MediaRecorder for ${opts.recordSeconds}s at frame ${st.frames} (dpf=${st.dpf})`);
+      console.error(`[ipad-cdp] Arming 60 Hz HUD-composited MediaRecorder for ${opts.recordSeconds}s at frame ${st.frames} (dpf=${st.dpf})`);
       const started = await cdp.evalJson(`(() => {
         const src = document.querySelector("#gpu-output");
         if (!src) return { ok: false, reason: "no #gpu-output" };
@@ -345,7 +495,7 @@ async function main() {
           ctx.fillRect(0, 0, comp.width, 46);
           ctx.fillStyle = "#5ef2a5";
           ctx.font = "bold 16px -apple-system, BlinkMacSystemFont, monospace";
-          ctx.fillText("M4 iPad Pro · " + statusText, 12, 20);
+          ctx.fillText("RPCS3 · " + statusText, 12, 20);
           ctx.fillStyle = "#d8e6ff";
           ctx.font = "13px -apple-system, BlinkMacSystemFont, monospace";
           ctx.fillText(detailText, 12, 39);
@@ -401,67 +551,71 @@ async function main() {
     }
   }
 
-  let compositorActive3d = null;
-  if (!cdp.closed && !jetsamReloaded) {
+  let cadence = null;
+  let emulation = null;
+  if (!cdp.closed && !sessionInterrupted) {
     try {
-      compositorActive3d = await cdp.evalJson(`(() => {
-        const b = window.__rpcs3Playable?.benchmark();
-        if (!b) return null;
-        const active = (b.compositorSamples || []).filter((s) => s.dpf >= ${opts.minDpf} && s.dt > 0);
-        if (!active.length) return { samples: 0 };
-        const sorted = active.map((s) => s.dt).sort((a, c) => a - c);
-        const pct = (p) => sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * p) - 1))];
-        const meanMs = sorted.reduce((a, v) => a + v, 0) / sorted.length;
-        const p99Ms = pct(0.99);
+      ({ emulation, cadence } = await cdp.evalJson(`(() => {
+        const b = window.__rpcs3Playable.benchmark(), t = performance.now();
         return {
-          samples: active.length,
-          fps: Number((1000 / meanMs).toFixed(1)),
-          onePercentLowFps: Number((1000 / p99Ms).toFixed(1)),
-          meanMs: Number(meanMs.toFixed(1)),
-          p50Ms: Number(pct(0.5).toFixed(1)),
-          p95Ms: Number(pct(0.95).toFixed(1)),
-          p99Ms: Number(p99Ms.toFixed(1)),
-          maxMs: Number(sorted[sorted.length - 1].toFixed(1)),
-          stalls100ms: sorted.filter((v) => v >= 100).length,
-          stalls250ms: sorted.filter((v) => v >= 250).length,
-          droppedPresents: active.reduce((a, s) => a + (s.dropped || 0), 0),
-          dpfMean: Number((active.reduce((a, s) => a + s.dpf, 0) / active.length).toFixed(1)),
+          emulation: (${emulationRate})(b.flipSamples, ${opts.fromFlip}, ${opts.toFlip}, t),
+          cadence: (${playbackCadence})(b, ${opts.fromFlip}, ${opts.toFlip}, t),
         };
-      })()`, false, 30_000);
+      })()`, false));
+      if (opts.traceOut) {
+        const trace = await cdp.evalJson("window.__rpcs3Playable.exportInputTrace()");
+        await writeFile(opts.traceOut, JSON.stringify(trace, null, 2) + "\n");
+      }
     } catch (err) {
-      console.error(`[ipad-cdp] compositorActive3d eval error: ${err.message}`);
+      diagnostics.push(err.message);
     }
   }
+  const staticOnly = opts.strictAot === "1" && opts.spuDecoder === "static" && opts.spuInterpFallback === "0";
+  const zeroFallback = lastStatus?.ppuInstructions === 0 && lastStatus?.spuInstructions === 0 && lastStatus?.spuHot?.compiled === 0;
+  const completed = !sessionInterrupted && lastStatus?.state === "running" && emulation?.flips > 0 &&
+    (!opts.recordOut || recordingDone) && (opts.toFlip === Infinity || emulation.reachedEnd) &&
+    !lastStatus.workerErrorCount && (!staticOnly || zeroFallback);
 
   const summary = {
     device: target.id,
     boot: opts.boot,
     coreUrl: opts.coreUrl,
     trace: opts.trace,
-    jetsamReloaded,
-    compositorActive3d,
+    diagnostics,
+    failure: lastStatus?.state === "failed" ? await cdp.evalJson(`(${inspectPlayback})()`, false).catch(() => null) : null,
+    sessionInterrupted, startupReload,
+    completed, emulation, cadence, staticOnly, zeroFallback,
+    telemetry: opts.telemetry,
+    diagnostic: Boolean(opts.snapshotDir || opts.recordOut || opts.captureEvery || opts.livePad || opts.autoDrive || opts.telemetry === "profile"),
     videoPath: recordingDone ? opts.recordOut : null,
     lastStatus: lastStatus ? {
       state: lastStatus.state,
+      presentationMode: lastStatus.presentationMode,
+      padScheduleApplied: lastStatus.padScheduleApplied,
       frames: lastStatus.frames,
       presented: lastStatus.presented,
       dpf: lastStatus.dpf,
       draws: lastStatus.draws,
       ppuInstructions: lastStatus.ppuInstructions,
+      ppuAotDispatches: lastStatus.ppuAotDispatches,
+      ppuDirectHleCalls: lastStatus.ppuDirectHleCalls,
+      ppuFirmwareHleCalls: lastStatus.ppuFirmwareHleCalls,
+      spursTasksetHleCreations: lastStatus.spursTasksetHleCreations,
+      spursHandlerHleEntries: lastStatus.spursHandlerHleEntries,
+      spuAotDispatches: lastStatus.spuAotDispatches,
       spuInstructions: lastStatus.spuInstructions,
       frameMetrics: lastStatus.frameMetrics,
       spuHot: lastStatus.spuHot,
       backend: lastStatus.backend,
     } : null,
-    active3dPolls: active3dSamples.slice(-20),
   };
 
   if (opts.summaryOut) {
-    await mkdir(path.dirname(path.resolve(opts.summaryOut)), { recursive: true });
     await writeFile(opts.summaryOut, JSON.stringify(summary, null, 2) + "\n");
   }
   console.log(JSON.stringify(summary, null, 2));
   cdp.close();
+  if (!completed) process.exitCode = 1;
 }
 
 main().catch((err) => {

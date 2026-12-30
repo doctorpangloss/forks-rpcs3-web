@@ -1,6 +1,6 @@
 import { readGamepad, samePadState } from "./rpcs3-gamepad.mjs";
 import { createFpsMeter, formatHudStatus } from "./rpcs3-fps-meter.mjs";
-import { runtimeOptions, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
+import { runtimeOptions, playbackPlan, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
 import { existsInOPFS, importFromLibrary, listOPFS } from "./rpcs3-storage.mjs";
 
 const Digital1 = Object.freeze({ select: 0x01, l3: 0x02, r3: 0x04, start: 0x08, up: 0x10, right: 0x20, down: 0x40, left: 0x80 });
@@ -35,7 +35,8 @@ let worker;
 let stopped = false;
 let frameCount = 0;
 let presentedFrames = 0;
-let lastTotalDraws = 0;
+let lastTotalDraws = 0, lastDrawFlip = 0;
+let lastHudUpdate = -Infinity, lastDetailUpdate = -Infinity;
 const fpsMeter = createFpsMeter({ windowSize: 120 });
 let rafLoopId = 0;
 let currentStatus = { state: "booting", frames: 0, fps: 0, onePercentLowFps: 0, guestFps: 0, dpf: 0, msPerFrame: 0, p95Ms: 0, p99Ms: 0, maxMs: 0 };
@@ -43,9 +44,13 @@ let currentStatus = { state: "booting", frames: 0, fps: 0, onePercentLowFps: 0, 
 // the stable reference for "how long has the session been running" (movie streaming included).
 const sessionStart = performance.now();
 const benchmarkFrames = [];
-const compositorSamples = [];
-let lastCompositorRafTs = null;
-let lastCompositorPresented = 0;
+const timingOnly = search.get("telemetry") === "timing";
+let latestFrame;
+const notificationSamples = [];
+const flipSamples = [];
+let presentationMode, lastSurfaceFrame = 0;
+let lastNotificationRafTs = null;
+let lastNotificationCount = 0;
 const flipTimings = [];
 const workerErrors = [];
 let timingDrops = 0;
@@ -107,6 +112,7 @@ function sendPad(state = controlState()) {
 function renderHud(nowTs = performance.now()) {
   const snap = fpsMeter.snapshot(nowTs);
   currentStatus.fps = snap.fps;
+  currentStatus.surfaceHz = snap.surfaceHz;
   currentStatus.onePercentLowFps = snap.onePercentLowFps;
   currentStatus.guestFps = snap.guestFps;
   currentStatus.msPerFrame = snap.p50Ms;
@@ -114,29 +120,31 @@ function renderHud(nowTs = performance.now()) {
   currentStatus.p99Ms = snap.p99Ms;
   currentStatus.maxMs = snap.maxMs;
   currentStatus.frameMetrics = snap;
-  statusElement.textContent = formatHudStatus(currentStatus.state, snap, currentStatus.dpf ?? 0);
+  statusElement.textContent = formatHudStatus(currentStatus.state, snap, currentStatus.dpf ?? 0, presentationMode);
+  lastHudUpdate = nowTs;
 }
 
 function startRafMeter() {
   if (rafLoopId) return;
   const tick = (rafTs) => {
     if (stopped) { rafLoopId = 0; return; }
-    const deltaPresented = presentedFrames - lastCompositorPresented;
+    const deltaPresented = presentedFrames - lastNotificationCount;
     if (deltaPresented > 0) {
-      if (lastCompositorRafTs !== null && search.has("benchmark") && compositorSamples.length < benchmarkLimit) {
-        compositorSamples.push({
+      if (lastNotificationRafTs !== null && search.has("benchmark") && notificationSamples.length < benchmarkLimit) {
+        notificationSamples.push({
           t: Number(rafTs.toFixed(2)),
-          dt: Number((rafTs - lastCompositorRafTs).toFixed(2)),
+          dt: Number((rafTs - lastNotificationRafTs).toFixed(2)),
           presented: presentedFrames,
           dropped: deltaPresented - 1,
-          flipId: frameCount,
+          flipId: lastSurfaceFrame,
           dpf: currentStatus.dpf ?? 0,
         });
       }
-      lastCompositorRafTs = rafTs;
-      lastCompositorPresented = presentedFrames;
+      lastNotificationRafTs = rafTs;
+      lastNotificationCount = presentedFrames;
     }
-    if (fpsMeter.onRaf(rafTs) && currentStatus.state === "running") {
+    fpsMeter.onRaf(rafTs);
+    if (currentStatus.state === "running" && rafTs - lastHudUpdate >= 200) {
       renderHud(rafTs);
     }
     rafLoopId = requestAnimationFrame(tick);
@@ -148,7 +156,14 @@ function updateStatus(frame) {
   const count = guestFrames(frame);
   frameCount = count;
   const now = performance.now();
-  fpsMeter.onGuestFlip(count, now);
+  // Count emulated RSX flips, never the number of worker messages or paints.
+  const flipId = frame.emuFlipId;
+  const t = frame.hostTimeMs - performance.timeOrigin;
+  fpsMeter.onGuestFlip(flipId, t);
+  if (search.has("benchmark") && Number.isFinite(t) && flipId > (flipSamples.at(-1)?.flipId ?? 0)) {
+    if (flipSamples.length < benchmarkLimit) flipSamples.push({ flipId, t });
+    else observationDrops++;
+  }
   if (!introSkipDone) {
     const drew = frame.directStats?.draws ?? 0;
     const pd = drew - introSkipDraws;
@@ -167,47 +182,59 @@ function updateStatus(frame) {
       introSkipHighCount = 0;
     }
   }
-  if (search.has("benchmark") && benchmarkFrames.length >= benchmarkLimit) observationDrops++;
-  if (search.has("benchmark") && benchmarkFrames.length < benchmarkLimit) benchmarkFrames.push({
-    emuFlipId: count, sampleSequence: frame.frameSequence,
-    hostTimeMs: frame.hostTimeMs, elapsedMs: frame.elapsedMs,
-    bindGroupCache: frame.directGpu?.bindGroupCache,
-    presentationYield: frame.directGpu?.presentationYield,
-    presented: presentedFrames, directStats: frame.directStats, dispatchProfile: frame.dispatchProfile,
-    debugWords: frame.debugWords,
-    // Preserve execution-tier counts already supplied by the worker. Program
-    // compilation counts alone do not show which tier actually runs the game.
-    spuDispatches: frame.spuAotTable?.dispatches,
-    spuHotDispatches: frame.spuHotReport?.dispatches,
-    spuLlvmDispatches: frame.spuHotReport?.llvm?.dispatches,
-    // Retain cumulative compilation counters at the same guest-frame boundary as
-    // execution counters: final totals cannot distinguish startup from hot play.
-    compilation: frame.spuLlvm && {
-      compileMs: frame.spuLlvm.compileMs,
-      ppuInlineReads: frame.spuLlvm.policy?.ppuInlineReads,
-      ppuInlineWrites: frame.spuLlvm.policy?.ppuInlineWrites,
-      compilerUrl: frame.spuLlvm.policy?.moduleUrl,
-      queued: frame.spuLlvm.queued,
-      spuRequested: frame.spuLlvm.spu?.requested,
-      spuCompiled: frame.spuLlvm.spu?.compiled,
-      ppuRequested: frame.spuLlvm.ppu?.requested,
-      ppuCompiled: frame.spuLlvm.ppu?.compiled,
-    },
-    ppuRegistered: frame.ppuJitReport?.registered,
-    ppuPending: frame.ppuJitReport?.pending,
-  });
+  if (search.has("benchmark")) {
+    latestFrame = {
+      emuFlipId: count, sampleSequence: frame.frameSequence,
+      hostTimeMs: frame.hostTimeMs, elapsedMs: frame.elapsedMs,
+      bindGroupCache: frame.directGpu?.bindGroupCache,
+      presentationYield: frame.directGpu?.presentationYield,
+      presented: presentedFrames, directStats: frame.directStats, dispatchProfile: frame.dispatchProfile,
+      debugWords: frame.debugWords,
+      // Preserve execution-tier counts already supplied by the worker. Program
+      // compilation counts alone do not show which tier actually runs the game.
+      spuDispatches: frame.spuAotTable?.dispatches,
+      spuHotDispatches: frame.spuHotReport?.dispatches,
+      spuLlvmDispatches: frame.spuHotReport?.llvm?.dispatches,
+      // Retain cumulative compilation counters at the same guest-frame boundary as
+      // execution counters: final totals cannot distinguish startup from hot play.
+      compilation: frame.spuLlvm && {
+        compileMs: frame.spuLlvm.compileMs,
+        ppuInlineReads: frame.spuLlvm.policy?.ppuInlineReads,
+        ppuInlineWrites: frame.spuLlvm.policy?.ppuInlineWrites,
+        compilerUrl: frame.spuLlvm.policy?.moduleUrl,
+        queued: frame.spuLlvm.queued,
+        spuRequested: frame.spuLlvm.spu?.requested,
+        spuCompiled: frame.spuLlvm.spu?.compiled,
+        ppuRequested: frame.spuLlvm.ppu?.requested,
+        ppuCompiled: frame.spuLlvm.ppu?.compiled,
+      },
+      ppuRegistered: frame.ppuJitReport?.registered,
+      ppuPending: frame.ppuJitReport?.pending,
+    };
+    // Retain only the bounded surface timeline on timing runs. Profiling
+    // callers can still request per-frame counters and dispatch profiles.
+    if (!timingOnly) {
+      if (benchmarkFrames.length < benchmarkLimit) benchmarkFrames.push(latestFrame);
+      else observationDrops++;
+    }
+  }
   const draws = frame.directStats?.draws ?? 0;
-  const dpf = Math.max(0, draws - lastTotalDraws);
+  const dpf = Math.max(0, draws - lastTotalDraws) / Math.max(1, count - lastDrawFlip);
+  lastDrawFlip = count;
   lastTotalDraws = draws;
-  const snap = fpsMeter.snapshot(now);
+  // Keep raw counters at full rate. Reduce the rolling distributions and
+  // format DOM text at HUD cadence, not twice per flip on the main thread.
+  const snap = currentStatus.frameMetrics ?? fpsMeter.snapshot(now);
   currentStatus = {
     state: draws > 0 ? "running" : "starting",
     frames: frameCount,
+    presentationMode,
     presented: presentedFrames,
     fps: snap.fps,
+    surfaceHz: snap.surfaceHz,
     onePercentLowFps: snap.onePercentLowFps,
     guestFps: snap.guestFps,
-    dpf,
+    dpf: Math.round(dpf),
     msPerFrame: snap.p50Ms,
     p95Ms: snap.p95Ms,
     p99Ms: snap.p99Ms,
@@ -226,7 +253,12 @@ function updateStatus(frame) {
     // Whether a title's compiled blocks are in play, which is the difference between a title
     // running and a title crawling through the interpreter
     ppuAotBlocks: frame.ppuAotTable?.blocks,
-    ppuAotDispatches: frame.ppuAotTable?.dispatches,
+    ppuAotDispatches: frame.ppuAotDispatches ?? frame.ppuAotTable?.dispatches,
+    ppuDirectHleCalls: frame.ppuDirectHleCalls,
+    ppuFirmwareHleCalls: frame.ppuFirmwareHleCalls,
+    spursTasksetHleCreations: frame.spursTasksetHleCreations,
+    spursHandlerHleEntries: frame.spursHandlerHleEntries,
+    spuAotDispatches: frame.spuAotTable?.dispatches,
     spuAotPrograms: frame.spuAotTable?.programs,
     spuMlaaDispatches: frame.spuAotTable?.mlaaDispatches,
     // What the backend did with the draws it was given: a draw it skipped or could not translate is
@@ -251,11 +283,12 @@ function updateStatus(frame) {
       ppu: frame.spuLlvm.ppu,
     },
   };
-  statusElement.textContent = formatHudStatus(currentStatus.state, snap, currentStatus.dpf);
+  if (now - lastDetailUpdate < 250) return;
+  lastDetailUpdate = now;
   const elapsedSec = Math.max(0, performance.now() - sessionStart) / 1000;
   const elapsedMin = Math.floor(elapsedSec / 60);
   detailElement.textContent = `${draws.toLocaleString()} draws · ${(frame.ppuInstructions ?? 0).toLocaleString()} PPU`
-    + `${currentStatus.ppuAotBlocks ? ` · ${currentStatus.ppuAotDispatches?.toLocaleString() ?? 0} compiled dispatches` : " · interpreted"}`
+    + (currentStatus.ppuAotDispatches ? ` · ${currentStatus.ppuAotDispatches.toLocaleString()} AOT dispatches` : "")
     + ` · t+${String(elapsedMin).padStart(2, "0")}:${(elapsedSec % 60).toFixed(1).padStart(4, "0")}`;
 }
 
@@ -297,6 +330,17 @@ async function start() {
   if (worker) return;
   stopped = false;
   presentedFrames = 0;
+  lastSurfaceFrame = 0;
+  latestFrame = undefined;
+  lastNotificationCount = 0;
+  lastNotificationRafTs = null;
+  lastTotalDraws = lastDrawFlip = 0;
+  lastHudUpdate = lastDetailUpdate = -Infinity;
+  benchmarkFrames.length = flipTimings.length = 0;
+  timingDrops = retainedTimingDrops = observationDrops = 0;
+  notificationSamples.length = 0;
+  flipSamples.length = 0;
+  scratch = undefined;
   fpsMeter.reset();
   startRafMeter();
   await prepareStorage();
@@ -305,7 +349,7 @@ async function start() {
   // canvas itself and the frame never crosses back to this page. Without one it renders into a
   // canvas of its own and hands each frame over as an ImageBitmap, which this page displays.
   const options = await runtimeOptions(bootPath, {
-    directRenderer: true, ppuJit: true, spuDecoder: search.get("spuDecoder") ?? "llvm",
+    directRenderer: true, ppuJit: true, spuDecoder: search.get("spuDecoder") ?? undefined,
     ppuBackend: search.get("ppuBackend") ?? undefined,
     ppuFailClosed: search.has("ppuFailClosed") ? search.get("ppuFailClosed") !== "0" : undefined,
     spuLlvmWorkers: Number(search.get("spuLlvmWorkers")) || undefined,
@@ -332,17 +376,14 @@ async function start() {
   canvas.width = Math.max(768, Math.round(bounds.width * scale));
   canvas.height = Math.max(432, Math.round(bounds.height * scale));
   if (search.has("benchmark")) { canvas.width = 1280; canvas.height = 720; }
-  // Real-pixel capture. With a suspending core the RSX thread renders into the transferred
-  // OffscreenCanvas and presents it itself, and Chromium/headless does not composite that
-  // transferred worker surface into page.screenshot(), so #gpu-output stays black on this path.
-  // The C++ snapshots the OffscreenCanvas via createImageBitmap at capture.frame / capture.every
-  // and posts runtime-capture; the page blits each snapshot onto a scratch canvas whose PNG is
-  // exposed through window.__rpcs3Playable.capturePng() for the host to write to its output dir.
-  const wantsCapture = search.has("benchmark") || search.has("capture");
-  const presentation = presentationCanvas(canvas, suspending && !wantsCapture);
+  // Keep diagnostic bitmap capture explicit. Transferring the surface to the
+  // renderer is what makes every frame eligible for display during timing.
+  const plan = playbackPlan(search, suspending);
+  const presentation = presentationCanvas(canvas, plan.transfer);
+  presentationMode = plan.transfer ? "direct" : plan.capture ? "capture" : "bitmap";
   const directCanvas = presentation.gpuCanvas;
   directView = presentation.view;
-  if (wantsCapture) {
+  if (plan.capture) {
     scratch = document.createElement("canvas");
     scratch.width = canvas.width;
     scratch.height = canvas.height;
@@ -374,22 +415,16 @@ async function start() {
       };
       return;
     }
-    if (event.data?.type === "runtime-capture") {
-      // Preserve a real-pixel snapshot (the suspending core's transferred OffscreenCanvas is not
-      // composited by Chromium/headless, so page.screenshot() of #gpu-output is otherwise black).
-      if (scratch) scratch.getContext("2d", { willReadFrequently: false }).drawImage(event.data.bitmap, 0, 0);
-      // Also blit the same frame onto the DOM display canvas so page.screenshot() composites real
-      // pixels. drawImage copies before transferFromImageBitmap consumes the ImageBitmap.
-      directView?.transferFromImageBitmap(event.data.bitmap);
-      return;
-    }
-    if (event.data?.type === "runtime-present") {
-      presentedFrames += 1;
-      fpsMeter.onPresent();
-      directView?.transferFromImageBitmap(event.data.bitmap);
-      return;
-    }
-    if (event.data?.type === "runtime-presented") {
+    const { type, bitmap, frame: surfaceFrame } = event.data ?? {};
+    if (type === "runtime-capture" || type === "runtime-present" || type === "runtime-presented") {
+      // The direct renderer sends a submit notification even when its canvas
+      // is detached for capture. Only the bitmap updates the DOM in that case.
+      if (type === "runtime-presented" && !plan.transfer) return;
+      if (bitmap) {
+        if (scratch) scratch.getContext("2d").drawImage(bitmap, 0, 0);
+        directView.transferFromImageBitmap(bitmap);
+      }
+      lastSurfaceFrame = surfaceFrame + 1;
       presentedFrames += 1;
       fpsMeter.onPresent();
       return;
@@ -435,8 +470,8 @@ async function start() {
     // A session is open-ended, so a frame waits as long as the runtime will allow
     packetTimeoutMs: 300_000,
     recordInputs: true,
-    benchmark: search.has("benchmark"),
-    frameTiming: search.get("frameTiming") === "1",
+    benchmark: plan.profile,
+    frameTiming: plan.frameTiming,
     spuDispatchCache: search.get("spuDispatchCache") !== "0",
     spuExecutionSlices: search.get("spuExecutionSlices") !== "0",
     spuAotRegions: search.get("spuAotRegions") !== "0",
@@ -450,9 +485,7 @@ async function start() {
     ppuInlineWrites: options.ppuInlineWrites === true,
     bindGroupCache: search.get("bindGroupCache") !== "0",
     presentationYield: search.get("presentationYield") ?? "message",
-    // Snapshot periodically in benchmark mode (or every frame when ?capture is explicit) so the
-    // scratch holds a recent real rendered frame without stalling every benchmark flip.
-    capture: wantsCapture ? { frame: 0, every: Number(search.get("captureEvery")) || (search.has("capture") ? 1 : 20) } : undefined,
+    capture: plan.capture,
     llvmCompilerUrl: search.get("llvmCompiler") || undefined,
     spuBlockSize: ["safe", "mega", "giga"].includes(search.get("spuBlockSize")) ? search.get("spuBlockSize") : undefined,
     spuFallbackHistogram: search.get("spuFallbackHistogram") === "1",
@@ -473,14 +506,6 @@ async function start() {
     traceDelayPc: Number(search.get("traceDelayPc")) || 0,
     traceDelayMs: Number(search.get("traceDelayMs")) || 0,
     watchAddress: Number(search.get("watchAddress")) || 0,
-    // Every tier the port has, on. A guest block starts interpreted; the PPU tier and the SPU
-    // tiers compile it while the game runs, and a bundle built from an earlier profiled run
-    // supplies the blocks that run before either tier can reach them. Without these a commercial
-    // title is interpreted from end to end.
-    ppuJit: true,
-    // asmjit and llvm both add the SPU->wasm recompiler at dispatch misses; llvm adds RPCS3's own
-    // LLVM SPU recompiler in the compiler workers on top of it (spu_thread::init_spu_decoder).
-    spuDecoder: search.get("spuDecoder") ?? "llvm",
     spuLlvmWorkers: Number(search.get("spuLlvmWorkers")) || 2,
     ...options,
   }, [directCanvas]);
@@ -582,8 +607,8 @@ window.__rpcs3Playable = {
   start,
   stop,
   status: () => ({ ...currentStatus, workerErrorCount: workerErrors.length }),
-  benchmark: () => ({ schemaVersion: 3, frames: benchmarkFrames.slice(), compositorSamples: compositorSamples.slice(), flipTimings: flipTimings.slice(), workerErrors: workerErrors.slice(0, 100), timingDrops: timingDrops + retainedTimingDrops, observationDrops, status: { ...currentStatus } }),
-  benchmarkLatest: () => ({ lastFrame: benchmarkFrames.at(-1), workerErrorCount: workerErrors.length, status: { ...currentStatus } }),
+  benchmark: () => ({ schemaVersion: 5, frames: benchmarkFrames.slice(), flipSamples: flipSamples.slice(), notificationSamples: notificationSamples.slice(), flipTimings: flipTimings.slice(), workerErrors: workerErrors.slice(0, 100), timingDrops: timingDrops + retainedTimingDrops, observationDrops, status: { ...currentStatus } }),
+  benchmarkLatest: () => ({ lastFrame: latestFrame, workerErrorCount: workerErrors.length, status: { ...currentStatus } }),
   setPad: (state) => worker?.postMessage({ type: "pad", state }),
   setClockScale: (percent) => worker?.postMessage({ type: "set-clock-scale", percent }),
   exportInputTrace,
@@ -591,10 +616,15 @@ window.__rpcs3Playable = {
   exportSpuMisses: () => worker ? requestRuntime(worker, { type: "spu-misses" }, "spu-misses") : Promise.resolve(undefined),
   exportPpuProfile: () => worker ? requestRuntime(worker, { type: "ppu-profile" }, "ppu-profile") : Promise.resolve(undefined),
   threadSnapshot: () => worker ? requestRuntime(worker, { type: "snapshot" }, "progress") : Promise.resolve(undefined),
-  // The scratch holds the most recent real rendered frame (a transferred worker OffscreenCanvas
-  // is not composited by Chromium/headless, so page.screenshot() of it is black). Return it as a
-  // PNG data URL for the host to write to its output directory.
-  capturePng: () => scratch ? scratch.toDataURL("image/png") : undefined,
+  // Read back only on an explicit request, outside the measurement window.
+  capturePng: () => {
+    if (scratch) return scratch.toDataURL("image/png");
+    const snapshot = document.createElement("canvas");
+    snapshot.width = canvas.width;
+    snapshot.height = canvas.height;
+    snapshot.getContext("2d").drawImage(canvas, 0, 0);
+    return snapshot.toDataURL("image/png");
+  },
 };
 
 void start().catch((error) => fail(error instanceof Error ? error.message : String(error)));

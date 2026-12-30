@@ -657,6 +657,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   const drawRequired = untilDraw;
   const frameOk = initialized === 1 && bootResult === 0 && flipPacketCount === 1 && (!drawRequired || drawPacketCount > 0);
   const emuFlipId = module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0;
+  const hostTimeMs = performance.timeOrigin + performance.now();
   if (pendingDescriptorWatch && emuFlipId >= pendingDescriptorWatch.startFlip) {
     pendingDescriptorWatch.arm();
     pendingDescriptorWatch = undefined;
@@ -717,7 +718,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     frameSequence,
     packetCount,
     emuFlipId,
-    hostTimeMs: performance.timeOrigin + performance.now(),
+    hostTimeMs,
     drawPacketCount,
     flipPacketCount,
     ppuUnregisteredHleCalls: module._rpcs3_web_ppu_unregistered_hle_calls
