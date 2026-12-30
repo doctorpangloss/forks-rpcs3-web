@@ -1,7 +1,7 @@
 #pragma once
 #include <stdint.h>
 
-// wasm32 ABI for a runner linked into the same module as the SPU programs.
+// wasm32/wasm64 ABI for a runner linked into the same module as the SPU programs.
 // All addresses refer to the runtime's shared memory. The owner supplies a
 // worker-private context/cache; only the immutable list publication is shared.
 enum spu_chain_exit
@@ -94,5 +94,12 @@ static inline uint64_t spu_chain_hash_ls(const uint8_t* ls, uint32_t pc)
 #define SPU_CHAIN_EDGE_STORAGE (SPU_CHAIN_EDGE_SLOTS + 1)
 struct spu_chain_edge { uint64_t key, count; };
 
+#ifdef __cplusplus
+extern "C" {
+#endif
 void rpcs3_spu_run_chain(uintptr_t thread, uintptr_t ls, uint64_t context);
+void rpcs3_spu_run_chain_wgsl(uintptr_t thread, uintptr_t ls, uint64_t context);
 void rpcs3_spu_run_chain_profile(uintptr_t thread, uintptr_t ls, uint64_t context);
+#ifdef __cplusplus
+}
+#endif

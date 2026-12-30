@@ -24,6 +24,21 @@ execFileSync(process.execPath, [resolve(root, 'web/scripts/compile-ppu-ir-to-was
   output, '--pic', '--export-all'], { stdio: 'pipe' });
 const compiled = new WebAssembly.Module(readFileSync(output));
 
+test.each([32, 64])('C++ host and C chain runners preserve wasm%i pointer arguments', (bits) => {
+  const target = `--target=wasm${bits}-unknown-unknown`;
+  const binary = join(scratch, `chain-abi-${bits}.wasm`);
+  const args = [target, '-O2', '-ffreestanding', '-nostdlib', '-matomics', '-mbulk-memory',
+    '-DRPCS3_SPU_CHAIN_PROFILE=1', '-DRPCS3_SPU_CHAIN_WGSL_HANDOFF=1',
+    '-Wl,--fatal-warnings,--no-entry,--export=check_chain_abi'];
+  execFileSync(clang, [...args, resolve(root, inputs[0]), resolve(root, 'web/tests/fixtures/spu-chain-abi.cpp'),
+    '-o', binary], { stdio: 'pipe' });
+  const bytes = readFileSync(binary);
+  // Older V8 releases can still link and check the cross-language ABI.
+  if (bits === 64 && Number(process.versions.node.split('.')[0]) < 24) return;
+  const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes));
+  assert.equal(instance.exports.check_chain_abi(), 1);
+});
+
 test('the loader installs GPU chain runners in the module table and worker layout', async () => {
   const manifest = { version: 1, kind: 'spu', chainAbi: 2, parts: [{ url: 'chain.wasm' }], wgsl: [{
     entryPc: 0x1000, inputWords: Array(32).fill(0x201 << 21), entryPoint: 'kernel', url: 'kernel.wgsl',

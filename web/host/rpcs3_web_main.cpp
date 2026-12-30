@@ -16,6 +16,7 @@
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPUWasmAbi.h"
+#include "Emu/Cell/SPUWasmChain.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Emu/Cell/timers.hpp"
@@ -190,8 +191,6 @@ extern "C" u32 rpcs3_web_paged_ppu_abi();
 #ifdef RPCS3_STATIC_SPU_LINK
 extern "C" u32 rpcs3_web_register_static_spu_blocks();
 extern "C" void spu_web_register_mlaa_aot_hooks();
-extern "C" void rpcs3_spu_run_chain(u32 thread, u32 ls, u64 context);
-extern "C" void rpcs3_spu_run_chain_wgsl(u32 thread, u32 ls, u64 context);
 extern bool spu_web_register_chain_span_wgsl(u32 begin, u32 end, u32 runner, u32 profile_runner, const u32* region_runners, bool region_handoff, u32 wgsl_runner);
 #endif
 // PPU runtime tier (rpcs3/Emu/Cell/PPUWebRecompiler.cpp)
