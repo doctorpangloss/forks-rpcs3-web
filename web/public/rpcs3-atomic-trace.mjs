@@ -26,14 +26,54 @@ export function parsePpuLoadSample(value, pcs) {
 
 // The queue header packs end, cursor and six active slots as BE u16.
 // The PPU reads the cursor, executes lwsync and then takes the minimum
-// across the remaining slots. Only compare against a stable cache line.
+// across the remaining slots.
+function queueMinimum(words) {
+  const [, cursor, ...active] = words.flatMap(word => [Number(word) >>> 16, Number(word) & 65535]);
+  return Math.min(cursor, ...active);
+}
+
+// A lock by itself says nothing about the value returned by a racing
+// observer. Require a matching commit of the exact line and version, a
+// snapshot mixing its old and new words, and a result that was impossible
+// on either side of the commit. Ignore truncated deltas and missing pairs.
+function tornQueueRead(row, commit) {
+  if (!commit?.changes || commit.count !== commit.changes.length) return;
+  const before = row.words.slice(), after = row.words.slice();
+  let sawOld = false, sawNew = false;
+  for (const [address, oldWord, newWord] of commit.changes) {
+    const index = (Number(address) - Number(row.address)) / 4;
+    if (!Number.isInteger(index) || index < 0 || index >= 4 || oldWord === newWord) continue;
+    if (row.words[index] === oldWord) sawOld = true;
+    else if (row.words[index] === newWord) sawNew = true;
+    else return;
+    before[index] = oldWord;
+    after[index] = newWord;
+  }
+  const prior = queueMinimum(before), next = queueMinimum(after);
+  if (sawOld && sawNew && Number(row.result) === queueMinimum(row.words) &&
+      Number(row.result) > Math.max(prior, next)) return { row, commit, prior, next };
+}
+
 export function summarizeQueueProgress(events) {
-  let observed = 0, stable = 0, ahead = 0;
-  let firstAhead;
+  let observed = 0, stable = 0, ahead = 0, tornReads = 0;
+  let firstAhead, firstTorn;
+  const commits = new Map();
+  for (const row of events) {
+    if (row.changes?.length && row.stamp != null) commits.set(row.line + ":" + BigInt(row.stamp), row);
+  }
   for (const row of events) {
     if (row.words?.length !== 4) continue;
     observed++;
-    if (!row.stable) continue;
+    if (!row.stable) {
+      if (row.stamp != null && (BigInt(row.stamp) & 127n) === 64n) {
+        const torn = tornQueueRead(row, commits.get(row.line + ":" + (BigInt(row.stamp) - 64n)));
+        if (torn) {
+          tornReads++;
+          firstTorn ??= torn;
+        }
+      }
+      continue;
+    }
     const [end, cursor, ...active] = row.words.flatMap(word => [Number(word) >>> 16, Number(word) & 65535]);
     if (cursor > end) continue;
     stable++;
@@ -43,7 +83,7 @@ export function summarizeQueueProgress(events) {
       firstAhead ??= { ...row, minimum, end, cursor, active };
     }
   }
-  return { observed, stable, ahead, firstAhead };
+  return { observed, stable, ahead, firstAhead, tornReads, firstTorn };
 }
 
 // Each committed reservation adds 128. A discontinuity in an unchanged
@@ -138,7 +178,8 @@ export function decodeMfcTrace(view) {
       const size = Number(changes[1][1]);
       const value = changes[0][1].slice(2) + changes[0][2].slice(2);
       events.push({ ...common, address: changes[0][0], size, store: "0x" + value.slice(-2 * size),
-        conditional: Boolean(Number(changes[1][2])), lr: changes[2][1], cia: changes[2][2], descriptorSeq: Number(changes[3][1]) });
+        conditional: Boolean(Number(changes[1][2])), lr: changes[2][1], cia: changes[2][2], descriptorSeq: Number(changes[3][1]),
+        parentReturn: Number(changes[3][2]) ? changes[3][2] : undefined });
     } else {
       events.push({ ...common, count, changes });
     }

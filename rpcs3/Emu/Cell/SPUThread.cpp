@@ -2064,6 +2064,32 @@ void spu_web_sample_ppu_load(const ppu_thread& ppu, u32 pc)
 	slot->sequence.store(seq, std::memory_order_release);
 }
 
+// A leaf publication helper often only identifies the common queue wrapper.
+// Sample the wrapper's saved link via the standard PPU frame chain. Read
+// only the current thread's mapped frames and never run the debugger's
+// full unwinder from a synchronization operation.
+static u32 spu_web_ppu_parent_return(const ppu_thread& thread)
+{
+	auto load_link = [](u64 ea) -> u64
+	{
+		if (!ea || ea > 0xfffffff8u || (ea & 15))
+			return 0;
+		const auto* page = vm::g_web_pages[ea >> 12];
+		if (!page || !vm::check_addr<8>(static_cast<u32>(ea)))
+			return 0;
+		be_t<u64> link;
+		std::memcpy(&link, page + (ea & 4095), sizeof(link));
+		return +link;
+	};
+	const u64 current = thread.gpr[1];
+	const u64 parent = load_link(current);
+	const u64 caller = parent > current ? load_link(parent) : 0;
+	if (caller <= parent || caller > 0xffffffefu)
+		return 0;
+	const u64 address = load_link(caller + 16);
+	return address <= 0xffffffffu && !(address & 3) ? static_cast<u32>(address) : 0;
+}
+
 // Only called by the instrumented PPU store helpers and successful st*cx.
 // The timestamp is sampled *after* the write. Unlike the SPU commits these
 // records do not imply the PPU held the reservation while logging the event.
@@ -2095,7 +2121,8 @@ void spu_web_sample_ppu_store(u32 addr, const void* bytes, u32 size, u32 instruc
 	slot->changes[0] = {addr & 127, static_cast<u32>(+value >> 32), static_cast<u32>(+value)};
 	slot->changes[1] = {0, size, static_cast<u32>(conditional)};
 	slot->changes[2] = {0, static_cast<u32>(ppu->lr), static_cast<u32>(ppu->cia)};
-	slot->changes[3] = {0, static_cast<u32>(g_spu_web_fault_ea_sequence.load(std::memory_order_relaxed)), 0};
+	slot->changes[3] = {0, static_cast<u32>(g_spu_web_fault_ea_sequence.load(std::memory_order_relaxed)),
+		conditional && size == 8 ? spu_web_ppu_parent_return(*ppu) : 0};
 	slot->sequence.store(seq, std::memory_order_release);
 }
 

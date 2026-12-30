@@ -67,6 +67,24 @@ test("overlapping SPU writes are inconclusive and a stable earlier slot is repor
   assert.equal(report.firstAhead.minimum, 7);
 });
 
+test("matches a torn queue observation to both states of the same conditional commit", () => {
+  const claim = { seq: 3, line: "0x1000", stamp: "0x180", count: 2, changes: [
+    ["0x1070", "0x002f002e", "0x002f002f"], ["0x1078", "0xffffffff", "0xffff002e"],
+  ] };
+  const probe = { seq: 2, line: claim.line, address: "0x1070", stamp: "0x1c0", stable: false,
+    words: ["0x002f002f", "0xffffffff", "0xffffffff", "0xffffffff"], result: "0x2f" };
+  const report = summarizeQueueProgress([probe, claim]);
+  assert.equal(report.tornReads, 1);
+  assert.equal(report.firstTorn.prior, 46);
+  assert.equal(report.firstTorn.next, 46);
+  for (const other of [{ ...claim, line: "0x1080" }, { ...claim, count: 6 }, { ...claim, stamp: "0x200" }]) {
+    assert.equal(summarizeQueueProgress([probe, other]).tornReads, 0);
+  }
+  assert.equal(summarizeQueueProgress([{ ...probe, result: "0x2e" }, claim]).tornReads, 0);
+  assert.equal(summarizeQueueProgress([{ ...probe, words: [...probe.words.slice(0, 2),
+    "0xffff002e", "0xffffffff"] }, claim]).tornReads, 0);
+});
+
 test("neighboring commits reveal lost decrements but known PPU writes and version gaps break continuity", () => {
   const first = { seq: 1, stamp: "0x180", line: "0x1000", changes: [["0x1010", "0xffed0208", "0xffec0208"]] };
   const second = { seq: 3, stamp: "0x200", line: "0x1000", changes: [["0x1010", "0xffeb0208", "0xffea0208"]] };
@@ -88,7 +106,7 @@ test("observed PPU stores retain width, instruction origin and guest byte order"
   view.set([1, 6, 0x1000000, 0x1044, 0x10000, 256, 0, 0xfffffffe,
     4, 0, 1, 0, 2, 0, 0, 0x400, 0x1000, 0, 0, 0]);
   view.set([2, 7, 0x1000000, 0, 0x10000, 384, 0, 0xfffffffe,
-    8, 0x10001, 0x1234ffff, 0, 8, 1, 0, 0x400, 0x1100, 0, 0, 0], 20);
+    8, 0x10001, 0x1234ffff, 0, 8, 1, 0, 0x400, 0x1100, 0, 395, 0x1020], 20);
   const [half, conditional] = read();
   assert.equal(half.address, "0x00010004");
   assert.equal(half.pc, "0x00001044");
@@ -96,6 +114,9 @@ test("observed PPU stores retain width, instruction origin and guest byte order"
   assert.equal(conditional.store, "0x000100011234ffff");
   assert.equal(conditional.conditional, true);
   assert.equal(conditional.cia, "0x00001100");
+  assert.equal(half.parentReturn, undefined);
+  assert.equal(conditional.descriptorSeq, 395);
+  assert.equal(conditional.parentReturn, "0x00001020");
   assert.equal(summarizeQueueProgress(read()).observed, 0);
 });
 
