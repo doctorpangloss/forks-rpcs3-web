@@ -2,6 +2,11 @@
 
 #include "Emu/Cell/lv2/sys_net.h"
 
+#ifdef RPCS3_WEB
+void serialize_libnet_state(utils::serial& ar);
+void append_web_libnet_snapshot(std::string& out);
+#endif
+
 struct sys_net_sockinfo_ex_t
 {
 	be_t<s32> s;

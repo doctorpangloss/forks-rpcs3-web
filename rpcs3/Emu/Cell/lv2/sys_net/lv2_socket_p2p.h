@@ -35,6 +35,9 @@ public:
 	void get_sockinfo(sys_net_sockinfo_t& info) override;
 
 	void handle_new_data(sys_net_sockaddr_in_p2p p2p_addr, std::vector<u8> p2p_data);
+#ifdef RPCS3_WEB
+	static void append_web_snapshot(std::string& out);
+#endif
 
 protected:
 	virtual bs_t<poll_t> get_pending_events() const;
@@ -46,4 +49,9 @@ protected:
 	std::queue<std::pair<sys_net_sockaddr_in_p2p, std::vector<u8>>> data{};
 	// List of sock options
 	std::map<u64, sockopt_cache> sockopts;
+#ifdef RPCS3_WEB
+	// Per-runtime delivery counters. Never include packet contents or peer addresses.
+	u64 web_sent = 0, web_routed = 0, web_read = 0, web_no_route = 0;
+	u16 web_destination = 0;
+#endif
 };

@@ -6,6 +6,7 @@
 #include "Emu/Cell/lv2/sys_net/sys_net_helpers.h"
 #include "Emu/IdManager.h"
 #include "Emu/system_config.h"
+#include "util/serialization.hpp"
 #include <netdb.h>
 #endif
 
@@ -56,6 +57,21 @@ namespace
 		}
 		return addr;
 	}
+}
+
+// The LV2 socket table and guest TLS bytes survive a save independently
+// of the library that owns the TLS. A socket can outlive finalize(), so
+// neither an open socket nor an old TLS header implies an initialized library.
+void serialize_libnet_state(utils::serial& ar)
+{
+	if (!ar.is_writing())
+		g_fxo->need<libnet_state>();
+	ar(g_fxo->get<libnet_state>().generation);
+}
+
+void append_web_libnet_snapshot(std::string& out)
+{
+	fmt::append(out, "Libnet generation=%u\n", g_fxo->get<libnet_state>().generation.load());
 }
 #endif
 

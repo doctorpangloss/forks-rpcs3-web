@@ -18,6 +18,8 @@
 #include "Emu/Cell/SPUWasmAbi.h"
 #include "Emu/Cell/SPUWasmChain.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
+#include "Emu/Cell/lv2/sys_net/lv2_socket_p2p.h"
+#include "Emu/Cell/Modules/sys_net_.h"
 #include "Emu/Cell/lv2/sys_sync.h"
 #include "Emu/Cell/timers.hpp"
 #include "Emu/RSX/GSFrameBase.h"
@@ -3385,6 +3387,8 @@ extern "C"
 			snapshot += '\n';
 		};
 		lv2_obj::append_web_scheduler_snapshot(snapshot);
+		append_web_libnet_snapshot(snapshot);
+		lv2_socket_p2p::append_web_snapshot(snapshot);
 		if (const auto render = rsx::get_current_renderer())
 		{
 			const u64 get_put = render->new_get_put;

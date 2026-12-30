@@ -6,6 +6,9 @@
 #include "PPUModule.h"
 #include "PPUInterpreter.h"
 #include "Emu/Cell/Modules/sysPrxForUser.h"
+#ifdef RPCS3_WEB
+#include "Emu/Cell/Modules/sys_net_.h"
+#endif
 #include "Emu/savestate_utils.hpp"
 
 #include <array>
@@ -1964,6 +1967,10 @@ ppu_function_manager::ppu_function_manager(utils::serial& ar)
 {
 	if (GET_SERIALIZATION_VERSION(ppu) >= 4)
 		serialize_ppu_tls(ar);
+#ifdef RPCS3_WEB
+	if (GET_SERIALIZATION_VERSION(ppu) >= 5)
+		serialize_libnet_state(ar);
+#endif
 }
 
 void ppu_function_manager::save(utils::serial& ar)
@@ -1971,6 +1978,9 @@ void ppu_function_manager::save(utils::serial& ar)
 	USING_SERIALIZATION_VERSION(ppu);
 	ar(addr);
 	serialize_ppu_tls(ar);
+#ifdef RPCS3_WEB
+	serialize_libnet_state(ar);
+#endif
 }
 
 std::vector<ppu_intrp_func_t>& ppu_function_manager::access(bool ghc)

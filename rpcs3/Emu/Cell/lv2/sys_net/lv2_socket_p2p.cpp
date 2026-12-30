@@ -7,6 +7,24 @@
 
 LOG_CHANNEL(sys_net);
 
+#ifdef RPCS3_WEB
+void lv2_socket_p2p::append_web_snapshot(std::string& out)
+{
+	idm::select<lv2_socket>([&](u32 id, lv2_socket& base)
+	{
+		if (base.get_type() != SYS_NET_SOCK_DGRAM_P2P)
+			return;
+		auto& socket = static_cast<lv2_socket_p2p&>(base);
+		std::unique_lock lock(socket.mutex, std::try_to_lock);
+		if (!lock)
+			return;
+		fmt::append(out, "P2P id=%u owner=%d port=%u vport=%u dst=%u loopback=%u sent=%llu routed=%llu read=%llu queued=%zu no-route=%llu\n",
+			id, socket.lv2_id, socket.port, socket.vport, socket.web_destination, socket.native_socket == -1,
+			socket.web_sent, socket.web_routed, socket.web_read, socket.data.size(), socket.web_no_route);
+	});
+}
+#endif
+
 lv2_socket_p2p::lv2_socket_p2p(lv2_socket_family family, lv2_socket_type type, lv2_ip_protocol protocol)
 	: lv2_socket(family, type, protocol)
 {
@@ -65,6 +83,9 @@ void lv2_socket_p2p::handle_new_data(sys_net_sockaddr_in_p2p p2p_addr, std::vect
 
 	sys_net.trace("Received a P2P packet for vport %d and saved it", p2p_addr.sin_vport);
 	data.push(std::make_pair(std::move(p2p_addr), std::move(p2p_data)));
+#ifdef RPCS3_WEB
+	++web_routed;
+#endif
 
 	// Check if poll is happening
 	if (events.test_and_reset(lv2_socket::poll_t::read))
@@ -274,6 +295,9 @@ std::optional<std::tuple<s32, std::vector<u8>, sys_net_sockaddr>> lv2_socket_p2p
 	memcpy(&sn_addr, &p2p_data.first, sizeof(sn_addr));
 
 	data.pop();
+#ifdef RPCS3_WEB
+	++web_read;
+#endif
 
 	return {{native_result, res_buf, sn_addr}};
 }
@@ -327,9 +351,16 @@ std::optional<s32> lv2_socket_p2p::sendto(s32 flags, const std::vector<u8>& buf,
 			src.sin_port = std::bit_cast<u16, be_t<u16>>(port);
 			src.sin_addr.s_addr = native_addr.sin_addr.s_addr;
 			g_fxo->get<p2p_context>().queue_loopback(p2p_port, src, std::move(p2p_data));
+#ifdef RPCS3_WEB
+			++web_sent;
+			web_destination = p2p_vport;
+#endif
 			return {::size32(buf)};
 		}
 
+#ifdef RPCS3_WEB
+		++web_no_route;
+#endif
 		return {-SYS_NET_ENETUNREACH};
 	}
 #endif

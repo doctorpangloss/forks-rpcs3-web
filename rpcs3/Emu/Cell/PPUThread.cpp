@@ -5259,6 +5259,9 @@ ppu_thread::ppu_thread(utils::serial& ar)
 	serialize_common(ar);
 
 #ifdef RPCS3_WEB
+	if (version >= 5)
+		ar(libnet_tls_generation, libnet_resolver_result);
+
 	// The HLE return hook advances CIA before setting the return state, which
 	// is transient and is not serialized. Re-enter the hook if a checkpoint
 	// captured that boundary before fast_call consumed the return state.
@@ -5484,6 +5487,12 @@ void ppu_thread::save(utils::serial& ar)
 	}
 
 	serialize_common(ar);
+
+#ifdef RPCS3_WEB
+	// A thread may have freed its context or still own a resolver buffer.
+	// Reconstructing this from the process generation would lose both cases.
+	ar(libnet_tls_generation, libnet_resolver_result);
+#endif
 
 	auto [status, order] = lv2_obj::ppu_state(this, false);
 

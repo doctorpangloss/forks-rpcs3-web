@@ -41,7 +41,11 @@ static std::array<serial_ver_t, 34> s_serial_versions;
 	}
 
 SERIALIZATION_VER(global_version, 0,                            22) // For stuff not listed here
+#ifdef RPCS3_WEB
+SERIALIZATION_VER(ppu, 1,                                       1, 2/*PPU sleep order*/, 3/*PPU FNID and module*/, 4/*PPU TLS allocator*/, 5/*Web libnet and PPU contexts*/)
+#else
 SERIALIZATION_VER(ppu, 1,                                       1, 2/*PPU sleep order*/, 3/*PPU FNID and module*/, 4/*PPU TLS allocator*/)
+#endif
 SERIALIZATION_VER(spu, 2,                                       1)
 SERIALIZATION_VER(lv2_sync, 3,                                  1)
 SERIALIZATION_VER(lv2_vm, 4,                                    1)

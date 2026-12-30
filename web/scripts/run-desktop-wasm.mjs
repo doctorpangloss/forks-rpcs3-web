@@ -16,6 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
+import { GuestThreadSamples, threadSampleRange } from "./guest-thread-samples.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
 import { encodePresentationPpm } from "./presentation-ppm.mjs";
 import { percentile } from "./performance-metrics.mjs";
@@ -189,6 +190,7 @@ function parseArgs(argv) {
     else if (a === "--spu-interp-fallback") opts.spuInterpFallback = true;
     else if (a === "--spu-fallback-hist") opts.spuFallbackHistogram = true;
     else if (a === "--diagnostics") opts.diagnostics = true;
+    else if (a === "--thread-samples" && argv[i + 1]) opts.threadSamples = threadSampleRange(argv[++i]);
     else if (a === "--debug-addresses" && argv[i + 1]) opts.debugAddresses = argv[++i].split(",").map((v) => Number(v) >>> 0);
     else if (a === "--spu-block-size" && argv[i + 1]) opts.spuBlockSize = argv[++i];
     else if (a === "--clock-scale" && argv[i + 1]) opts.clockScale = Number(argv[++i]);
@@ -303,6 +305,9 @@ function parseArgs(argv) {
     throw new Error("SPU GET or PUT capture requires --capture-spu-dma and --watch-spu-dma-ea or --watch-spu-dma-ls without another capture selector");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
+  if (opts.threadSamples && (opts.completion !== "frame" || opts.threadSamples.last > opts.frames)) {
+    throw new Error("--thread-samples needs frame completion and a range within --frames");
+  }
   if (opts.spuWaitSamples && opts.spuProfileStartFlip === undefined) throw new Error("--spu-wait-samples requires --spu-profile-start-flip");
   if (opts.spuProfileEndFlip !== undefined && (!Number.isSafeInteger(opts.spuProfileEndFlip) ||
       opts.spuProfileStartFlip === undefined || opts.spuProfileEndFlip <= opts.spuProfileStartFlip)) {
@@ -772,6 +777,12 @@ async function main() {
 
     const frameTimesMs = [];
     const gameplaySamples = [];
+    const guestSamples = opts.threadSamples && new GuestThreadSamples(opts.threadSamples);
+    const sampleThreads = async (flip) => {
+      const pending = waitNextResult("thread-snapshot", opts.timeoutMs);
+      worker.postMessage({ type: "thread-snapshot" });
+      guestSamples.add(flip, (await pending).threads ?? "");
+    };
     const edgeWindow = opts.spuChainEdges && {
       requestedFrom: opts.gameplayWindow.start - 1, requestedTo: opts.gameplayWindow.end,
     };
@@ -805,6 +816,7 @@ async function main() {
       });
 
       if (edgeWindow && gameplaySamples[0].emuFlipId === edgeWindow.requestedFrom) await captureChainEdges("begin");
+      if (guestSamples?.due(gameplaySamples[0].emuFlipId)) await sampleThreads(gameplaySamples[0].emuFlipId);
       for (let f = 2; f <= opts.frames; f++) {
         const t0 = performance.now();
         const isLast = f === opts.frames;
@@ -827,6 +839,7 @@ async function main() {
           draws: r?.draws ?? lastFrameResult.drawPacketCount ?? 0,
           wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
         });
+        if (guestSamples?.due(gameplaySamples.at(-1).emuFlipId)) await sampleThreads(gameplaySamples.at(-1).emuFlipId);
         if (edgeWindow) {
           const current = gameplaySamples.at(-1).emuFlipId;
           if (!edgeWindow.begin && current === edgeWindow.requestedFrom) await captureChainEdges("begin");
@@ -933,6 +946,7 @@ async function main() {
       framesCaptured,
       gameplayWindow,
       ...(edgeWindow ? { diagnostic: true, edgeWindow, artifacts } : {}),
+      ...(guestSamples ? { diagnostic: true, threadSamples: guestSamples.report() } : {}),
       ...(opts.spursSelector === "verify" ? { diagnostic: true } : {}),
       runtimeOptions: {
         jspi: opts.jspi,

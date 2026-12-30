@@ -22,13 +22,14 @@ const repoRoot = resolve(webRoot, "..");
 const fixtureRoot = join(webRoot, "fixtures/dispatch-conformance");
 const gcmInvalidate = process.argv[2] === "--gcm-invalidate";
 const gcmColorLoad = process.argv[2] === "--gcm-color-load";
+const libnetCheckpoint = process.argv[2] === "--libnet-checkpoint";
 const spursEventFlag = process.argv[2] === "--spurs-event-flag";
 const fiberScheduler = process.argv[2] === "--fiber-scheduler";
 const spuDmaFault = process.argv[2]?.startsWith("--spu-dma-fault=");
 const spuOnlyOutput = spuDmaFault ? process.argv[2].slice("--spu-dma-fault=".length)
   : process.argv[2]?.startsWith("--spu-only=") ? process.argv[2].slice("--spu-only=".length) : undefined;
-if (process.argv.length > 2 && (process.argv.length !== 3 || (!spuOnlyOutput && !gcmInvalidate && !gcmColorLoad && !spursEventFlag && !fiberScheduler))) {
-  throw new Error("usage: build-dispatch-fixture.mjs [--gcm-invalidate | --gcm-color-load | --spurs-event-flag | --fiber-scheduler | --spu-only=OUTPUT_DIRECTORY | --spu-dma-fault=OUTPUT_DIRECTORY]");
+if (process.argv.length > 2 && (process.argv.length !== 3 || (!spuOnlyOutput && !gcmInvalidate && !gcmColorLoad && !libnetCheckpoint && !spursEventFlag && !fiberScheduler))) {
+  throw new Error("usage: build-dispatch-fixture.mjs [--gcm-invalidate | --gcm-color-load | --libnet-checkpoint | --spurs-event-flag | --fiber-scheduler | --spu-only=OUTPUT_DIRECTORY | --spu-dma-fault=OUTPUT_DIRECTORY]");
 }
 const outputRoot = spuOnlyOutput ? resolve(spuOnlyOutput) : join(repoRoot, "bin/test");
 const cacheBase = resolve(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"));
@@ -84,24 +85,27 @@ function sourceFiles(directory) {
 
 await provisionToolchain();
 const buildEnvironment = { ...process.env, PS3DEV: ps3dev, PSL1GHT: ps3dev };
-if (gcmInvalidate || gcmColorLoad || spursEventFlag || fiberScheduler) {
-  const name = gcmInvalidate ? "gcm-invalidate-tile" : gcmColorLoad ? "gcm-color-load" : spursEventFlag ? "spurs-event-flag" : "fiber-scheduler";
+if (gcmInvalidate || gcmColorLoad || libnetCheckpoint || spursEventFlag || fiberScheduler) {
+  const name = libnetCheckpoint ? "libnet-checkpoint" : gcmInvalidate ? "gcm-invalidate-tile" : gcmColorLoad ? "gcm-color-load" : spursEventFlag ? "spurs-event-flag" : "fiber-scheduler";
   const fixtures = join(webRoot, "public/fixtures");
   const elf = join(fixtures, `${name}.elf`);
-  const bundle = join(webRoot, "public/local-aot", name, fiberScheduler ? "ppu-inline" : "ppu");
+  const bundle = join(webRoot, "public/local-aot", name, libnetCheckpoint ? "ppu-m64-paged" : fiberScheduler ? "ppu-inline" : "ppu");
   const compiler = resolve(process.env.RPCS3_PS3RECOMP ?? join(repoRoot, "build-rpcs3-native/bin/ps3recomp"));
   mkdirSync(fixtures, { recursive: true });
   execFileSync(join(ps3dev, "ppu/bin/powerpc64-ps3-elf-gcc"), [
     "-O2", "-mcpu=cell", "-m64", "-nostartfiles", "-Wl,-e,fixture_entry",
     "-I", join(ps3dev, "ppu/include"), "-L", join(ps3dev, "ppu/lib"),
-    join(webRoot, `tests/fixtures/${name}.c`), ...(gcmColorLoad ? ["-lrsx"] : []),
-    ...(gcmInvalidate || gcmColorLoad ? ["-lgcm_sys"] : []), "-llv2", "-o", elf,
+    join(webRoot, `tests/fixtures/${name}.c`), ...(libnetCheckpoint ? ["-lnet", "-lsysmodule"] : []),
+    ...(gcmColorLoad || libnetCheckpoint ? ["-lrsx"] : []),
+    ...(gcmInvalidate || gcmColorLoad || libnetCheckpoint ? ["-lgcm_sys"] : []), "-llv2", "-o", elf,
   ], { env: buildEnvironment, stdio: "inherit" });
   execFileSync(join(ps3dev, "bin/sprxlinker"), [elf], { stdio: "inherit" });
   execFileSync(compiler, [
-    "build", elf, "-o", bundle, "--return-dispatch", ...(fiberScheduler || gcmColorLoad ? ["--inline-writes"] : []),
+    "build", elf, "-o", bundle, "--return-dispatch", ...(fiberScheduler || gcmColorLoad || libnetCheckpoint ? ["--inline-writes"] : []),
+    ...(libnetCheckpoint ? ["--paged-memory"] : []),
     "-j", process.env.RPCS3_FIXTURE_JOBS ?? "2",
   ], {
+    env: libnetCheckpoint ? { ...process.env, RPCS3_WASM64: "1" } : process.env,
     stdio: "inherit",
   });
   process.exit(0);
