@@ -12,6 +12,7 @@
 //
 // Examples:
 //   node web/scripts/run-ipad-cdp-benchmark.mjs --listOpfs
+//   node web/scripts/run-ipad-cdp-benchmark.mjs --importState /local/checkpoint.SAVESTAT.zst
 //   node web/scripts/run-ipad-cdp-benchmark.mjs \
 //     --boot /opfs/games/tekken6.iso \
 //     --coreUrl ./core/static-tekken6-m64/rpcs3-tekken6-m64.mjs \
@@ -24,6 +25,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { mlaaVerificationError, spuMlaaModes, spursSelectorError, spursSelectorModes } from "../public/rpcs3-runtime-session.mjs";
 import { replayTitleBundles } from "./replay-checkpoint.mjs";
+import { importCheckpoint } from "./ipad-checkpoint.mjs";
 import { parseSpuFaultAddresses, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish } from "./spu-capture-options.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
 import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
@@ -47,6 +49,8 @@ function parseArgs(argv) {
     spursHandlerHle: "",
     spursFirmwareAot: "",
     trace: "",
+    traceOffset: 0,
+    traceUntil: 0,
     traceOut: "",
     livePad: "",
     spuDecoder: "static",
@@ -61,9 +65,11 @@ function parseArgs(argv) {
     summaryOut: "",
     autoDrive: "",
     listOpfs: false,
+    importState: "",
     inspect: false,
     stop: false,
     detachStop: false,
+    saveState: false,
     detachStartupMs: 0,
     pthreadPoolSize: "",
     attach: false,
@@ -95,6 +101,7 @@ function parseArgs(argv) {
     if (a === "--listOpfs") { opts.listOpfs = true; continue; }
     if (a === "--inspect") { opts.inspect = true; continue; }
     if (a === "--stop") { opts.stop = true; continue; }
+    if (a === "--saveState") { opts.saveState = true; continue; }
     if (a === "--detachStop") { opts.detachStop = true; continue; }
     if (a === "--attach") { opts.attach = true; continue; }
     if (a === "--spuWaitSamples") { opts.spuWaitSamples = true; continue; }
@@ -145,6 +152,13 @@ function parseArgs(argv) {
     throw new Error("Invalid duration, capture interval or probe length");
   }
   if (opts.trace && opts.autoDrive) throw new Error("Scheduled replay owns the pad. Choose --trace or --autoDrive.");
+  if (!Number.isSafeInteger(opts.traceUntil) || opts.traceUntil < 0 || (opts.traceUntil && !opts.trace)) {
+    throw new Error("--traceUntil requires a trace and a nonnegative guest flip");
+  }
+  if (!Number.isSafeInteger(opts.traceOffset) || opts.traceOffset < 0 ||
+      (opts.traceOffset && (!opts.trace || !/\.SAVESTAT(\.zst)?$/i.test(opts.boot)))) {
+    throw new Error("--traceOffset requires a checkpoint, --trace and a nonnegative integer offset");
+  }
   if (opts.livePad && (!opts.attach || opts.autoDrive)) throw new Error("--livePad requires --attach without --autoDrive");
   if (!Number.isFinite(opts.touchProbeSeconds) || opts.touchProbeSeconds < 0 || opts.touchProbeSeconds > 30) {
     throw new Error("Touch calibration must be between 0 and 30 seconds");
@@ -295,6 +309,10 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (opts.importState && (opts.boot || opts.stop || opts.listOpfs || opts.inspect || opts.attach || opts.detachStartupMs)) {
+    throw new Error("--importState is a standalone operation");
+  }
+  if (opts.saveState && !opts.stop) throw new Error("--saveState requires --stop on the running game");
   if (opts.titleAotDir) {
     if (opts.attach || opts.prxAotIndex || opts.ppuAot || opts.ppuExecInventory) {
       throw new Error("--titleAotDir selects the PPU and firmware for a new session");
@@ -317,13 +335,15 @@ async function main() {
   const stopExpression = `(async () => {
     const player = window.__rpcs3Playable;
     const before = player?.status?.().workingSet;
-    const r = await player?.stop?.();
+    const r = await player?.stop?.({ saveState: ${opts.saveState} });
     if (!r) return null;
     return { ok: r.ok && r.stoppedCleanly !== false, timedOut: r.timedOut, stopMs: r.stopMs, stages: r.stages,
+      savestatePath: r.savestatePath, savestateBytes: r.savestateBytes, savestateFlip: r.savestateFlip,
       detail: r.detail, liveThreadNames: r.liveThreadNames, before, after: r.workingSet };
   })()`;
   async function stopPlayback() {
-    if (!opts.detachStop) return cdp.evalJson(stopExpression, true, 12000).catch(error => ({ error: error.message }));
+    const timeout = opts.saveState ? 70000 : 12000;
+    if (!opts.detachStop) return cdp.evalJson(stopExpression, true, timeout).catch(error => ({ error: error.message }));
     // Some WebKit builds crash in InspectorInstrumentation when destroying
     // the worker's GPUDevice. Leave the Inspector session before teardown.
     const armed = await cdp.evalJson(`(() => {
@@ -343,10 +363,13 @@ async function main() {
     await cdp.connect();
     await cdp.send("Runtime.enable");
     await cdp.send("Page.enable");
-    return cdp.evalJson('window.__rpcs3Stop ?? {error: "Safari replaced the page during shutdown"}', true, 12000);
+    return cdp.evalJson('window.__rpcs3Stop ?? {error: "Safari replaced the page during shutdown"}', true, timeout);
   }
   if (opts.stop) {
-    const result = await stopPlayback();
+    let result = await stopPlayback();
+    if (opts.saveState && (!(result?.savestateBytes > 0) || !result?.savestatePath || !(result?.savestateFlip > 0))) {
+      result = { ...result, ok: false, error: result?.error ?? "No usable gameplay checkpoint was saved" };
+    }
     cdp.close();
     if (opts.summaryOut) await writeFile(opts.summaryOut, JSON.stringify(result, null, 2) + "\n");
     console.log(JSON.stringify(result));
@@ -376,9 +399,24 @@ async function main() {
     return;
   }
 
-  if (opts.listOpfs) {
+  if (opts.listOpfs || opts.importState) {
     await cdp.send("Page.navigate", { url: `${opts.origin}/storage.html?headless=1` });
     await delay(2500);
+    if (opts.importState) {
+      try {
+        let last = 0;
+        const checkpoint = await importCheckpoint(cdp, opts.origin, opts.importState, (offset, size) => {
+          if (offset >= last + 16 * 1024 * 1024 || offset === size) {
+            console.error(`Verified ${offset}/${size} checkpoint bytes`);
+            last = offset;
+          }
+        });
+        console.log(JSON.stringify(checkpoint));
+      } finally {
+        cdp.close();
+      }
+      return;
+    }
     const files = await cdp.evalJson(`(async () => {
       const root = await navigator.storage.getDirectory();
       const out = [];
@@ -459,6 +497,8 @@ async function main() {
   }
   if (opts.trace) {
     query.set("trace", opts.trace.startsWith("http") ? opts.trace : `${opts.origin}/${opts.trace.replace(/^\//, "")}`);
+    if (opts.traceOffset) query.set("traceOffset", String(opts.traceOffset));
+    if (opts.traceUntil) query.set("traceUntil", String(opts.traceUntil));
   }
   const playUrl = `${opts.origin}/play.html?${query}`;
   let startupReload = false;

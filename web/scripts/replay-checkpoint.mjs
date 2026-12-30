@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
+import { checkpointInputs } from "../public/rpcs3-runtime-session.mjs";
+export { checkpointInputs };
 
 const isState = (file) => typeof file === "string" && /\.SAVESTAT(?:\.zst)?$/i.test(file);
 
@@ -59,15 +61,6 @@ export async function replayCheckpoint(summary, explicitTrace, lookup = previous
   if (explicitTrace || !summary.inputTrace || summary.traceEntries === 0) return { game, flip };
   const { entries } = JSON.parse(await readFile(summary.inputTrace, "utf8"));
   return { game, flip, entries: checkpointInputs(entries, advance) };
-}
-
-export function checkpointInputs(entries, advance) {
-  if (!advance) return entries;
-  const held = entries.findLast(({ frame }) => frame <= advance);
-  const remaining = entries.filter(({ frame }) => frame > advance)
-    .map((entry) => ({ ...entry, frame: entry.frame - advance }));
-  if (held) remaining.unshift({ ...held, frame: 0 });
-  return remaining;
 }
 
 export function matchedCheckpointWindow(cold, checkpointFlip) {

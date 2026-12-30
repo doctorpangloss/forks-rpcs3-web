@@ -1,6 +1,6 @@
 import { readGamepad, samePadState } from "./rpcs3-gamepad.mjs";
 import { createFpsMeter, formatHudStatus } from "./rpcs3-fps-meter.mjs";
-import { createDisplayPacer, runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
+import { checkpointInputs, createDisplayPacer, runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "./rpcs3-atomic-trace.mjs";
 import { existsInOPFS, importFromLibrary, listOPFS } from "./rpcs3-storage.mjs";
 
@@ -39,6 +39,8 @@ let lastPadState;
 let worker;
 let spuFault;
 let stopped = false;
+let replayOwnsPad = search.has("trace");
+const traceUntil = Number(search.get("traceUntil") ?? 0);
 let frameCount = 0;
 let presentedFrames = 0;
 let lastTotalDraws = 0, lastDrawFlip = 0;
@@ -105,7 +107,7 @@ function controlState(gamepad = readGamepad()) {
 }
 
 function sendPad(state = controlState()) {
-  if (search.has("trace")) return; // Scheduled guest-frame replay owns the controller.
+  if (replayOwnsPad || stopped) return;
   lastPadState = state;
   worker?.postMessage({ type: "pad", state });
   document.querySelectorAll("[data-control]").forEach((button) => {
@@ -166,6 +168,11 @@ function startRafMeter() {
 function updateStatus(frame) {
   const count = guestFrames(frame);
   frameCount = count;
+  if (replayOwnsPad && traceUntil && count >= traceUntil) {
+    replayOwnsPad = false;
+    sendPad();
+    startGamepadPolling();
+  }
   const now = performance.now();
   // Count emulated RSX flips, never the number of worker messages or paints.
   const flipId = frame.emuFlipId;
@@ -361,6 +368,13 @@ async function prepareStorage() {
 async function start() {
   if (worker) return;
   stopped = false;
+  replayOwnsPad = search.has("trace");
+  if (!Number.isSafeInteger(traceUntil) || traceUntil < 0 || (traceUntil && !replayOwnsPad)) {
+    throw new Error("traceUntil requires an input trace and a nonnegative guest flip");
+  }
+  currentStatus = { state: "booting", frames: 0 };
+  statusElement.textContent = "booting";
+  startGamepadPolling();
   presentedFrames = 0;
   lastSurfaceFrame = 0;
   latestFrame = undefined;
@@ -561,7 +575,8 @@ async function start() {
     autoRecomp: search.has("autoRecomp") ? search.get("autoRecomp") === "1" : undefined,
     // The schedule is applied before guest threads start. Updating it through a
     // separate worker message can race asynchronous boot and corrupt execution.
-    inputTrace: trace?.entries,
+    inputTrace: trace && checkpointInputs(trace.entries, Number(search.get("traceOffset") ?? 0))
+      .filter(({ frame }) => !traceUntil || frame < traceUntil),
     pad: controlState(),
     autoStartSec: Number(search.get("autoStartSec")) || 0,
     autoStartUntilFrame: Number(search.get("autoStartUntilFrame")) || undefined,
@@ -579,9 +594,15 @@ async function start() {
 async function stop(options = {}) {
   stopped = true;
   if (rafLoopId) { cancelAnimationFrame(rafLoopId); rafLoopId = 0; }
+  clearInterval(padPoll);
+  padPoll = undefined;
   const active = worker;
-  if (!active) return;
   const saveState = Boolean(options?.saveState || search.get("saveState") === "1");
+  currentStatus = { ...currentStatus, state: active ? "stopping" : "stopped", dpf: 0 };
+  fpsMeter.reset();
+  renderHud();
+  detailElement.textContent = active ? (saveState ? "Saving game state…" : "Closing game…") : "Game closed";
+  if (!active) return;
   const saveStatePath = options?.saveStatePath || search.get("saveStatePath") || "";
   const stages = [];
   const progress = ({ data }) => {
@@ -604,6 +625,9 @@ async function stop(options = {}) {
   }
   worker = undefined;
   currentStatus = { ...currentStatus, state: "stopped" };
+  renderHud();
+  detailElement.textContent = !report?.ok || report.stoppedCleanly === false ? "Game did not close cleanly" :
+    saveState ? (report.savestateBytes ? "Game state saved" : "Game closed without a save") : "Game closed";
   return { ...report, stages };
 }
 
@@ -625,8 +649,10 @@ addEventListener("blur", () => { keys.clear(); touches.clear(); sendPad(); });
 // running at 30 fps would otherwise sample the stick 30 times a second. Posting only on a change
 // keeps a held button or a resting stick off the worker's queue.
 const padPollIntervalMs = 8;
-if (!search.has("trace")) {
-  setInterval(() => {
+let padPoll;
+function startGamepadPolling() {
+  if (padPoll || replayOwnsPad || stopped) return;
+  padPoll = setInterval(() => {
     const gamepad = readGamepad();
     // A real controller is the better input, so the on-screen pad gets out of the picture. A pad that
     // has gone to sleep brings it back, and waking the pad takes it away again.

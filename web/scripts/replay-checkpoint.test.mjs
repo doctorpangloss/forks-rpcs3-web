@@ -73,6 +73,14 @@ test("advances input and held state only for a newly saved checkpoint", async ()
   assert.equal((await replayCheckpoint({ ...saved, savestateFlip: 13 })).flip, 13);
 });
 
+test("replays the held analog state and rejects invalid offsets", () => {
+  const pad = [{ frame: 6, leftX: 255 }, { frame: 9, leftX: 0 }, { frame: 15, leftX: 128 }];
+  assert.deepEqual(checkpointInputs(pad, 9), [{ frame: 0, leftX: 0 }, { frame: 6, leftX: 128 }]);
+  assert.deepEqual(checkpointInputs(pad, 16), [{ frame: 0, leftX: 128 }]);
+  assert.equal(pad[1].frame, 9);
+  for (const bad of [1.2, -1, NaN]) assert.throws(() => checkpointInputs(pad, bad), /offset/);
+});
+
 test("restores a valid capture made before the draw threshold", async () => {
   const checkpoint = await replayCheckpoint({
     ...saved, runtimeOk: true, ok: false, gameplayFlips: 0,

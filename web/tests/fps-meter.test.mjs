@@ -2,6 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createFpsMeter, formatHudStatus } from "../public/rpcs3-fps-meter.mjs";
 
+test("closing a game never leaves a stale running frame rate on screen", () => {
+  const snap = { fps: 29.5, surfaceHz: 29, p50Ms: 33.3, p95Ms: 50, maxMs: 50 };
+  for (const state of ["stopping", "stopped", "failed"]) {
+    assert.equal(formatHudStatus(state, snap, 1055), state);
+  }
+});
+
 test("steady 60 Hz surface notifications report 60.0 fps and 16.7ms", () => {
   const meter = createFpsMeter({ windowSize: 120 });
   let ts = 1000;

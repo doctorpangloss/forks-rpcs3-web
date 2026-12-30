@@ -193,6 +193,7 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
 }
 
 export function formatHudStatus(state, snap, dpf, mode = "direct") {
+  if (state === "stopping" || state === "stopped" || state === "failed") return state;
   const stallTag = snap.currentStallMs >= 250 ? ` · STALL ${Math.round(snap.currentStallMs)}ms` : "";
   const source = mode === "direct" ? "submit/rAF" : "bitmap/rAF";
   return `${state} · ${snap.fps.toFixed(1)} FPS · ${source} ${snap.surfaceHz.toFixed(1)} Hz · ${snap.p50Ms.toFixed(1)}ms (p95 ${snap.p95Ms.toFixed(1)}ms, max ${Math.round(snap.maxMs)}ms) · ${dpf} dpf${stallTag}`;

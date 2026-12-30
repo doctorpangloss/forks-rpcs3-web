@@ -39,6 +39,18 @@ test("LBP2 confirms once and drives alternating sweeps after the intro", () => {
   assert.ok(trace.some(e => e.frame > 5000 && e.leftX === 255 && e.digital2 === 64));
 });
 
+test("shifting the intro preserves one Start, the neutral resume and subsequent movement", () => {
+  const timeline = (start) => lbp2Inputs({ startAt: start, activeFrom: start + 450,
+    activeUntil: start + 1600, resumeAt: start + 180 });
+  const shifted = (start) => timeline(start).filter(e => e.frame >= start)
+    .map(e => ({ ...e, frame: e.frame - start }));
+  assert.deepEqual(shifted(2280), shifted(3300));
+  assert.deepEqual(timeline(2280).filter(e => e.digital1 & 8).map(e => e.frame), [2280]);
+  assert.ok(timeline(2280).every((e, i, a) => !i || a[i-1].frame < e.frame));
+  assert.throws(() => lbp2Inputs({ startAt: -1 }), /Invalid/);
+  assert.throws(() => lbp2Inputs({ startAt: 1200, activeFrom: 1240 }), /Invalid/);
+});
+
 test("delayed controls leave the loading period untouched after a single Start", () => {
   const trace = lbp2Inputs({ activeFrom: 5500, activeUntil: 12000 });
   assert.deepEqual(trace.filter(e => e.digital1 & 8).map(e => e.frame), [3300]);

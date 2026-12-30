@@ -2,6 +2,18 @@ import { supportsSuspending } from "./rpcs3-suspending.mjs";
 
 export const spursSelectorModes = new Map([["off", 0], ["verify", 1], ["hle", 2]]);
 
+// The first pad poll after a restore must see the last held buttons/sticks,
+// even if the next change is hundreds of frames away.
+export function checkpointInputs(entries, advance) {
+  if (!Number.isSafeInteger(advance) || advance < 0) throw new Error("Invalid input trace offset");
+  if (!advance) return entries;
+  const held = entries.findLast(({ frame }) => frame <= advance);
+  const remaining = entries.filter(({ frame }) => frame > advance)
+    .map((entry) => ({ ...entry, frame: entry.frame - advance }));
+  if (held) remaining.unshift({ ...held, frame: 0 });
+  return remaining;
+}
+
 export function spursSelectorError(requested, stats) {
   if (stats?.mismatches) return `SPURS selector differed on ${stats.mismatches} returns`;
   if (!requested || requested === "off") return;
