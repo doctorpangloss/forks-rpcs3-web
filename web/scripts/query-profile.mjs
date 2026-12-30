@@ -339,11 +339,16 @@ function summarizeReportJson(data, opts) {
       .slice(-opts.top).map(({ emuFlipId, debugWords }) => ({ flip: emuFlipId, words: debugWords }));
   }
   const gameplaySummary = !frames.length && typeof data.gameplayFlips === "number" ? data : undefined;
+  // Desktop reports carry both an automatically selected stretch and an
+  // explicit counter window. Only the latter has the requested endpoints.
+  const desktopWindow = !frames.length && data.gameplayWindow?.flips > 0 &&
+    data.gameplayWindow.elapsedMs > 0 ? data.gameplayWindow : undefined;
   // The runner's gameplay-summary.json is the acceptance FPS: it divides by the
   // full gameplayElapsedMs including unobserved flips. A report.json's own
   // gameplay.fps uses only observed frame intervals and reads higher; expose
   // both, labelled, instead of silently disagreeing.
   const siblingSummary = (() => {
+    if (desktopWindow) return;
     try {
       const candidate = path.join(path.dirname(targetFile), "gameplay-summary.json");
       if (path.resolve(candidate) !== path.resolve(targetFile) && fs.existsSync(candidate)) {
@@ -449,12 +454,12 @@ function summarizeReportJson(data, opts) {
   const stretch = anchor < 0 ? [] : frames.slice(anchor).filter(frame => flip(frame) <= opts.gameplayEndFlip);
   const beforeGameplay = frames[Math.max(0, anchor - 1)];
   const lastGameplay = stretch.at(-1);
-  const gameplayFlips = gameplaySummary?.gameplayFlips ?? (lastGameplay ? flip(lastGameplay) - flip(beforeGameplay) : 0);
-  const gameplayMs = gameplaySummary?.gameplayElapsedMs ?? (lastGameplay ? time(lastGameplay) - time(beforeGameplay) : 0);
+  const gameplayFlips = desktopWindow?.flips ?? gameplaySummary?.gameplayFlips ?? (lastGameplay ? flip(lastGameplay) - flip(beforeGameplay) : 0);
+  const gameplayMs = desktopWindow?.elapsedMs ?? gameplaySummary?.gameplayElapsedMs ?? (lastGameplay ? time(lastGameplay) - time(beforeGameplay) : 0);
   const beforeGameplayDraws = beforeGameplay && draws(beforeGameplay);
   const lastGameplayDraws = lastGameplay && draws(lastGameplay);
-  const gameplayDraws = Number.isFinite(beforeGameplayDraws) && Number.isFinite(lastGameplayDraws)
-    ? lastGameplayDraws - beforeGameplayDraws : undefined;
+  const gameplayDraws = desktopWindow?.draws ?? (Number.isFinite(beforeGameplayDraws) && Number.isFinite(lastGameplayDraws)
+    ? lastGameplayDraws - beforeGameplayDraws : undefined);
   const gameplayDirectCounter = name => {
     const before = beforeGameplay?.directStats?.[name];
     const after = lastGameplay?.directStats?.[name];
@@ -477,7 +482,7 @@ function summarizeReportJson(data, opts) {
     ? ppuAfter - ppuBefore : undefined;
   const gameplaySpuAotDispatches = Number.isFinite(spuBefore) && Number.isFinite(spuAfter) && spuAfter >= spuBefore
     ? spuAfter - spuBefore : undefined;
-  const meanMs = data.gameplay?.meanMsPerFrame ?? gameplaySummary?.msPerFrame?.mean
+  const meanMs = desktopWindow ? gameplayMs / gameplayFlips : data.gameplay?.meanMsPerFrame ?? gameplaySummary?.msPerFrame?.mean
     ?? (gameplayFlips > 0 && gameplayMs > 0 ? gameplayMs / gameplayFlips : 0);
   const rsxPhases = new Map();
   let timedFlips = 0;
@@ -564,7 +569,8 @@ function summarizeReportJson(data, opts) {
       scheduler: progress.threads?.match(/^LV2 [^\r\n]*/m)?.[0],
     } } : {}),
     ...(result.spuDispatchProfile ? { spuDispatchProfile: result.spuDispatchProfile } : {}),
-    gameplayStretchFrames: data.gameplay?.stretchFrames ?? gameplaySummary?.stretchFrames ?? stretch.length,
+    gameplayStretchFrames: desktopWindow?.flips ?? data.gameplay?.stretchFrames ?? gameplaySummary?.stretchFrames ?? stretch.length,
+    ...(desktopWindow ? { gameplayWindow: desktopWindow, fpsSource: "gameplayWindow (desktop counter endpoints)" } : {}),
     gameplayFlips,
     gameplayDraws,
     gameplayRingUploadBytes,
@@ -599,7 +605,7 @@ function summarizeReportJson(data, opts) {
         meanUs: Object.fromEntries([...rsxPhases].map(([phase, duration]) => [phase, Math.round(duration / timedFlips)])) },
     } : {}),
     dpfMax: data.gameplay?.dpfMax ?? gameplaySummary?.dpfMax ?? maxDpf,
-    gameplayFps: probe ? null : siblingSummary?.fps ?? data.gameplay?.fps ?? gameplaySummary?.fps ??
+    gameplayFps: probe ? null : desktopWindow ? gameplayFlips * 1000 / gameplayMs : siblingSummary?.fps ?? data.gameplay?.fps ?? gameplaySummary?.fps ??
       (data.cadence ? null : meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : 0),
     ...(siblingSummary ? { fpsSource: "gameplay-summary.json (full elapsed, includes unobserved flips)",
       reportGameplayFps: data.gameplay?.fps ?? (meanMs > 0 ? Number((1000 / meanMs).toFixed(2)) : undefined), summaryGameplayFlips: siblingSummary.gameplayFlips,

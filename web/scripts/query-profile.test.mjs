@@ -57,3 +57,28 @@ test("timing-only Safari reports retain the measured window without deriving gam
   assert.equal(result.runtimeSpuBlocks, 0);
   assert.equal(result.gameplayFps, undefined);
 });
+
+test("desktop summary and replay-window use the same endpoints even with a faster automatic stretch", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rpcs3-desktop-window-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const report = join(directory, "result.json");
+  const gameplayWindow = {
+    start: 3851, end: 4450, flips: 600, draws: 672000, elapsedMs: 37500, fps: 16,
+    msPerFrame: { samples: 598, unobserved: 2, mean: 62.5 }, drawActivity: { coverage: 0.99 },
+  };
+  await writeFile(report, JSON.stringify({ ok: true, gameplayWindow,
+    gameplay: { fps: 29.99, meanMsPerFrame: 33.34, stretchFrames: 1400 } }));
+  await writeFile(join(directory, "gameplay-summary.json"), JSON.stringify({ fps: 24, gameplayFlips: 20 }));
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  const read = (...flags) => JSON.parse(execFileSync(process.execPath, [query.pathname, report, ...flags], { encoding: "utf8" }));
+  const result = read();
+  const replay = read("--replay-window");
+  assert.equal(result.gameplayFlips, 600);
+  assert.equal(result.gameplayFlips, replay.flips);
+  assert.equal(result.gameplayFps, 16);
+  assert.equal(result.gameplayFps, replay.fps);
+  assert.equal(result.meanMsPerFrame, 62.5);
+  assert.equal(result.gameplayDraws, 672000);
+  assert.equal(result.gameplayWindow.msPerFrame.unobserved, 2);
+  assert.match(result.fpsSource, /desktop/);
+});
