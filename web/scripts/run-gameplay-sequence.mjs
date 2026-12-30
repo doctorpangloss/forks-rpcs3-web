@@ -8,7 +8,8 @@
 // Set RPCS3_QUICK_WARMUP and RPCS3_QUICK_FLIPS to change the sample.
 // --probe <gameplay-summary.json> checks three 3D intervals after the initial
 // flip. This includes renderer startup, so it intentionally has no FPS verdict.
-// RPCS3_TITLE_AOT_DIR selects all bundles from an inventory under web/public.
+// RPCS3_TITLE_AOT_DIR selects an inventory under web/public. An explicit
+// RPCS3_SPU_AOT_BUNDLE overrides its SPU selection for compiler comparisons.
 // RPCS3_GAMEPLAY_MIN_DRAW_COVERAGE requires this fraction of measured flips
 // to have an individually observed interval at or above the draw threshold.
 import { spawn } from "node:child_process";
@@ -171,6 +172,7 @@ const env = {
 
 const reportPath = path.join(out, "report.json");
 if (process.env.RPCS3_TITLE_AOT_DIR) {
+  if (env.RPCS3_SPU_AOT_BUNDLE) console.error(`[replay] Using explicit SPU bundle ${env.RPCS3_SPU_AOT_BUNDLE} with title ${process.env.RPCS3_TITLE_AOT_DIR}`);
   Object.assign(env, await replayTitleBundles(path.join(root, "public"), process.env.RPCS3_TITLE_AOT_DIR, env.RPCS3_SPU_AOT_BUNDLE));
 }
 const runner = path.join(here, "run-hardware-acceptance.mjs");

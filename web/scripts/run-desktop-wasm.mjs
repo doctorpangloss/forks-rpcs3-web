@@ -448,6 +448,7 @@ async function main() {
     if (opts.ppuAotBundle || opts.prxAotIndex)
       throw new Error("--title-aot-dir already supplies the PPU bundle and PRX index");
     const bundles = await replayTitleBundles(publicDir, opts.titleAotDir, opts.spuAotBundle);
+    if (opts.spuAotBundle) console.error(`[desktop-wasm] Using explicit SPU bundle ${bundles.RPCS3_SPU_AOT_BUNDLE} with title ${opts.titleAotDir}`);
     opts.ppuAotBundle = bundles.RPCS3_PPU_AOT_BUNDLE;
     opts.prxAotIndex = bundles.RPCS3_PRX_AOT_INDEX;
     opts.spuAotBundle = bundles.RPCS3_SPU_AOT_BUNDLE;

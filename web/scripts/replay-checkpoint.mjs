@@ -20,15 +20,18 @@ export async function replayTitleBundles(publicDir, directory, spuBundle) {
     ...(Array.isArray(inventory.executables) && inventory.executables.length > 0
       ? { RPCS3_PPU_EXEC_INVENTORY: "inventory.json" } : {}),
   };
-  // A PPU-only build has no SPU path relative to this inventory. Keep an
-  // explicitly supplied SPU bundle in the replay environment.
+  // An explicit SPU bundle is relative to the public root. It can also
+  // supply the missing half of a PPU-only inventory. Validate every path
+  // the inventory does specify before applying the explicit selection.
   if (inventory.spu === null && spuBundle) delete bundles.RPCS3_SPU_AOT_BUNDLE;
-  return Object.fromEntries(Object.entries(bundles).map(([setting, entry]) => {
+  const resolved = Object.fromEntries(Object.entries(bundles).map(([setting, entry]) => {
     if (typeof entry !== "string" || !entry || path.posix.isAbsolute(entry) || entry.includes("\\") || entry.split("/").includes("..")) {
       throw new Error(`Title inventory has an invalid ${setting} path`);
     }
     return [setting, path.posix.join(titlePath.split(path.sep).join("/"), entry)];
   }));
+  if (spuBundle) resolved.RPCS3_SPU_AOT_BUNDLE = spuBundle;
+  return resolved;
 }
 
 // Older restores recorded the input path only in the hardware report.
