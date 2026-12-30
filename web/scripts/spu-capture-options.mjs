@@ -54,6 +54,17 @@ export function parseSpuCallLsFilter(value) {
   return filter;
 }
 
+export function parseSpuTransferTarget(value) {
+  const fields = value.split(":");
+  const [pc, word] = fields.map(Number);
+  if (fields.length > 2 || fields.some(field => !field.trim()) ||
+      !Number.isInteger(pc) || pc < 0 || pc >= 0x40000 || pc % 4 ||
+      (word !== undefined && (!Number.isInteger(word) || word < 0 || word > 0xffffffff))) {
+    throw new Error("SPU DMA capture requires an aligned PC and optional unsigned word as PC[:WORD]");
+  }
+  return { pc, word };
+}
+
 export function parsePpuObservers(value, bootOnly) {
   if (value === undefined) return [];
   const addresses = value.split(",");
@@ -75,6 +86,16 @@ export function parsePpuStoreHistory(value, tracePc) {
     throw new Error("PPU store history requires --trace-pc and BASE:BYTES:GPR, 128-byte aligned, at most 16 MiB");
   }
   return fields;
+}
+
+export function parseSpuFaultAddresses(value, enabled) {
+  if (value === undefined) return undefined;
+  const addresses = value.split(",").map(Number);
+  if (!enabled || addresses.length > 8 || new Set(addresses).size !== addresses.length ||
+      addresses.some(ea => !Number.isInteger(ea) || ea < 4 || ea > 0xfffffffc || ea % 4)) {
+    throw new Error("SPU fault watches require capture and up to eight distinct, aligned guest addresses");
+  }
+  return addresses;
 }
 
 export function parsePpuDescriptorPublish(value, descriptorTrace, watchedAddresses) {

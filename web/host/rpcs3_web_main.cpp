@@ -28,6 +28,7 @@ extern volatile u32 g_rpcs3_web_spawn_pending[3];
 void initialize_timebased_time(u64 timebased_init, bool reset = false);
 #include "Emu/RSX/WG/WebGPUHost.h"
 #include "Emu/Memory/vm.h"
+#include "Emu/Memory/vm_reservation.h"
 #include "Utilities/PPUCodegenPolicy.h"
 #include "Emu/Memory/vm_locking.h"
 #include "Emu/Audio/Null/NullAudioBackend.h"
@@ -3260,6 +3261,28 @@ extern "C"
 		snapshot.clear();
 		if (Emu.IsStopped())
 			return "";
+		// Bit 1 is reserved for an explicit stall dump. Sample only once per
+		// line and never perform MMIO or fault in an unmapped guest page. The
+		// guest keeps running, so these samples are not a coherent checkpoint.
+		std::array<u32, 64> sampled_lines{};
+		u32 sampled_count = 0;
+		const auto sample_line = [&](u32 address)
+		{
+			const u32 line = address & ~127u;
+			if (!line || sampled_count == sampled_lines.size() ||
+				std::find(sampled_lines.begin(), sampled_lines.begin() + sampled_count, line) != sampled_lines.begin() + sampled_count)
+				return;
+			const auto page = vm::g_web_pages[line >> 12];
+			if (!page || !vm::check_addr<128>(line))
+				return;
+			sampled_lines[sampled_count++] = line;
+			std::array<be_t<u32>, 32> words;
+			std::memcpy(words.data(), page + (line & 4095), 128);
+			fmt::append(snapshot, "Guest line addr=0x%08x stamp=0x%llx words=", line, vm::reservation_acquire(line).load());
+			for (const auto& word : words)
+				fmt::append(snapshot, " %08x", +word);
+			snapshot += '\n';
+		};
 		lv2_obj::append_web_scheduler_snapshot(snapshot);
 		if (const auto render = rsx::get_current_renderer())
 		{
@@ -3295,6 +3318,11 @@ extern "C"
 					fmt::append(snapshot, " r%u=0x%llx", index, ppu.gpr[index]);
 				}
 				snapshot += '\n';
+				if ((include_registers & 2) && !(ppu.state.load() & cpu_flag::wait))
+				{
+					for (u32 index = 0; index < 32; ++index)
+						sample_line(static_cast<u32>(ppu.gpr[index]));
+				}
 			}
 			if (ppu.web_dispatch_kind == 4 && ppu.web_dispatch_prev_kind == 4 &&
 				ppu.web_dispatch_source == ppu.web_dispatch_target &&
@@ -3331,6 +3359,16 @@ extern "C"
 			fmt::append(snapshot, "SPU id=0x%08x name=%s pc=0x%05x state=0x%x current=%s reservation=0x%08x event-mask=0x%x pending-events=0x%x\n",
 				spu.lv2_id, name ? name->c_str() : "", spu.pc, static_cast<u32>(+spu.state),
 				spu.current_func ? spu.current_func : "", spu.raddr, events.mask, events.events);
+			if (include_registers & 2)
+			{
+				const u32 reserved = spu.raddr;
+				fmt::append(snapshot, "SPU context id=0x%08x stamp=0x%llx mfc-queued=%u barrier=0x%x fence=0x%x tags=0x%x",
+					spu.lv2_id, spu.rtime, spu.mfc_size, spu.mfc_barrier, spu.mfc_fence, spu.ch_tag_mask);
+				for (u32 index = 0; index < 16; ++index)
+					fmt::append(snapshot, " r%u=0x%08x", index, spu.gpr[index]._u32[3]);
+				snapshot += '\n';
+				sample_line(reserved);
+			}
 		});
 		return snapshot.c_str();
 	}

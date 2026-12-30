@@ -13,13 +13,13 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
-import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { mlaaVerificationError, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { encodePresentationPpm } from "./presentation-ppm.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { replayTitleBundles } from "./replay-checkpoint.mjs";
 import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parsePpuStoreHistory, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
-  parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
+  parseSpuCallReturnFilters, parseSpuFaultAddresses, parseSpuTransferTarget } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
   const node26 = path.join(os.homedir(), ".nvm", "versions", "node", "v26.12.1", "bin", "node");
@@ -214,16 +214,9 @@ function parseArgs(argv) {
     else if (a === "--watch-spu-dma-size" && argv[i + 1]) opts.watchSpuDmaSize = Number(argv[++i]) >>> 0;
     else if (a === "--capture-spu-dma" && argv[i + 1]) opts.captureSpuDmaPath = path.resolve(argv[++i]);
     else if (a === "--capture-spu-dma-opcode" && argv[i + 1]) opts.captureSpuDmaOpcode = Number(argv[++i]) >>> 0;
-    else if (a === "--capture-spu-put" && argv[i + 1]) {
-      const fields = argv[++i].split(":");
-      const [pc, word] = fields.map(Number);
-      if (fields.length > 2 || fields.some(field => !field.trim()) ||
-          !Number.isInteger(pc) || pc < 0 || pc >= 0x40000 || pc % 4 ||
-          (word !== undefined && (!Number.isInteger(word) || word < 0 || word > 0xffffffff))) {
-        throw new Error("--capture-spu-put requires an aligned PC and optional unsigned word as PC[:WORD]");
-      }
-      opts.captureSpuPutPc = pc;
-      opts.captureSpuPutWord = word;
+    else if ((a === "--capture-spu-put" || a === "--capture-spu-get") && argv[i + 1]) {
+      if (opts.transferTarget) throw new Error("Choose only one SPU transfer capture");
+      opts.transferTarget = { ...parseSpuTransferTarget(argv[++i]), get: a === "--capture-spu-get" };
       opts.captureSpuLive = true;
     }
     else if (a === "--capture-spu-live") opts.captureSpuLive = true;
@@ -241,7 +234,7 @@ function parseArgs(argv) {
     }
     else if (a === "--capture-spu-fault") opts.captureSpuFault = true;
     else if (a === "--capture-descriptor-history") opts.captureDescriptorHistory = true;
-    else if (a === "--watch-spu-fault-ea" && argv[i + 1]) opts.watchSpuFaultEas = argv[++i].split(",").map(Number);
+    else if (a === "--watch-spu-fault-ea" && argv[i + 1]) opts.watchSpuFaultEas = argv[++i];
     else if (a === "--mount" && argv[i + 1]) opts.mounts.push(argv[++i]);
     else throw new Error(`Unknown argument: ${a}`);
   }
@@ -269,7 +262,7 @@ function parseArgs(argv) {
     }
   }
   if (opts.mlaaSyncSpuCapture && (!opts.mlaaFramebufferCapture || !opts.captureSpuDmaPath ||
-      (!opts.captureSpuCall && opts.captureSpuPutPc === undefined))) {
+      (!opts.captureSpuCall && (!opts.transferTarget || opts.transferTarget.get)))) {
     throw new Error("--mlaa-sync-spu-capture requires framebuffer capture and an SPU call or watched PUT selector");
   }
   if (opts.captureSpuCallLs && !opts.captureSpuCall) {
@@ -295,19 +288,15 @@ function parseArgs(argv) {
       (!opts.watchAddress && watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined))) {
     throw new Error("--watch-start-flip requires a positive flip and an address or DMA watch");
   }
-  if (opts.captureSpuPutPc !== undefined && (!opts.captureSpuDmaPath || (watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined) ||
+  if (opts.transferTarget && (!opts.captureSpuDmaPath || (watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined) ||
       opts.captureSpuCall || opts.captureSpuEntry || opts.captureSpuFault || opts.captureSpuEventWait ||
       opts.watchSpuLs !== undefined || opts.captureSpuDmaOpcode !== undefined)) {
-    throw new Error("--capture-spu-put requires --capture-spu-dma and --watch-spu-dma-ea or --watch-spu-dma-ls without another capture selector");
+    throw new Error("SPU GET or PUT capture requires --capture-spu-dma and --watch-spu-dma-ea or --watch-spu-dma-ls without another capture selector");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
-  const watchedFaultAddresses = opts.watchSpuFaultEas;
   const descriptorTrace = opts.captureSpuFault || opts.captureDescriptorHistory;
-  if (watchedFaultAddresses && (!descriptorTrace || watchedFaultAddresses.length > 8 ||
-    watchedFaultAddresses.some(address => !Number.isInteger(address) || address <= 0 || address > 0xfffffffc || address % 4) ||
-    new Set(watchedFaultAddresses).size !== watchedFaultAddresses.length)) {
-    throw new Error("--watch-spu-fault-ea requires --capture-spu-fault or --capture-descriptor-history and up to eight distinct aligned guest addresses");
-  }
+  const watchedFaultAddresses = parseSpuFaultAddresses(opts.watchSpuFaultEas, descriptorTrace);
+  opts.watchSpuFaultEas = watchedFaultAddresses;
   opts.ppuStoreHistory = parsePpuStoreHistory(opts.ppuStoreHistory, opts.tracePc);
   opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish, descriptorTrace, watchedFaultAddresses);
   if (opts.compiledPublish && !opts.watchPpuDescriptorPublish) throw new Error("--compiled-publish requires --watch-ppu-descriptor-publish");
@@ -702,8 +691,9 @@ async function main() {
       watchSpuDmaSize: opts.watchSpuDmaSize,
       captureSpuDmaOpcode: opts.captureSpuDmaPath ? opts.captureSpuDmaOpcode : undefined,
       captureSpuLive: opts.captureSpuLive,
-      captureSpuPutPc: opts.captureSpuPutPc,
-      captureSpuPutWord: opts.captureSpuPutWord,
+      captureSpuGetPc: opts.transferTarget?.get ? opts.transferTarget.pc : undefined,
+      captureSpuPutPc: opts.transferTarget?.get ? undefined : opts.transferTarget?.pc,
+      captureSpuTransferWord: opts.transferTarget?.word,
       captureSpuEntry: opts.captureSpuEntry,
       captureSpuEventWait: opts.captureSpuEventWait,
       captureSpuCall: opts.captureSpuCall,
@@ -938,8 +928,12 @@ async function main() {
       spuAotOverlaysLinked: lastFrameResult.spuAotTable?.overlaysLinked,
       spuWgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
       spuMlaaVerified: lastFrameResult.spuAotTable?.mlaaVerified,
+      spuMlaaVerifiedByStage: lastFrameResult.spuAotTable?.mlaaVerifiedByStage,
       spuMlaaMismatches: lastFrameResult.spuAotTable?.mlaaMismatches,
       spuMlaaDispatches: lastFrameResult.spuAotTable?.mlaaDispatches,
+      gpuMlaaDispatches: lastFrameResult.spuAotTable?.gpuMlaaDispatches,
+      gpuMlaaSkippedReadbacks: lastFrameResult.spuAotTable?.gpuMlaaSkippedReadbacks,
+      gpuMlaaSkippedUploads: lastFrameResult.spuAotTable?.gpuMlaaSkippedUploads,
       spuWgslRegions: lastFrameResult.spuAotTable?.wgslRegions,
       spuWgslInstructions: lastFrameResult.spuAotTable?.wgslInstructions,
       droppedPackets: lastFrameResult.droppedPackets,
@@ -1005,9 +999,9 @@ async function main() {
     if (opts.captureSpuEventWait && (spuCapture?.watchedPc !== opts.watchSpuLs || spuCapture?.bytes?.byteLength !== 0x40000)) {
       captureError = "No SPU event wait was captured";
     }
-    if (opts.captureSpuPutPc !== undefined && (spuCapture?.watchedPc !== opts.captureSpuPutPc ||
+    if (opts.transferTarget && (spuCapture?.watchedPc !== opts.transferTarget.pc ||
         spuCapture?.bytes?.byteLength !== 0x40000)) {
-      captureError = `No watched SPU DMA PUT captured at PC 0x${opts.captureSpuPutPc.toString(16)}`;
+      captureError = `No watched SPU DMA ${opts.transferTarget.get ? "GET" : "PUT"} captured at PC 0x${opts.transferTarget.pc.toString(16)}`;
     }
     if (captureError) {
       report.captureError = captureError;
@@ -1054,7 +1048,7 @@ async function main() {
       if (gpuError) report.ok = false;
     }
     const mlaaCapture = shutdown?.mlaaFramebufferCapture;
-    let mlaaError;
+    let mlaaError = mlaaVerificationError(opts.spuMlaaMode, lastFrameResult.spuAotTable);
     if (opts.mlaaFramebufferCapture) {
       if (mlaaCapture?.byteLength === 2 * 1280 * 720 * 4) {
         fs.writeFileSync(opts.mlaaFramebufferCapture, mlaaCapture, { flag: "wx" });
@@ -1063,7 +1057,7 @@ async function main() {
         mlaaError = "No paired MLAA framebuffer transfers were captured";
       }
     }
-    const captureBytes = opts.captureSpuPutPc === undefined ? 2 * 0x40000 : 0x40000;
+    const captureBytes = opts.transferTarget ? 0x40000 : 2 * 0x40000;
     if (opts.mlaaSyncSpuCapture && spuCapture?.bytes?.byteLength !== captureBytes) {
       mlaaError ??= "No SPU capture was completed with the MLAA framebuffer";
     }

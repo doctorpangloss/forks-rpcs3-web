@@ -1649,13 +1649,25 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_watch_store_puts()
 {
 	g_spu_web_dma_watch_address |= spu_web_store_history;
 }
-static atomic_t<u32> g_spu_web_capture_put_pc{umax};
-static atomic_t<u64> g_spu_web_capture_put_word{0};
+static atomic_t<u32> g_spu_web_capture_transfer_pc{umax};
+static atomic_t<u64> g_spu_web_capture_transfer_word{0};
+static atomic_t<bool> g_spu_web_capture_get{false};
+
+static void spu_web_select_transfer(bool get, u32 pc, u32 match_word, u32 word)
+{
+	g_spu_web_capture_transfer_word = match_word ? (1ull << 32) | word : 0;
+	g_spu_web_capture_get = get;
+	g_spu_web_capture_transfer_pc = pc < SPU_LS_SIZE && !(pc & 3) ? pc : umax;
+}
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_capture_put_pc(u32 pc, u32 match_word, u32 word)
 {
-	g_spu_web_capture_put_word = match_word ? (1ull << 32) | word : 0;
-	g_spu_web_capture_put_pc = pc < SPU_LS_SIZE && !(pc & 3) ? pc : umax;
+	spu_web_select_transfer(false, pc, match_word, word);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_capture_get_pc(u32 pc, u32 match_word, u32 word)
+{
+	spu_web_select_transfer(true, pc, match_word, word);
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_dma_watch_address(u32 address)
@@ -2088,12 +2100,13 @@ static u64 spu_web_record_descriptor_dma(const spu_thread& spu, u32 ea, u32 lsa,
 
 	be_t<u32> copied_word{};
 	std::memcpy(&copied_word, local_store + offset, sizeof(copied_word));
-	if (!is_get && spu && capture_mode == spu_web_capture_mode::live && g_spu_web_watch_ls_address == umax && g_spu_web_capture_dma_opcode == umax)
+	if (spu && capture_mode == spu_web_capture_mode::live && g_spu_web_watch_ls_address == umax &&
+		g_spu_web_capture_dma_opcode == umax && is_get == g_spu_web_capture_get.load())
 	{
-		// A watched effective address can identify the producer without
-		// knowing which local-store image happens to be running there.
-		const u32 capture_pc = g_spu_web_capture_put_pc.load();
-		const u64 capture_word = g_spu_web_capture_put_word.load();
+		// Save the consumer's local store after GET, or the producer's on PUT.
+		// The watch follows a descriptor across overlay and worker changes.
+		const u32 capture_pc = g_spu_web_capture_transfer_pc.load();
+		const u64 capture_word = g_spu_web_capture_transfer_word.load();
 		if ((capture_pc == umax || (spu->pc == capture_pc && (!capture_word || +copied_word == static_cast<u32>(capture_word))
 			&& rpcs3_web_mlaa_can_capture_spu()))
 			&& spu_web_capture_local_store(*spu, spu->pc, SPU_LS_SIZE))

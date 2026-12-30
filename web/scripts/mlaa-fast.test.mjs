@@ -13,7 +13,7 @@ const width = 1280;
 const height = 720;
 const bytes = width * height * 4;
 
-test("fast 2-pass WGSL MLAA runs under 1 ms on GPU and closely matches guest SPU output", { skip: !capturePath }, async t => {
+test("measure two-pass WGSL MLAA time and pixel differences against the captured guest output", { skip: !capturePath }, async t => {
   const pair = await readFile(capturePath);
   assert.equal(pair.length, bytes * 2, "expected input+guest BGRA capture pair");
   const input = pair.subarray(0, bytes);
@@ -134,4 +134,7 @@ test("fast 2-pass WGSL MLAA runs under 1 ms on GPU and closely matches guest SPU
   srcTex.destroy();
   dstTex.destroy();
   device.destroy();
+  if (process.env.RPCS3_TEST_MLAA_REQUIRE_EXACT === "1") {
+    assert.equal(exactRgb, pixels, `${pixels - exactRgb} output pixels differ from the guest`);
+  }
 });

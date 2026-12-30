@@ -1,5 +1,20 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+
+it("requires actual, matching MLAA comparisons on transferred guest pixels", () => {
+  const stats = { mlaaMode: "verify", mlaaVerified: 40, mlaaMismatches: 0 };
+  expect(mlaaVerificationError("verify", stats)).toBeUndefined();
+  expect(mlaaVerificationError("verify", { ...stats, mlaaVerified: 0 })).toMatch(/No SPU/);
+  expect(mlaaVerificationError("verify", { ...stats, mlaaMismatches: 1 })).toMatch(/differed/);
+  expect(mlaaVerificationError("verify", { ...stats, gpuMlaaSkippedReadbacks: 1 })).toMatch(/bypassed/);
+  expect(mlaaVerificationError(undefined, { gpuMlaaSkippedUploads: 1 })).toMatch(/bypassed/);
+  expect(mlaaVerificationError("verify-compact", stats)).toMatch(/Requested/);
+  const compact = { ...stats, mlaaMode: "verify-compact", mlaaVerifiedByStage: { compact: 0 } };
+  expect(mlaaVerificationError("verify-compact", compact)).toMatch(/No SPU/);
+  compact.mlaaVerifiedByStage.compact = 5;
+  expect(mlaaVerificationError("verify-compact", compact)).toBeUndefined();
+  expect(mlaaVerificationError("off", { mlaaMode: "off" })).toBeUndefined();
+});
 
 it("validates the executable independently of firmware inlining", () => {
   const options = { strictAot: true, autoRecomp: false, semanticsVersion: 5 };

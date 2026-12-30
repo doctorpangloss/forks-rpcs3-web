@@ -63,6 +63,7 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
   let droppedPresents = 0;
 
   let lastGpuDoneTs = null;
+  let lastGpuArrivalTs = null;
   let lastGuestFlipId = 0;
   let lastGuestFlipTs = null;
 
@@ -88,6 +89,7 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
       sessionStalls250ms = 0;
       droppedPresents = 0;
       lastGpuDoneTs = null;
+      lastGpuArrivalTs = null;
       lastGuestFlipId = 0;
       lastGuestFlipTs = null;
     },
@@ -123,7 +125,11 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
     },
 
     // Called passively when WebGPU queue.onSubmittedWorkDone() resolves for a presented frame.
-    onGpuDone(doneTs, submitTs) {
+    onGpuDone(doneTs, submitTs, arrivalTs = doneTs) {
+      // The worker's time origin can differ from the page's. Use the worker
+      // for intervals and latency, and the page clock for liveness.
+      if (!Number.isFinite(doneTs) || !Number.isFinite(arrivalTs)) return;
+      lastGpuArrivalTs = arrivalTs;
       if (lastGpuDoneTs !== null) {
         const dt = doneTs - lastGpuDoneTs;
         if (dt > 0) pushCapped(gpuIntervals, dt);
@@ -175,7 +181,7 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
         sessionMaxMs: round1(Math.max(sessionMaxMs, currentStallMs)),
         sessionStalls100ms,
         sessionStalls250ms,
-        gpuFps: round1(gpu.fps),
+        gpuFps: lastGpuArrivalTs !== null && nowTs - lastGpuArrivalTs < 1000 ? round1(gpu.fps) : 0,
         gpuP50Ms: round1(gpu.p50Ms),
         gpuP95Ms: round1(gpu.p95Ms),
         gpuMaxMs: round1(gpu.maxMs),

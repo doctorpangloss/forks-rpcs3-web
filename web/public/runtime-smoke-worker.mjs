@@ -1,6 +1,6 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
 import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
-import { ppuCodegenPolicies } from "./rpcs3-runtime-session.mjs";
+import { ppuCodegenPolicies, spuMlaaModes } from "./rpcs3-runtime-session.mjs";
 // RPCS3 surface store effects carried by packets discarded without rendering; the next rendered frame applies them first
 let carriedSurfaceOps = [];
 import { createPpuDispatcher } from "./rpcs3-ppu-dispatcher.mjs";
@@ -476,7 +476,7 @@ async function progress(includeThreads = false, includeDescriptorHistory = false
     tracePc,
     clockScale,
     traceHits: module.ccall("rpcs3_web_trace_hits", "number", [], []) >>> 0,
-    threads: includeThreads ? module.ccall("rpcs3_web_thread_snapshot", "string", ["number"], [Number(includeDescriptorHistory)]) : "",
+    threads: includeThreads ? module.ccall("rpcs3_web_thread_snapshot", "string", ["number"], [includeDescriptorHistory ? 3 : 0]) : "",
     logs: diagnostics ? logs.slice(-200) : undefined,
     elapsedMs: bootStartedAt ? performance.now() - bootStartedAt : 0,
   });
@@ -1310,8 +1310,14 @@ scope.addEventListener("message", async (event) => {
     if (event.data.captureSpuPutPc !== undefined && !module._rpcs3_web_set_spu_capture_put_pc) {
       throw new Error("SPU DMA PUT PC capture requires core support");
     }
-    module._rpcs3_web_set_spu_capture_put_pc?.(event.data.captureSpuPutPc ?? 0xffffffff,
-      Number(event.data.captureSpuPutWord !== undefined), event.data.captureSpuPutWord ?? 0);
+    const transferWord = event.data.captureSpuTransferWord ?? event.data.captureSpuPutWord;
+    if (event.data.captureSpuGetPc !== undefined) {
+      if (!module._rpcs3_web_set_spu_capture_get_pc) throw new Error("SPU DMA GET PC capture requires core support");
+      module._rpcs3_web_set_spu_capture_get_pc(event.data.captureSpuGetPc, Number(transferWord !== undefined), transferWord ?? 0);
+    } else {
+      module._rpcs3_web_set_spu_capture_put_pc?.(event.data.captureSpuPutPc ?? 0xffffffff,
+        Number(transferWord !== undefined), transferWord ?? 0);
+    }
     watchStorePuts = Boolean(event.data.ppuStoreHistory);
     setSpuDmaWatch(!watchStartFlip);
     if (event.data.watchTocThread) {
@@ -1419,12 +1425,12 @@ scope.addEventListener("message", async (event) => {
       spuFallbackHistogram = true;
     }
     ppuProfile = event.data.ppuProfile === true;
-    const mlaaModes = new Map([["verify", 1], ["hle", 2], ["edges", 3], ["runs", 4], ["compact", 5], ["verify-compact", 6],
-      ["verify-transpose", 7], ["transpose", 8], ["hle-no-transpose", 9]]);
-    spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && mlaaModes.has(event.data.spuMlaaMode)
+    spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && spuMlaaModes.has(event.data.spuMlaaMode)
       ? event.data.spuMlaaMode : "off";
-    module._rpcs3_web_set_spu_mlaa_mode?.(mlaaModes.get(spuMlaaMode) ?? 0);
-    module._rpcs3_web_set_gpu_mlaa?.(1);
+    module._rpcs3_web_set_spu_mlaa_mode?.(spuMlaaModes.get(spuMlaaMode));
+    // A framebuffer transfer of the right size is not evidence of an MLAA
+    // job. In particular, a verifier must see the actual transferred pixels.
+    module._rpcs3_web_set_gpu_mlaa?.(0);
     if (event.data.spursJobChainHle === false && !module._rpcs3_web_set_spurs_job_chain_hle) {
       throw new Error("This core does not support the SPURS job-chain AOT control");
     }

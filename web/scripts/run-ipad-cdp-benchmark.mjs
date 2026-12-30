@@ -22,6 +22,8 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { mlaaVerificationError, spuMlaaModes } from "../public/rpcs3-runtime-session.mjs";
+import { parseSpuFaultAddresses, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish } from "./spu-capture-options.mjs";
 import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
 
 function parseArgs(argv) {
@@ -33,6 +35,7 @@ function parseArgs(argv) {
     prxAotIndex: "firmware-wasm-m64/index.json",
     ppuAot: "",
     spuAot: "",
+    spuMlaaMode: "",
     ppuInlineWrites: "",
     ppuLinkReserve: "",
     spursJobChainHle: "",
@@ -68,6 +71,10 @@ function parseArgs(argv) {
     timingOut: "",
     phaseOut: "",
     spuProfileOut: "",
+    spuFaultOut: "",
+    watchSpuFaultEas: "",
+    watchPpuDescriptorPublish: "",
+    descriptorWatchStartFlip: "",
     captureEvery: 0,
     fromFlip: 0,
     toFlip: Infinity,
@@ -96,6 +103,11 @@ function parseArgs(argv) {
     if (!["", "0", "1"].includes(opts[key])) throw new Error(`Expected --${key} 0 or 1`);
   }
   if (!["", "timer", "message", "queue", "raf"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+  if (opts.spuMlaaMode && !spuMlaaModes.has(opts.spuMlaaMode)) throw new Error("Invalid --spuMlaaMode");
+  opts.watchSpuFaultEas = parseSpuFaultAddresses(opts.watchSpuFaultEas || undefined, opts.spuFaultOut);
+  opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish || undefined, opts.spuFaultOut, opts.watchSpuFaultEas);
+  opts.descriptorWatchStartFlip = parseDescriptorWatchStartFlip(opts.descriptorWatchStartFlip || undefined, opts.watchSpuFaultEas);
+  if (opts.attach && opts.watchSpuFaultEas) throw new Error("Configure descriptor watches when starting playback");
   if (opts.presentationYield === "raf" && opts.captureEvery) throw new Error("Frame alignment requires a displayed canvas");
   if (opts.spuProfileOut && opts.telemetry !== "timing") throw new Error("Use timing telemetry with --spuProfileOut");
   if (!["", "1", "waits", "readback"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
@@ -258,7 +270,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  for (const output of [opts.summaryOut, opts.traceOut, opts.timingOut, opts.spuProfileOut]) {
+  for (const output of [opts.summaryOut, opts.traceOut, opts.timingOut, opts.spuProfileOut, opts.spuFaultOut]) {
     if (output) await mkdir(path.dirname(path.resolve(output)), { recursive: true });
   }
   const target = await discoverTarget(opts.cdpUrl, opts.origin);
@@ -358,6 +370,7 @@ async function main() {
     opts.surface = params.get("surface") ?? "display";
     opts.frameTiming = params.get("frameTiming") ?? "";
     opts.presentationYield = params.get("presentationYield") ?? "";
+    opts.spuMlaaMode = params.get("spuMlaaMode") ?? "";
     opts.captureEvery = params.has("capture") ? Number(params.get("captureEvery") ?? 1) : 0;
     if (!opts.fromFlip) opts.fromFlip = await cdp.evalJson("window.__rpcs3Playable.status().frames", false);
     for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "spuDecoder", "spuInterpFallback", "strictAot", "trace", "spursJobChainHle", "spursFirmwareAot"]) {
@@ -387,6 +400,11 @@ async function main() {
     if (opts[key]) query.set(key, opts[key]);
   }
   if (opts.presentationYield) query.set("presentationYield", opts.presentationYield);
+  if (opts.spuMlaaMode) query.set("spuMlaaMode", opts.spuMlaaMode);
+  if (opts.spuFaultOut) query.set("captureSpuFault", "1");
+  if (opts.watchSpuFaultEas) query.set("watchSpuFaultEas", opts.watchSpuFaultEas.join(","));
+  if (opts.watchPpuDescriptorPublish) query.set("watchPpuDescriptorPublish", opts.watchPpuDescriptorPublish.join(":"));
+  if (opts.descriptorWatchStartFlip) query.set("descriptorWatchStartFlip", opts.descriptorWatchStartFlip);
   if (opts.phaseOut) query.set("surfaceTiming", "1");
   if (opts.spuProfileOut) {
     query.set("spuProfileStartFlip", opts.fromFlip);
@@ -543,9 +561,16 @@ async function main() {
       console.error(`[ipad-cdp] No progress at flip ${st.frames} for ${seconds.toFixed(1)} seconds`);
       const snapshot = await cdp.evalJson(`(async () => {
         const report = await window.__rpcs3Playable.stallSnapshot();
-        return { threads: report?.threads, ppuLastPc: report?.ppuLastPc, detail: report?.detail };
+        return { threads: report?.threads, ppuLastPc: report?.ppuLastPc, detail: report?.detail,
+          descriptorTimeline: report?.descriptorTimeline?.slice(-128) };
       })()`, true, 5000).catch(error => ({ error: error.message }));
       stall = { flip: st.frames, seconds, ...snapshot };
+      if (opts.spuFaultOut && snapshot.descriptorTimeline?.length) {
+        const descriptorTimelinePath = opts.spuFaultOut + ".stall.json";
+        await writeFile(descriptorTimelinePath, JSON.stringify({ descriptorTimeline: snapshot.descriptorTimeline }) + "\n", { flag: "wx" });
+        stall.descriptorTimelinePath = descriptorTimelinePath;
+      }
+      delete stall.descriptorTimeline;
       break;
     }
     if (opts.snapshotDir && st.frames > 0) {
@@ -693,6 +718,36 @@ async function main() {
 
   let cadence = null;
   let emulation = null;
+  let spuFault;
+  if (opts.spuFaultOut && lastStatus?.state === "failed" && !cdp.closed && !sessionInterrupted) {
+    try {
+      const capture = await cdp.evalJson(`(() => {
+        const value = window.__rpcs3Playable.exportSpuFault?.();
+        if (!value) return null;
+        const encode = bytes => {
+          let bin = "";
+          for (let i = 0; i < bytes.length; i += 8192) bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+          return btoa(bin);
+        };
+        const { bytes, gprs, ...metadata } = value;
+        return { ...metadata, localStore: encode(bytes), registers: gprs && encode(gprs) };
+      })()`, false, 30_000);
+      if (capture) {
+        const { localStore, registers, descriptorLogs, descriptorTimeline, ...metadata } = capture;
+        const bytes = Buffer.from(localStore, "base64");
+        const gprs = registers && Buffer.from(registers, "base64");
+        if (bytes.length !== 0x40000 || gprs?.length !== 2048) throw new Error("Incomplete SPU fault capture");
+        await writeFile(opts.spuFaultOut, bytes, { flag: "wx" });
+        await writeFile(opts.spuFaultOut + ".gpr", gprs, { flag: "wx" });
+        if (descriptorTimeline?.length || descriptorLogs?.length) {
+          await writeFile(opts.spuFaultOut + ".json", JSON.stringify({ descriptorTimeline, descriptorLogs }) + "\n", { flag: "wx" });
+        }
+        spuFault = { ...metadata, path: opts.spuFaultOut };
+      }
+    } catch (err) {
+      diagnostics.push(err.message);
+    }
+  }
   let timings;
   let profileWindow;
   if (!cdp.closed && !sessionInterrupted) {
@@ -764,7 +819,14 @@ async function main() {
   }
   const staticOnly = opts.strictAot === "1" && opts.spuDecoder === "static" && opts.spuInterpFallback === "0";
   const zeroFallback = lastStatus?.ppuInstructions === 0 && lastStatus?.spuInstructions === 0 && lastStatus?.spuHot?.compiled === 0;
-  const completed = !sessionInterrupted && !stall && lastStatus?.state === "running" && emulation?.flips > 0 &&
+  const mlaaError = mlaaVerificationError(opts.spuMlaaMode, {
+    mlaaMode: lastStatus?.spuMlaaMode, mlaaVerified: lastStatus?.spuMlaaVerified,
+    mlaaVerifiedByStage: lastStatus?.spuMlaaVerifiedByStage, mlaaMismatches: lastStatus?.spuMlaaMismatches,
+    gpuMlaaSkippedReadbacks: lastStatus?.gpuMlaaSkippedReadbacks,
+    gpuMlaaSkippedUploads: lastStatus?.gpuMlaaSkippedUploads,
+  });
+  if (mlaaError) diagnostics.push(mlaaError);
+  const completed = !sessionInterrupted && !stall && !mlaaError && lastStatus?.state === "running" && emulation?.flips > 0 &&
     (!opts.recordOut || recordingDone) && (opts.toFlip === Infinity || emulation.reachedEnd) &&
     !lastStatus.workerErrorCount && (!staticOnly || zeroFallback) && (!opts.timingOut || timings?.length === emulation.flips + 1) &&
     (!opts.spuProfileOut || Boolean(profileWindow)) && (!opts.presentationYield || opts.presentationYield === lastStatus.presentationYield);
@@ -779,6 +841,8 @@ async function main() {
     spursFirmwareAot: opts.spursFirmwareAot === "1",
     spursJobChainHle: opts.spursJobChainHle !== "0",
     spuAot: opts.spuAot,
+    spuMlaaMode: opts.spuMlaaMode || "off",
+    spuFault,
     trace: opts.trace,
     diagnostics,
     failure: lastStatus?.state === "failed" ? await cdp.evalJson(`(${inspectPlayback})()`, false).catch(() => null) : null,
@@ -787,7 +851,8 @@ async function main() {
     surface: { mode: opts.surface, width: lastStatus?.surfaceWidth, height: lastStatus?.surfaceHeight },
     telemetry: opts.telemetry,
     frameTiming: opts.frameTiming, profileWindow, presentationYield: lastStatus?.presentationYield,
-    diagnostic: Boolean(opts.frameTiming || opts.spuProfileOut || opts.snapshotDir || opts.recordOut || opts.captureEvery || opts.livePad || opts.autoDrive || opts.telemetry === "profile"),
+    diagnostic: Boolean(opts.frameTiming || opts.spuProfileOut || opts.spuFaultOut || opts.spuMlaaMode.startsWith("verify") ||
+      opts.snapshotDir || opts.recordOut || opts.captureEvery || opts.livePad || opts.autoDrive || opts.telemetry === "profile"),
     videoPath: recordingDone ? opts.recordOut : null,
     lastStatus: lastStatus ? {
       state: lastStatus.state,
@@ -808,6 +873,14 @@ async function main() {
       spursTasksetHleCreations: lastStatus.spursTasksetHleCreations,
       spursHandlerHleEntries: lastStatus.spursHandlerHleEntries,
       spuAotDispatches: lastStatus.spuAotDispatches,
+      spuMlaaMode: lastStatus.spuMlaaMode,
+      spuMlaaVerified: lastStatus.spuMlaaVerified,
+      spuMlaaVerifiedByStage: lastStatus.spuMlaaVerifiedByStage,
+      spuMlaaMismatches: lastStatus.spuMlaaMismatches,
+      spuMlaaDispatches: lastStatus.spuMlaaDispatches,
+      gpuMlaaDispatches: lastStatus.gpuMlaaDispatches,
+      gpuMlaaSkippedReadbacks: lastStatus.gpuMlaaSkippedReadbacks,
+      gpuMlaaSkippedUploads: lastStatus.gpuMlaaSkippedUploads,
       spuInstructions: lastStatus.spuInstructions,
       frameMetrics: lastStatus.frameMetrics,
       spuHot: lastStatus.spuHot,

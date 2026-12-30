@@ -1,6 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchesSpuCallCapture, parsePpuDescriptorPublish, parsePpuObservers, parsePpuStoreHistory, parseSpuCallReturnFilters, parseSpuPutTransition } from "./spu-capture-options.mjs";
+import { matchesSpuCallCapture, parsePpuDescriptorPublish, parsePpuObservers, parsePpuStoreHistory, parseSpuCallReturnFilters, parseSpuFaultAddresses, parseSpuPutTransition, parseSpuTransferTarget } from "./spu-capture-options.mjs";
+
+test("fault history uses bounded, unique word addresses on an enabled capture", () => {
+  assert.equal(parseSpuFaultAddresses(undefined, false), undefined);
+  assert.deepEqual(parseSpuFaultAddresses("4,0xfffffffc", true), [4, 0xfffffffc]);
+  assert.throws(() => parseSpuFaultAddresses("4", false));
+  for (const value of ["", "4,0", "4,4", "4,-4", "0x100000000", "2", "4,8,12,16,20,24,28,32,36"]) {
+    assert.throws(() => parseSpuFaultAddresses(value, true));
+  }
+});
+
+test("GET and PUT capture selectors preserve zero and distinguish an omitted word", () => {
+  assert.deepEqual(parseSpuTransferTarget("0"), { pc: 0, word: undefined });
+  assert.deepEqual(parseSpuTransferTarget("0x3fffc:0"), { pc: 0x3fffc, word: 0 });
+  assert.deepEqual(parseSpuTransferTarget("4:0xffffffff"), { pc: 4, word: 0xffffffff });
+  for (const value of ["", "1", "4:", "-4", "0x40000", "4:-1", "4:0x100000000", "4:1:0"]) {
+    assert.throws(() => parseSpuTransferTarget(value), /aligned PC/);
+  }
+});
 
 test("PPU observers require an instrumented EBOOT and exact instruction addresses", () => {
   assert.deepEqual(parsePpuObservers(undefined, false), []);

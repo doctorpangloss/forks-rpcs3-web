@@ -1,5 +1,29 @@
 import { supportsSuspending } from "./rpcs3-suspending.mjs";
 
+// Numeric modes must match spu_web_mlaa_mode. Keep the same selection and
+// verification rules in the live player, headful Chrome and desktop Dawn.
+export const spuMlaaModes = new Map([
+  ["off", 0], ["verify", 1], ["hle", 2], ["edges", 3], ["runs", 4],
+  ["compact", 5], ["verify-compact", 6], ["verify-transpose", 7],
+  ["transpose", 8], ["hle-no-transpose", 9],
+]);
+
+export function mlaaVerificationError(requested, stats) {
+  if (stats?.gpuMlaaSkippedReadbacks || stats?.gpuMlaaSkippedUploads) {
+    return "Unverified GPU MLAA bypassed a guest framebuffer transfer";
+  }
+  if (stats?.mlaaMismatches) return `MLAA output differed on ${stats.mlaaMismatches} calls`;
+  if (!requested) return;
+  if (!spuMlaaModes.has(requested) || requested !== stats?.mlaaMode) {
+    return `Requested SPU MLAA mode ${requested}, got ${stats?.mlaaMode ?? "no telemetry"}`;
+  }
+  if (requested.startsWith("verify")) {
+    const stage = requested.split("-")[1];
+    const verified = stage ? stats.mlaaVerifiedByStage?.[stage] : stats.mlaaVerified;
+    if (!(verified > 0)) return `No SPU MLAA comparisons completed in ${requested} mode`;
+  }
+}
+
 // The executable and the relocatable firmware are compiled independently.
 // They share the runtime's semantics version and memory layout. Inlining and
 // region formation are local to each build, including the inline store ABI.
@@ -85,6 +109,9 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
   }
   if (options.suspending === undefined) options.suspending = options.directRenderer && await supportsSuspending();
   if (options.suspending && !await supportsSuspending()) throw new Error("this core requires JSPI");
+  if (options.spuMlaaMode !== undefined && !spuMlaaModes.has(options.spuMlaaMode)) {
+    throw new Error(`Unknown SPU MLAA mode ${options.spuMlaaMode}`);
+  }
   const lbp2 = titleSerial === "BCUS98372" || /(?:^|\/)(?:BCUS98372|LittleBigPlanet\s*2|lbp2)/i.test(target ?? "");
   if (lbp2 && options.strictAot && options.suspending && options.directRenderer) {
     options.directSubmitDraws ??= 512;

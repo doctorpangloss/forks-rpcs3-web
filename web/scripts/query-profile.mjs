@@ -22,7 +22,7 @@
 //   node web/scripts/query-profile.mjs report.json --replay-options
 //   node web/scripts/query-profile.mjs report.json --debug-words --gameplay-start-flip 4601 --top 3
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
-//   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --top 5
+//   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --descriptor-field-offset 0x98 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs native-flips.json --replay-window --gameplay-start-flip 4601 --gameplay-end-flip 10600
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
@@ -36,6 +36,7 @@
 //   Add --flip-report report.json to align watched writes with measured RSX flip intervals.
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call
+//   node web/scripts/query-profile.mjs fault.ls --spu-snapshot --ls-range 0x200:0x240 --registers 0,1,3
 import fs from "node:fs";
 import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
@@ -77,6 +78,13 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--category") opts.category = argv[++i];
     else if (a === "--descriptor-timeline") opts.descriptorTimeline = true;
+    else if (a === "--descriptor-field-offset") {
+      const offset = Number(argv[++i]);
+      if (!Number.isInteger(offset) || offset < 0 || offset > 0x3ffc || (offset & 3)) {
+        throw new Error("--descriptor-field-offset requires an aligned word offset in a 16 KiB DMA transfer");
+      }
+      opts.descriptorFieldOffset = offset;
+    }
     else if (a === "--descriptor-get-pc") {
       const value = argv[++i];
       opts.descriptorGetPc = value === undefined ? NaN : Number(value);
@@ -146,9 +154,15 @@ function parseArgs(argv) {
     else if (a === "--watch-writers") opts.watchWriters = true;
     else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
     else if (a === "--spu-call") opts.spuCall = true;
+    else if (a === "--spu-snapshot") opts.spuSnapshot = true;
+    else if (a === "--ls-range") opts.lsRange = argv[++i];
+    else if (a === "--registers") opts.registers = argv[++i];
     else if (a === "--combine-workers") opts.combineWorkers = opts.allWorkers = true;
     else if (a === "--json") opts.json = true;
     else if (!a.startsWith("--")) opts.files.push(a);
+  }
+  if (opts.descriptorFieldOffset !== undefined && opts.descriptorGetPc === undefined) {
+    throw new Error("--descriptor-field-offset requires --descriptor-get-pc");
   }
   return opts;
 }
@@ -492,14 +506,16 @@ function summarizeReportJson(data, opts) {
   const ok = data.acceptance?.completed ?? result.ok ?? (data.completed === true && !data.failures?.length);
   const progress = result.events?.findLast(event => event.type === "runtime-progress") ?? result.lastProgress;
   if (opts.threadSnapshot) {
-    const snapshot = result.events?.findLast(event => event.type === "runtime-progress" && event.threads) ?? result;
+    const snapshot = result.events?.findLast(event => event.threads &&
+      (event.type === "runtime-stall-snapshot" || event.type === "runtime-progress")) ??
+      (result.stall?.threads ? result.stall : result);
     const filter = opts.search ? new RegExp(opts.search, "i") : /^(LV2|RSX|PPU|SPU) /;
     const matches = (snapshot.threads ?? "").split(/\r?\n/).filter(line => filter.test(line));
     const selected = matches.slice(0, Math.max(0, Math.min(opts.top, 8)));
     const lineLimit = Math.floor(1500 / Math.max(1, selected.length));
     return {
       type: "rpcs3-thread-snapshot",
-      flip: snapshot.workingSet?.flipCounter ?? snapshot.emuFlipId,
+      flip: snapshot.workingSet?.flipCounter ?? snapshot.emuFlipId ?? snapshot.flip,
       matchingThreads: matches.length,
       threads: selected.map(line => line.slice(0, lineLimit)),
     };
@@ -913,6 +929,34 @@ if (!opts.files.length) {
 }
 
 const targetFile = path.resolve(opts.files[0]);
+if (opts.spuSnapshot) {
+  const ls = fs.readFileSync(targetFile);
+  const gprs = fs.readFileSync(targetFile + ".gpr");
+  if (ls.length !== 0x40000 || gprs.length !== 128 * 16) throw new Error("Expected a single SPU local store and register file");
+  const hex = value => value.toString(16).padStart(8, "0");
+  const registers = {};
+  for (const value of (opts.registers ?? "0,1,3,4,5,6").split(",")) {
+    const index = Number(value);
+    if (!value.trim() || !Number.isInteger(index) || index < 0 || index >= 128) throw new Error("Expected SPU register indices 0 to 127");
+    registers["r" + index] = hex(gprs.readUInt32LE(index * 16 + 12));
+  }
+  const lines = {};
+  if (opts.lsRange) {
+    const fields = opts.lsRange.split(":");
+    const [begin, end] = fields.map(Number);
+    if (fields.length !== 2 || fields.some(v => !v.trim() || !Number.isInteger(Number(v)) || Number(v) % 4) ||
+        begin < 0 || end > ls.length || end <= begin || end - begin > 256) {
+      throw new Error("Expected an aligned --ls-range BEGIN:END of at most 256 bytes");
+    }
+    for (let start = begin; start < end; start += 16) {
+      const words = [];
+      for (let i = start; i < Math.min(start + 16, end); i += 4) words.push(hex(ls.readUInt32BE(i)));
+      lines[hex(start)] = words.join(" ");
+    }
+  }
+  console.log(JSON.stringify({ registers, lines }, null, 2));
+  process.exit(0);
+}
 if (opts.spuCall) {
   const lsSize = 0x40000;
   const gprSize = 128 * 16;

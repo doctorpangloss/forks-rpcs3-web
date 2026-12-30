@@ -9,6 +9,23 @@ const event = (seq, kind, word, fingerprint, ea = slot) => ({
   seq, kind, word, fingerprint, ea, pc: kind === "get" ? consumerPc : 0,
 });
 
+test("filters the same GET by field while keeping prior writes from other transfers", () => {
+  const events = [
+    event(1, "publish", 1),
+    { ...event(2, "put", 2), transferEa: slot - 12 },
+    { ...event(3, "get", 1), transferEa: slot - 0x18 },
+    { ...event(4, "get", 2), transferEa: slot - 0x98 },
+    { ...event(5, "get", 2), offset: 0x98 },
+    event(6, "get", 1),
+    { ...event(7, "get", 1), offset: 0 },
+  ];
+  const read = descriptorFieldOffset => pairDescriptorReads(events, { ...options, descriptorFieldOffset }, v => v);
+  assert.equal(read(0x98).matches, 2);
+  assert.equal(read(0x98).observations.overwrittenWord, 2);
+  assert.equal(read(0).matches, 1);
+  assert.equal(read(undefined).matches, 5);
+});
+
 test("keeps the first overwritten descriptor when later reads fill the output window", () => {
   const events = [
     event(1, "put", 0x3f800000, "tile"),

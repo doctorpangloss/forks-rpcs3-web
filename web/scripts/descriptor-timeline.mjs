@@ -47,6 +47,10 @@ export function pairDescriptorReads(events, opts, format, inWindow = () => true)
     if (kind === "put") slot.put = event;
     if (kind === "publish" || kind === "put") slot.write = event;
     if (kind !== "get" || pc !== opts.descriptorGetPc || !inWindow(event)) continue;
+    // The same instruction may read adjacent records at different alignments.
+    // Filter the consumer only. Preserve all earlier writes to this address.
+    const offset = event.offset ?? (Number.isInteger(event.transferEa) ? event.ea - event.transferEa : undefined);
+    if (opts.descriptorFieldOffset !== undefined && offset !== opts.descriptorFieldOffset) continue;
     const observed = format(event);
     if (filter && !filter.test(JSON.stringify(observed))) continue;
     const { publication, put, write, publications } = slot;
@@ -59,7 +63,6 @@ export function pairDescriptorReads(events, opts, format, inWindow = () => true)
       write?.kind === "put" && event.word === write.word ? "overwrittenWord" : "otherWord";
     observations[observation]++;
     let localStoreAddress;
-    const offset = event.offset ?? (Number.isInteger(event.transferEa) ? event.ea - event.transferEa : undefined);
     if (Number.isInteger(event.lsa) && Number.isInteger(offset) && offset >= 0) {
       localStoreAddress = `0x${((event.lsa + offset) & 0x3ffff).toString(16)}`;
       const field = localStoreFields.get(localStoreAddress) ?? { publishedWord: 0, overwrittenWord: 0, otherWord: 0, noPublication: 0 };

@@ -36,6 +36,7 @@ let scratch;
 let suspending = false;
 let lastPadState;
 let worker;
+let spuFault;
 let stopped = false;
 let frameCount = 0;
 let presentedFrames = 0;
@@ -275,7 +276,14 @@ function updateStatus(frame) {
     spursHandlerHleEntries: frame.spursHandlerHleEntries,
     spuAotDispatches: frame.spuAotTable?.dispatches,
     spuAotPrograms: frame.spuAotTable?.programs,
+    spuMlaaMode: frame.spuAotTable?.mlaaMode,
+    spuMlaaVerified: frame.spuAotTable?.mlaaVerified,
+    spuMlaaVerifiedByStage: frame.spuAotTable?.mlaaVerifiedByStage,
+    spuMlaaMismatches: frame.spuAotTable?.mlaaMismatches,
     spuMlaaDispatches: frame.spuAotTable?.mlaaDispatches,
+    gpuMlaaDispatches: frame.spuAotTable?.gpuMlaaDispatches,
+    gpuMlaaSkippedReadbacks: frame.spuAotTable?.gpuMlaaSkippedReadbacks,
+    gpuMlaaSkippedUploads: frame.spuAotTable?.gpuMlaaSkippedUploads,
     // What the backend did with the draws it was given: a draw it skipped or could not translate is
     // geometry that is simply absent from the frame
     backend: frame.directStats,
@@ -400,6 +408,7 @@ async function start() {
     scratch.height = canvas.height;
   }
   workerErrors.length = 0;
+  spuFault = undefined;
   worker = new Worker("./runtime-smoke-worker.mjs", { type: "module" });
   worker.addEventListener("message", (event) => {
     if (stopped || currentStatus.state === "failed") return;
@@ -446,11 +455,16 @@ async function start() {
         surfaceSamples.push({ flipId: frame + 1, submit: origin - pageEpochMs + submitMs,
           done: origin - pageEpochMs + doneMs, waitMs });
       }
-      fpsMeter.onGpuDone(event.data.doneMs ?? performance.now(), event.data.submitMs);
+      const arrivalTs = performance.now();
+      fpsMeter.onGpuDone(event.data.doneMs ?? arrivalTs, event.data.submitMs, arrivalTs);
       return;
     }
     const failure = playbackFailure(event.data);
     if (failure) {
+      if (!spuFault && event.data.spuDmaCapture && search.has("captureSpuFault")) {
+        spuFault = { ...event.data.spuDmaCapture, recent: event.data.logs?.filter(line => line.includes("SPU recent DMA:")),
+          descriptorLogs: event.data.descriptorLogs, descriptorTimeline: event.data.descriptorTimeline };
+      }
       if (failure.runtimeLog) console.error(`[rpcs3 runtime stopped]\n${failure.runtimeLog}`);
       currentStatus = { ...currentStatus, runtimeLog: failure.runtimeLog };
       fail(failure.detail);
@@ -497,6 +511,11 @@ async function start() {
     spuAotRegions: search.get("spuAotRegions") !== "0",
     spuWgsl: search.get("spuWgsl") === "1",
     spuMlaaMode: options.spuMlaaMode,
+    captureSpuFault: search.has("captureSpuFault"),
+    watchSpuFaultEas: search.get("watchSpuFaultEas")?.split(",").map(Number),
+    watchPpuDescriptorPublish: search.get("watchPpuDescriptorPublish")?.split(":").map(Number),
+    compiledPublish: search.has("watchPpuDescriptorPublish"),
+    descriptorWatchStartFlip: Number(search.get("descriptorWatchStartFlip")),
     directSubmitDraws: options.directSubmitDraws,
     accurateSpuDma: options.accurateSpuDma,
     spuWgslMinPrefix: search.has("spuWgslMinPrefix") ? Number(search.get("spuWgslMinPrefix")) : undefined,
@@ -644,6 +663,7 @@ window.__rpcs3Playable = {
   setPad: (state) => worker?.postMessage({ type: "pad", state }),
   setClockScale: (percent) => worker?.postMessage({ type: "set-clock-scale", percent }),
   exportInputTrace,
+  exportSpuFault: () => spuFault,
   exportSpuProfile: async () => worker ? (await requestRuntime(worker, { type: "spu-dispatch-profile" }, "spu-dispatch-profile")).report : undefined,
   exportSpuChainEdges: () => worker ? requestRuntime(worker, { type: "spu-chain-edges" }, "spu-chain-edges") : Promise.resolve(undefined),
   exportSpuMisses: () => worker ? requestRuntime(worker, { type: "spu-misses" }, "spu-misses") : Promise.resolve(undefined),

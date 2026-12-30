@@ -89,6 +89,17 @@ test("coalesced notifications and GPU completion latency are tracked separately"
   assert.match(formatHudStatus("running", snap, 500), /60\.0 FPS · submit\/rAF 30\.0 Hz/);
 });
 
+test("GPU completions expire on the page clock when the worker freezes", () => {
+  const meter = createFpsMeter();
+  meter.onGpuDone(100, 80, 90100);
+  meter.onGpuDone(140, 115, 90143);
+  assert.equal(meter.snapshot(90150).gpuFps, 25);
+  assert.equal(meter.snapshot(91143).gpuFps, 0);
+  assert.equal(meter.snapshot(134000).gpuFps, 0);
+  meter.reset();
+  assert.equal(meter.snapshot(90300).gpuFps, 0);
+});
+
 test("guest rate weights the full flip count when a worker batches status messages", () => {
   const meter = createFpsMeter();
   meter.onGuestFlip(1, 0);

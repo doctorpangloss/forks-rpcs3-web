@@ -1,5 +1,6 @@
 import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
 import { writeReplayReport } from "./replay-report.mjs";
+import { mlaaVerificationError } from "../public/rpcs3-runtime-session.mjs";
 // Hardware (physical-adapter) acceptance runner. Drives the same page API
 // (`__rpcs3Runtime.run`) as the Playwright lanes and the hosted-origin iPad
 // runner, from a persistent Chrome profile whose origin-private storage holds
@@ -86,7 +87,7 @@ import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
 import { matchesSpuCallCapture, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
-  parseSpuCallReturnFilters, parseSpuPutTransition } from "./spu-capture-options.mjs";
+  parseSpuCallReturnFilters, parseSpuFaultAddresses, parseSpuPutTransition } from "./spu-capture-options.mjs";
 
 // Local AOT fixtures are fetched from the web server, even when supplied as
 // origin-relative URLs. Other absolute paths refer to the emulator filesystem.
@@ -213,19 +214,14 @@ if (watchSpuDmaAddress !== undefined &&
     (!Number.isInteger(watchSpuDmaAddress) || watchSpuDmaAddress <= 0 || watchSpuDmaAddress > 0xfffffffc || watchSpuDmaAddress % 4)) {
   throw new Error("RPCS3_WATCH_SPU_DMA_EA requires an aligned guest address");
 }
-const watchSpuFaultEas = env.RPCS3_WATCH_SPU_FAULT_EA?.split(",").map(Number) ?? [];
 const captureDescriptorHistory = env.RPCS3_CAPTURE_DESCRIPTOR_HISTORY === "1";
 const descriptorTrace = captureSpuFault || captureDescriptorHistory;
+const captureSpuPutTransition = parseSpuPutTransition(env.RPCS3_CAPTURE_SPU_PUT_TRANSITION);
+const watchSpuFaultEas = parseSpuFaultAddresses(env.RPCS3_WATCH_SPU_FAULT_EA, descriptorTrace || captureSpuPutTransition) ?? [];
 const watchPpuDescriptorPublish = parsePpuDescriptorPublish(env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH, descriptorTrace, watchSpuFaultEas);
 const descriptorWatchStartFlip = parseDescriptorWatchStartFlip(env.RPCS3_DESCRIPTOR_WATCH_START_FLIP, watchSpuFaultEas);
-const captureSpuPutTransition = parseSpuPutTransition(env.RPCS3_CAPTURE_SPU_PUT_TRANSITION);
 if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length || captureSpuPutPc !== undefined)) {
   throw new Error("RPCS3_CAPTURE_SPU_PUT_TRANSITION requires a capture path and watched addresses. Specify its PC as BEFORE:AFTER:PC");
-}
-if (watchSpuFaultEas.length && ((!descriptorTrace && !captureSpuPutTransition) || watchSpuFaultEas.length > 8 ||
-  watchSpuFaultEas.some(ea => !Number.isInteger(ea) || ea <= 0 || ea > 0xfffffffc || ea % 4) ||
-  new Set(watchSpuFaultEas).size !== watchSpuFaultEas.length)) {
-  throw new Error("RPCS3_WATCH_SPU_FAULT_EA requires descriptor history, fault or PUT transition capture, and up to eight distinct aligned guest addresses");
 }
 if (spuDmaCapturePath && !captureSpuLive && !captureSpuLsWrite && !captureSpuFault && !captureSpuEventWait && !captureSpuPutTransition &&
   (!env.RPCS3_WATCH_SPU_LS || !env.RPCS3_CAPTURE_SPU_DMA_OPCODE)) {
@@ -274,8 +270,7 @@ const runOptions = {
   autoRecomp: env.RPCS3_AUTO_RECOMP === undefined ? undefined : env.RPCS3_AUTO_RECOMP === "1",
   spuAotBundle: process.env.RPCS3_SPU_AOT_BUNDLE || undefined,
   spuWgsl: env.RPCS3_SPU_WGSL === "1",
-  spuMlaaMode: env.RPCS3_SPU_MLAA_MODE || "hle",
-  gpuMlaa: true,
+  spuMlaaMode: env.RPCS3_SPU_MLAA_MODE || undefined,
   spursJobChainHle: env.RPCS3_SPURS_JOB_CHAIN_HLE === "0" ? false : undefined,
   // Opt-in until its job-completion signalling is fixed: with it on, cold
   // LBP2 loses an SPU job wakeup (stall ~flip 4697 / bogus DMA ~flip 3511).
@@ -761,6 +756,9 @@ try {
     captureErrors.push(`No watched SPU DMA PUT captured at PC 0x${captureSpuPutPc.toString(16)}`);
   }
   if (mlaaVerifyBundle && !mlaaVerification) captureErrors.push("No live WebGPU MLAA comparison completed");
+  if (mlaaVerification?.rgbMismatches) captureErrors.push("WebGPU MLAA output differs from the guest framebuffer");
+  const mlaaError = mlaaVerificationError(env.RPCS3_SPU_MLAA_MODE, (result.frames?.at(-1) ?? result).spuAotTable);
+  if (mlaaError) captureErrors.push(mlaaError);
   for (const error of captureErrors) console.error(error);
   await finishCpuProfile();
   await stopTrace();
