@@ -3126,7 +3126,13 @@ void thread_base::initialize(void (*error_cb)())
 		if (const auto cpu = cpu_thread::get_current())
 		{
 			const auto state = +cpu->state;
+#ifdef RPCS3_WEB
+			// temporary_unlock() leaves wait and memory set after releasing
+			// the VM slot. Only an owned slot can require an acknowledgement.
+			return web_wait::needs_vm_poll(!!(state & cpu_flag::wait), !!(state & cpu_flag::memory), cpu, vm::g_tls_locked);
+#else
 			return (state & cpu_flag::memory) || !(state & cpu_flag::wait);
+#endif
 		}
 		return false;
 	});
