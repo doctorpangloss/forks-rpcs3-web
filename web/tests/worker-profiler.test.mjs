@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
-import { windowed, selfTime, workSampleCount, activeWorkSampleCount, classifyWorkerProfile } from "../scripts/worker-profiler.mjs";
+import { windowed, selfTime, workSampleCount, activeWorkSampleCount, classifyWorkerProfile, callersOf } from "../scripts/worker-profiler.mjs";
 import { frameCount } from "../public/rpcs3-runtime-session.mjs";
 
 const profile = (endTime = 1000) => ({
@@ -346,5 +346,20 @@ describe("benchmark accounting", () => {
     expect(activeWorkSampleCount(spinProfile)).toBe(1);
     expect(classifyWorkerProfile(spinProfile)).toBe("RSX");
     expect(selfTime(spinProfile, 10, { excludeSpinWaits: true }).map((r) => r.name)).toEqual(["WebGPUDirectGSRender::do_local_task"]);
+  });
+  it("does not bill a parked reservation waiter to the guest program behind it", () => {
+    const guest = "__spu-0x00cc8-firmware";
+    const sampled = {
+      nodes: [
+        { id: 1, callFrame: { functionName: guest }, children: [2, 3, 4, 5, 6] },
+        ...["utils::wasm_wait::wait_bounded", "atomic_wait_engine::wait", "(idle)", "(program)",
+          "utils::wasm_wait::notify_all"].map((functionName, i) => ({ id: i + 2, callFrame: { functionName } })),
+      ],
+      samples: [1, 2, 3, 4, 5, 6],
+    };
+    const callers = activity => callersOf(sampled, /./, 8, { activity, samples: sampled.samples, includeSample: true });
+    expect(callers("active").map(row => row.caller).sort()).toEqual([guest, "utils::wasm_wait::notify_all <- " + guest]);
+    expect(callers("spin_wait")).toHaveLength(2);
+    expect(callers()).toHaveLength(6);
   });
 });

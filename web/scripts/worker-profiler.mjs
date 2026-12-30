@@ -12,6 +12,7 @@ const SPIN_WAIT_PATTERNS = [
   "spin_on_cacheline_once",
   "lv2_obj::sleep",
   "atomic_wait_engine::wait",
+  "utils::wasm_wait::wait",
   "thread_ctrl::wait",
   "emscripten_get_now",
   "steady_clock::now",
@@ -276,7 +277,7 @@ export function createWorkerProfiler(session, samplingIntervalUs) {
 // every node whose function is `name` and reports the callers by the samples they account for.
 export function callersOf(profile, name, limit = 8, {
   depth = 1, lastSeconds = 0, trailingSeconds = 0, startTimeUs, endTimeUs, samples,
-  includeSample = false,
+  includeSample = false, activity,
 } = {}) {
   const byId = new Map(profile.nodes.map((node) => [node.id, node]));
   const parents = new Map();
@@ -288,6 +289,9 @@ export function callersOf(profile, name, limit = 8, {
   for (const id of samples ?? windowed(profile, lastSeconds, trailingSeconds, startTimeUs, endTimeUs)) {
     const sampledName = byId.get(id)?.callFrame.functionName;
     if (name instanceof RegExp ? !name.test(sampledName ?? "") : sampledName !== name) continue;
+    if (activity === "active" && (IDLE_FRAMES.includes(sampledName) || UNKNOWN_FRAMES.includes(sampledName)
+      || isSpinWaitFunction(sampledName))) continue;
+    if (activity === "spin_wait" && !isSpinWaitFunction(sampledName)) continue;
     // Every wasm call into a JS import goes through a trampoline frame; the code that wanted the
     // import is above it. A thin wrapper is not an answer either, so `depth` frames are reported.
     const chain = [];

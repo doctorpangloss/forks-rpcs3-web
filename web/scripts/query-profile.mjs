@@ -6,6 +6,7 @@
 //   node web/scripts/query-profile.mjs <path/to/run.cpuprofile | report.json | trace.json>
 //   node web/scripts/query-profile.mjs run.cpuprofile --category hle --top 20
 //   node web/scripts/query-profile.mjs run.cpuprofile --callers rpcs3_spu_run_chain --depth 10 --spu-catalog spu-program-catalog.json
+//   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --callers-regex . --depth 16 --spu-catalog spu-program-catalog.json --category spin_wait
 //   node web/scripts/query-profile.mjs run.cpuprofile --callers-regex '^spu_web_copy_dma' --all-workers
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --window-sec 30 --top 5
 //   --trailing-sec removes time from the end of that window, such as shutdown.
@@ -729,6 +730,9 @@ function analyzeCpuProfile(profile, label, opts, targetInfo) {
       depth: opts.depth,
       samples,
       includeSample: Boolean(opts.spuCatalog),
+      // Match the denominator used for program shares. A worker sleeping
+      // in the SPURS system service does not charge CPU time to its caller.
+      activity: opts.category === "spin_wait" ? "spin_wait" : opts.spuCatalog ? "active" : undefined,
     });
   }
   return result;
