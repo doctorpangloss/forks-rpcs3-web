@@ -1,5 +1,20 @@
 import { expect, it } from "vitest";
-import { processCpuBetween, measureWindow, hostPressureBetween, mlaaWindow, replayTiming } from "../scripts/performance-metrics.mjs";
+import { processCpuBetween, measureWindow, hostPressureBetween, mlaaWindow, presentationGaps, replayTiming } from "../scripts/performance-metrics.mjs";
+
+it("links gaps to the adjacent samples and preserves coalescing, duplicate and reset boundaries", () => {
+  const frame = (emuFlipId, hostTimeMs, draws, padScheduleApplied) =>
+    ({ emuFlipId, hostTimeMs, directStats: { draws }, padScheduleApplied });
+  const frames = [frame(1, 0, 3, 1), frame(2, 1200, 5, 2), frame(3, 1250, 12, 2),
+    frame(3, 1260, 12, 2), frame(6, 1420, 2, 3), frame(7, 2500, 4, 4)];
+  const result = presentationGaps({ frames }, 3, 6, 2);
+  expect(result).toMatchObject([
+    { flip: 6, flips: 3, ms: 170, inputs: 1, draws: undefined },
+    { flip: 3, flips: 1, ms: 50, inputs: 0, draws: 7 },
+  ]);
+  expect(result[0]).not.toHaveProperty("pressure");
+  expect(presentationGaps({ frames }, 3, 6, 1)).toEqual(result.slice(0, 1));
+  expect(presentationGaps({ frames }, 4, 5, 1)).toEqual([]);
+});
 
 it("keeps grouped callback gaps separate from actual flip timing, including the opening sample", () => {
   const samples = [1000, 1016, 1032, 1140].map((hostTimeMs, i) => ({ emuFlipId: 830 + i, hostTimeMs }));

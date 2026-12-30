@@ -110,6 +110,37 @@ export function hostPressureBetween(samples, startMs, endMs) {
   return { someStallPercent: coveredMs ? 100 * stalledMs / coveredMs : null, coveredMs };
 }
 
+// Same observation boundary as replayTiming's presented-frame records.
+// Keep coalesced notifications explicitly multi-flip. They locate a hole
+// in observation, but can't establish the duration of any single flip.
+export function presentationGaps(report, from, to, top) {
+  let previous;
+  const gaps = [];
+  for (const frame of report.frames) {
+    const id = frame.emuFlipId;
+    if (!Number.isSafeInteger(id) || !Number.isFinite(frame.hostTimeMs) ||
+        id < from - 1 || id > to || (previous && id <= previous.emuFlipId)) continue;
+    if (previous && frame.hostTimeMs > previous.hostTimeMs) {
+      gaps.push({ previous, frame, ms: frame.hostTimeMs - previous.hostTimeMs });
+    }
+    previous = frame;
+  }
+  return gaps.sort((a, b) => b.ms - a.ms).slice(0, top).map(({ previous, frame, ms }) => {
+    const begin = previous.hostTimeMs, end = frame.hostTimeMs;
+    const delta = (a, b) => Number.isFinite(a) && Number.isFinite(b) && b >= a ? b - a : undefined;
+    const counters = {};
+    for (const name of ["draws", "clears", "programs", "pipelines", "textureUploads", "ringUploadBytes", "streamUploadBytes"]) {
+      counters[name] = delta(previous.directStats?.[name], frame.directStats?.[name]);
+    }
+    const pressure = hostPressureBetween(report.hostSamples ?? [], begin, end);
+    return { flip: frame.emuFlipId, flips: frame.emuFlipId - previous.emuFlipId, ms, end,
+      inputs: delta(previous.padScheduleApplied, frame.padScheduleApplied),
+      ...counters,
+      ...(pressure.coveredMs && { pressure }),
+      ...(report.processSamples?.length && { processCpuMs: processCpuBetween(report.processSamples, begin, end) }) };
+  });
+}
+
 export function measureWindow(report, from, to) {
   const samples = report.frames.filter((frame) => frame.emuFlipId >= from && frame.emuFlipId <= to);
   if (samples.length < 2) throw new Error("insufficient frame observations for requested window");

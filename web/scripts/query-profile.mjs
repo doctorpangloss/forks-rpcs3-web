@@ -26,6 +26,7 @@
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
 //   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --descriptor-field-offset 0x98 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
+//   node web/scripts/query-profile.mjs report.json --frame-gaps --gameplay-start-flip 3001 --top 5
 //   node web/scripts/query-profile.mjs native-flips.json --replay-window --gameplay-start-flip 4601 --gameplay-end-flip 10600
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
 //   node web/scripts/query-profile.mjs link-report.json --importer 'EBOOT' --link-policy guest-aot --top 8
@@ -53,7 +54,7 @@ import { summarizeDmaSites } from "./dma-sites.mjs";
 import { summarizeSpuWaitSamples } from "./spu-wait-samples.mjs";
 import { mfcOrder } from "./mfc-order.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
-import { mlaaWindow, percentile, replayTiming } from "./performance-metrics.mjs";
+import { mlaaWindow, percentile, presentationGaps, replayTiming } from "./performance-metrics.mjs";
 import { semaphoreStalls, summarizeRsxTimings } from "./rsx-frame-budget.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -164,6 +165,7 @@ function parseArgs(argv) {
     else if (a === "--debug-words") opts.debugWords = true;
     else if (a === "--replay-options") opts.replayOptions = true;
     else if (a === "--replay-window") opts.replayWindow = true;
+    else if (a === "--frame-gaps") opts.frameGaps = true;
     else if (a === "--rsx-budget") opts.rsxBudget = true;
     else if (a === "--watch-writers") opts.watchWriters = true;
     else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
@@ -339,6 +341,11 @@ function summarizeReportJson(data, opts) {
       unavailable: unavailable.length,
       unavailableWords: unavailable.slice(0, opts.top),
     };
+  }
+  if (opts.frameGaps) {
+    if (!frames.length) throw new Error("--frame-gaps requires captured presentation records");
+    return presentationGaps({ frames, hostSamples: data.hostSamples, processSamples: data.processSamples },
+      opts.gameplayStartFlip, opts.gameplayEndFlip, opts.top);
   }
   if (opts.debugWords) {
     return frames.filter(({ emuFlipId, debugWords }) => debugWords && Object.keys(debugWords).length &&
