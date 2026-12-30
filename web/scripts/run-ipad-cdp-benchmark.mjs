@@ -24,6 +24,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { mlaaVerificationError, spuMlaaModes } from "../public/rpcs3-runtime-session.mjs";
 import { parseSpuFaultAddresses, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish } from "./spu-capture-options.mjs";
+import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
 import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
 
 function parseArgs(argv) {
@@ -73,6 +74,8 @@ function parseArgs(argv) {
     spuProfileOut: "",
     spuFaultOut: "",
     watchSpuFaultEas: "",
+    watchSpuAtomics: "",
+    watchPpuLoad: "",
     watchPpuDescriptorPublish: "",
     descriptorWatchStartFlip: "",
     captureEvery: 0,
@@ -107,7 +110,10 @@ function parseArgs(argv) {
   opts.watchSpuFaultEas = parseSpuFaultAddresses(opts.watchSpuFaultEas || undefined, opts.spuFaultOut);
   opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish || undefined, opts.spuFaultOut, opts.watchSpuFaultEas);
   opts.descriptorWatchStartFlip = parseDescriptorWatchStartFlip(opts.descriptorWatchStartFlip || undefined, opts.watchSpuFaultEas);
-  if (opts.attach && opts.watchSpuFaultEas) throw new Error("Configure descriptor watches when starting playback");
+  opts.watchSpuAtomics = parseSpuAtomicPcs(opts.watchSpuAtomics);
+  opts.watchPpuLoad = parsePpuLoadSample(opts.watchPpuLoad, opts.watchSpuAtomics);
+  if (opts.watchSpuAtomics && !opts.spuFaultOut) throw new Error("Use --spuFaultOut to save reservation history");
+  if (opts.attach && (opts.watchSpuFaultEas || opts.watchSpuAtomics)) throw new Error("Configure watches when starting playback");
   if (opts.presentationYield === "raf" && opts.captureEvery) throw new Error("Frame alignment requires a displayed canvas");
   if (opts.spuProfileOut && opts.telemetry !== "timing") throw new Error("Use timing telemetry with --spuProfileOut");
   if (!["", "1", "waits", "readback"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
@@ -403,6 +409,8 @@ async function main() {
   if (opts.spuMlaaMode) query.set("spuMlaaMode", opts.spuMlaaMode);
   if (opts.spuFaultOut) query.set("captureSpuFault", "1");
   if (opts.watchSpuFaultEas) query.set("watchSpuFaultEas", opts.watchSpuFaultEas.join(","));
+  if (opts.watchSpuAtomics) query.set("watchSpuAtomics", opts.watchSpuAtomics.join(","));
+  if (opts.watchPpuLoad) query.set("watchPpuLoad", opts.watchPpuLoad.join(":"));
   if (opts.watchPpuDescriptorPublish) query.set("watchPpuDescriptorPublish", opts.watchPpuDescriptorPublish.join(":"));
   if (opts.descriptorWatchStartFlip) query.set("descriptorWatchStartFlip", opts.descriptorWatchStartFlip);
   if (opts.phaseOut) query.set("surfaceTiming", "1");
@@ -561,9 +569,14 @@ async function main() {
       console.error(`[ipad-cdp] No progress at flip ${st.frames} for ${seconds.toFixed(1)} seconds`);
       const snapshot = await cdp.evalJson(`(async () => {
         const report = await window.__rpcs3Playable.stallSnapshot();
-        return { threads: report?.threads, ppuLastPc: report?.ppuLastPc, detail: report?.detail,
-          descriptorTimeline: report?.descriptorTimeline?.slice(-128) };
-      })()`, true, 5000).catch(error => ({ error: error.message }));
+        return { threads: report?.threads, jobQueues: report?.jobQueues, ppuLastPc: report?.ppuLastPc, detail: report?.detail,
+          atomicTrace: report?.atomicTrace, descriptorTimeline: report?.descriptorTimeline?.slice(-128) };
+      })()`, true, 15000).catch(error => ({ error: error.message }));
+      if (opts.spuFaultOut && snapshot.atomicTrace?.length) {
+        const tracePath = opts.spuFaultOut + ".atomics.json";
+        await writeFile(tracePath, JSON.stringify(snapshot.atomicTrace) + "\n", { flag: "wx" });
+        snapshot.atomicTrace = { path: tracePath, count: snapshot.atomicTrace.length };
+      }
       stall = { flip: st.frames, seconds, ...snapshot };
       if (opts.spuFaultOut && snapshot.descriptorTimeline?.length) {
         const descriptorTimelinePath = opts.spuFaultOut + ".stall.json";
@@ -733,7 +746,12 @@ async function main() {
         return { ...metadata, localStore: encode(bytes), registers: gprs && encode(gprs) };
       })()`, false, 30_000);
       if (capture) {
-        const { localStore, registers, descriptorLogs, descriptorTimeline, ...metadata } = capture;
+        const { localStore, registers, descriptorLogs, descriptorTimeline, atomicTrace, ...metadata } = capture;
+        if (atomicTrace?.length) {
+          const tracePath = opts.spuFaultOut + ".atomics.json";
+          await writeFile(tracePath, JSON.stringify(atomicTrace) + "\n", { flag: "wx" });
+          metadata.atomicTrace = { path: tracePath, count: atomicTrace.length };
+        }
         const bytes = Buffer.from(localStore, "base64");
         const gprs = registers && Buffer.from(registers, "base64");
         if (bytes.length !== 0x40000 || gprs?.length !== 2048) throw new Error("Incomplete SPU fault capture");
@@ -822,6 +840,7 @@ async function main() {
   const mlaaError = mlaaVerificationError(opts.spuMlaaMode, {
     mlaaMode: lastStatus?.spuMlaaMode, mlaaVerified: lastStatus?.spuMlaaVerified,
     mlaaVerifiedByStage: lastStatus?.spuMlaaVerifiedByStage, mlaaMismatches: lastStatus?.spuMlaaMismatches,
+    mlaaPairDispatches: lastStatus?.spuMlaaPairDispatches,
     gpuMlaaSkippedReadbacks: lastStatus?.gpuMlaaSkippedReadbacks,
     gpuMlaaSkippedUploads: lastStatus?.gpuMlaaSkippedUploads,
   });
@@ -876,6 +895,8 @@ async function main() {
       spuMlaaMode: lastStatus.spuMlaaMode,
       spuMlaaVerified: lastStatus.spuMlaaVerified,
       spuMlaaVerifiedByStage: lastStatus.spuMlaaVerifiedByStage,
+      spuMlaaPairDispatches: lastStatus.spuMlaaPairDispatches,
+      spuMlaaPairFallbacks: lastStatus.spuMlaaPairFallbacks,
       spuMlaaMismatches: lastStatus.spuMlaaMismatches,
       spuMlaaDispatches: lastStatus.spuMlaaDispatches,
       gpuMlaaDispatches: lastStatus.gpuMlaaDispatches,

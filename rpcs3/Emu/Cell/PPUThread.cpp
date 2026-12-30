@@ -196,6 +196,8 @@ static atomic_t<u32> g_ppu_web_descriptor_publish_offset{0};
 static atomic_t<u32> g_ppu_web_descriptor_source_stack_offset{umax};
 
 void spu_web_record_descriptor_publish(u32 address, u32 pc, u32 thread_id, u32 source_pointer_slot, u32 source_offset);
+void spu_web_sample_ppu_load(const ppu_thread& ppu, u32 pc);
+void spu_web_sample_ppu_store(u32 addr, const void* bytes, u32 size, u32 instruction_pc, bool conditional);
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_source_stack(u32 offset)
 {
@@ -932,6 +934,7 @@ void ppu_web_record_boundary(const ppu_thread& ppu, ppu_web_boundary_kind kind, 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_observe(uintptr_t thread, u32 pc)
 {
 	const auto& ppu = *reinterpret_cast<const ppu_thread*>(thread);
+	spu_web_sample_ppu_load(ppu, pc);
 	if (g_ppu_web_descriptor_compiled_only && pc == g_ppu_web_descriptor_publish_pc.load())
 	{
 		ppu_web_record_boundary(ppu, ppu_web_boundary_kind::instruction, pc);
@@ -6315,12 +6318,28 @@ static bool ppu_store_reservation(ppu_thread& ppu, u32 addr, u64 reg_value)
 
 extern bool ppu_stwcx(ppu_thread& ppu, u32 addr, u32 reg_value)
 {
-	return ppu_store_reservation<u32>(ppu, addr, reg_value);
+	const bool committed = ppu_store_reservation<u32>(ppu, addr, reg_value);
+#ifdef RPCS3_WEB
+	if (committed)
+	{
+		const be_t<u32> value = reg_value;
+		spu_web_sample_ppu_store(addr, &value, sizeof(value), 0, true);
+	}
+#endif
+	return committed;
 }
 
 extern bool ppu_stdcx(ppu_thread& ppu, u32 addr, u64 reg_value)
 {
-	return ppu_store_reservation<u64>(ppu, addr, reg_value);
+	const bool committed = ppu_store_reservation<u64>(ppu, addr, reg_value);
+#ifdef RPCS3_WEB
+	if (committed)
+	{
+		const be_t<u64> value = reg_value;
+		spu_web_sample_ppu_store(addr, &value, sizeof(value), 0, true);
+	}
+#endif
+	return committed;
 }
 
 struct jit_core_allocator

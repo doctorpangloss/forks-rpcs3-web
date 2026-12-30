@@ -127,6 +127,7 @@ extern void spu_web_set_escape_context(std::jmp_buf* context) noexcept;
 #include "SPUWebDispatch.h"
 #include "SPUWasmChain.h"
 #ifdef RPCS3_WEB_JSPI
+#include "SPUMLAAPairs.h"
 #include <wasm_simd128.h>
 #endif
 atomic_t<u64> g_spu_web_instruction_count{0};
@@ -136,15 +137,22 @@ atomic_t<u32> g_spu_web_last_pc[6]{};
 bool rpcs3_web_gpu_mlaa_active();
 enum class spu_web_mlaa_mode : u32
 {
-	disabled, verify, hle, hle_edges, hle_runs, hle_compact, verify_compact, verify_transpose, hle_transpose, hle_without_transpose
+	disabled, verify, hle, hle_edges, hle_runs, hle_compact, verify_compact, verify_transpose, hle_transpose, hle_without_transpose,
+	verify_pairs, hle_pairs
 };
 static atomic_t<spu_web_mlaa_mode> g_spu_web_mlaa_mode{spu_web_mlaa_mode::disabled};
-enum class spu_web_mlaa_stage : u32 { edges, runs, compact, transpose, count };
+static spu_web_mlaa_mode spu_web_mlaa_base_mode(spu_web_mlaa_mode mode)
+{
+	return mode == spu_web_mlaa_mode::hle_pairs ? spu_web_mlaa_mode::hle : mode;
+}
+enum class spu_web_mlaa_stage : u32 { edges, runs, compact, transpose, pairs, count };
+static atomic_t<u32> g_spu_web_mlaa_pair_fallbacks{0};
 static std::array<atomic_t<u32>, static_cast<u32>(spu_web_mlaa_stage::count)> g_spu_web_mlaa_verified{};
 static atomic_t<u32> g_spu_web_mlaa_mismatches{0};
 struct alignas(64) spu_web_mlaa_dispatch_count
 {
 	std::atomic<u32> value{0};
+	std::atomic<u32> pairs{0};
 };
 static std::array<spu_web_mlaa_dispatch_count, 8> g_spu_web_mlaa_dispatches{};
 static void spu_web_refresh_dispatch_boundaries();
@@ -165,8 +173,12 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_mlaa_mode(u32 mode)
 		count = 0;
 	g_spu_web_mlaa_mismatches = 0;
 	for (auto& slot : g_spu_web_mlaa_dispatches)
+	{
 		slot.value.store(0, std::memory_order_relaxed);
-	g_spu_web_mlaa_mode = mode <= static_cast<u32>(spu_web_mlaa_mode::hle_without_transpose)
+		slot.pairs.store(0, std::memory_order_relaxed);
+	}
+	g_spu_web_mlaa_pair_fallbacks = 0;
+	g_spu_web_mlaa_mode = mode <= static_cast<u32>(spu_web_mlaa_mode::hle_pairs)
 		? static_cast<spu_web_mlaa_mode>(mode) : spu_web_mlaa_mode::disabled;
 	spu_web_refresh_dispatch_boundaries();
 }
@@ -184,6 +196,14 @@ extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_verified_stage(u32 stage)
 	return stage < g_spu_web_mlaa_verified.size() ? g_spu_web_mlaa_verified[stage].load() : 0;
 }
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_mismatches() { return g_spu_web_mlaa_mismatches.load(); }
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_pair_fallbacks() { return g_spu_web_mlaa_pair_fallbacks.load(); }
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_pair_dispatches()
+{
+	u32 total = 0;
+	for (const auto& slot : g_spu_web_mlaa_dispatches)
+		total += slot.pairs.load(std::memory_order_relaxed);
+	return total;
+}
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_dispatches()
 {
 	u32 total = 0;
@@ -706,9 +726,74 @@ static bool spu_web_mlaa_transpose_step(spu_thread& spu, bool verify)
 	return true;
 }
 
+static constexpr u32 spu_mlaa_pairs_entry = 0x8610;
+static constexpr u32 spu_mlaa_pairs_return = 0x4f00;
+
+static bool spu_web_mlaa_pairs_step(spu_thread& spu, bool verify)
+{
+	struct pending_verification
+	{
+		u32 id = 0, sp, end, steps;
+		spu_mlaa::pair_output pairs;
+	};
+	static thread_local pending_verification pending;
+	if (verify && spu.pc == spu_mlaa_pairs_return && pending.id == spu.id && pending.sp == spu.gpr[1]._u32[3])
+	{
+		pending.id = 0;
+		const auto* actual = spu._ptr<u8>(spu_mlaa_pair_address);
+		const u32 bytes = 16 * pending.pairs.count;
+		if (spu.gpr[3]._u32[3] == pending.end && !std::memcmp(pending.pairs.data.data(), actual, bytes))
+			spu_web_note_mlaa_verified(spu_web_mlaa_stage::pairs);
+		else if (g_spu_web_mlaa_mismatches++ < 6)
+		{
+			u32 i = 0;
+			while (i < bytes && pending.pairs.data[i] == actual[i])
+				i++;
+			std::fprintf(stderr, "RPCS3 Web MLAA pairs mismatch steps=0x%x end=0x%x guest=0x%x offset=0x%x predicted=0x%x guestByte=0x%x\n",
+				pending.steps, pending.end, spu.gpr[3]._u32[3], i, i < bytes ? pending.pairs.data[i] : 0, i < bytes ? actual[i] : 0);
+		}
+		return false;
+	}
+	if (spu.pc != spu_mlaa_pairs_entry || (!verify && spu.interrupts_enabled) || spu.gpr[0]._u32[3] != spu_mlaa_pairs_return ||
+		spu.gpr[8]._u32[3] != spu_mlaa_pair_address || +spu._ref<be_t<u32>>(spu_mlaa_pairs_entry) != 0x33866c34)
+		return false;
+	// Identity covers the complete leaf, the lookup tables and the caller
+	// through consumption of the returned end pointer. No game address is used.
+	static constexpr std::array<u8, 20> expected{
+		0x38, 0x24, 0xb3, 0xe4, 0x5e, 0x9d, 0xd5, 0x9f, 0xe2, 0x41,
+		0xaa, 0x14, 0xf9, 0x95, 0x25, 0x08, 0xd2, 0xf6, 0x4b, 0x81,
+	};
+	if (!spu_web_mlaa_matches_code<spu_mlaa_pairs_entry, 0x9064, 0x4dc0, 0x4f5c, 0xb5d0, 0x4a0>(spu, expected))
+		return false;
+	const auto arg = [&](u32 i) { return spu.gpr[i]._u32[3]; };
+	const spu_mlaa::pair_input input{{arg(3), arg(4), arg(5), arg(6)}, arg(7), arg(8), arg(9), arg(10), arg(11), spu.gpr[11]._u32[2]};
+	pending.id = 0;
+	if (!spu_mlaa::pair_edges(spu._ptr<u8>(0), input, pending.pairs))
+	{
+		g_spu_web_mlaa_pair_fallbacks++;
+		return false;
+	}
+	const u32 bytes = 16 * pending.pairs.count;
+	if (!verify)
+	{
+		std::memcpy(spu._ptr<u8>(input.output), pending.pairs.data.data(), bytes);
+		for (u32 lane = 0; lane < 4; lane++)
+			spu.gpr[3]._u32[lane] = spu.gpr[8]._u32[lane] + bytes;
+		spu.pc = spu_mlaa_pairs_return;
+		spu_web_note_mlaa_dispatch(spu);
+		g_spu_web_mlaa_dispatches[spu.index % g_spu_web_mlaa_dispatches.size()].pairs.fetch_add(1, std::memory_order_relaxed);
+		return true;
+	}
+	pending.id = spu.id;
+	pending.sp = arg(1);
+	pending.steps = input.lane_and_steps;
+	pending.end = input.output + bytes;
+	return false;
+}
+
 static void spu_web_mlaa_aot_edges(spu_thread* spu, u8*, u64)
 {
-	const auto mode = g_spu_web_mlaa_mode.load();
+	const auto mode = spu_web_mlaa_base_mode(g_spu_web_mlaa_mode.load());
 	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_edges || mode == spu_web_mlaa_mode::hle_without_transpose)
 		&& spu_web_mlaa_step(*spu, mode))
 	{
@@ -719,7 +804,7 @@ static void spu_web_mlaa_aot_edges(spu_thread* spu, u8*, u64)
 
 static void spu_web_mlaa_aot_runs(spu_thread* spu, u8*, u64)
 {
-	const auto mode = g_spu_web_mlaa_mode.load();
+	const auto mode = spu_web_mlaa_base_mode(g_spu_web_mlaa_mode.load());
 	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_runs || mode == spu_web_mlaa_mode::hle_without_transpose)
 		&& spu_web_mlaa_run_step(*spu, mode))
 	{
@@ -730,7 +815,7 @@ static void spu_web_mlaa_aot_runs(spu_thread* spu, u8*, u64)
 
 static void spu_web_mlaa_aot_compact(spu_thread* spu, u8*, u64)
 {
-	const auto mode = g_spu_web_mlaa_mode.load();
+	const auto mode = spu_web_mlaa_base_mode(g_spu_web_mlaa_mode.load());
 	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_compact || mode == spu_web_mlaa_mode::hle_without_transpose)
 		&& spu_web_mlaa_compact_step(*spu, false))
 	{
@@ -741,7 +826,7 @@ static void spu_web_mlaa_aot_compact(spu_thread* spu, u8*, u64)
 
 static void spu_web_mlaa_aot_transpose(spu_thread* spu, u8*, u64)
 {
-	const auto mode = g_spu_web_mlaa_mode.load();
+	const auto mode = spu_web_mlaa_base_mode(g_spu_web_mlaa_mode.load());
 	if ((mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_transpose)
 		&& spu_web_mlaa_transpose_step(*spu, false))
 	{
@@ -750,17 +835,24 @@ static void spu_web_mlaa_aot_transpose(spu_thread* spu, u8*, u64)
 	spu->block_failure++;
 }
 
+static void spu_web_mlaa_aot_pairs(spu_thread* spu, u8*, u64)
+{
+	if (g_spu_web_mlaa_mode.load() != spu_web_mlaa_mode::hle_pairs || !spu_web_mlaa_pairs_step(*spu, false))
+		spu->block_failure++;
+}
+
 extern void spu_web_aot_register_front(const u32* pairs, u32 count);
 
 extern "C" void spu_web_register_mlaa_aot_hooks()
 {
-	const u32 pairs[8] = {
+	const u32 pairs[] = {
 		spu_mlaa_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_edges)),
 		spu_mlaa_run_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_runs)),
 		spu_mlaa_compact_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_compact)),
 		spu_mlaa_transpose_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_transpose)),
+		spu_mlaa_pairs_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_pairs)),
 	};
-	spu_web_aot_register_front(pairs, 4u);
+	spu_web_aot_register_front(pairs, std::size(pairs) / 2);
 }
 
 static std::unordered_set<u64> g_spu_web_wgsl_entries;
@@ -786,8 +878,16 @@ static void spu_web_refresh_dispatch_boundaries()
 	for (const u64 entry : g_spu_web_wgsl_entries)
 		mark(static_cast<u32>(entry >> 32));
 
-	const auto mode = g_spu_web_mlaa_mode.load();
+	const auto selection = g_spu_web_mlaa_mode.load();
+	const auto mode = spu_web_mlaa_base_mode(selection);
 	const bool combined_hle = mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_without_transpose;
+	if (selection == spu_web_mlaa_mode::hle_pairs)
+		mark(spu_mlaa_pairs_entry);
+	if (mode == spu_web_mlaa_mode::verify_pairs)
+	{
+		mark(spu_mlaa_pairs_entry);
+		mark(spu_mlaa_pairs_return);
+	}
 	if (combined_hle || mode == spu_web_mlaa_mode::hle_edges || mode == spu_web_mlaa_mode::verify)
 		mark(spu_mlaa_entry);
 	if (combined_hle || mode == spu_web_mlaa_mode::hle_runs || mode == spu_web_mlaa_mode::verify)
@@ -1761,6 +1861,174 @@ static std::atomic<u64> g_spu_web_put_transition{0};
 static atomic_t<u32> g_spu_web_put_transition_pc{umax};
 static std::atomic<u64> g_spu_web_fault_ea_sequence{0};
 static std::array<spu_web_fault_ea_slot, 128> g_spu_web_fault_ea_history{};
+
+// A bounded diagnostic trace of committed reservation deltas. Capture these
+// while holding the line, before another SPU can claim or retire a job on it.
+// Only the JS reader accesses a published slot, checking its sequence twice.
+struct spu_web_atomic_slot
+{
+	std::atomic<u32> sequence{0};
+	u32 flip, thread, pc, line, stamp_lo, stamp_hi, count;
+	struct { u32 offset, before, after; } changes[4];
+};
+static_assert(sizeof(spu_web_atomic_slot) == 20 * sizeof(u32));
+struct spu_web_atomic_history
+{
+	std::array<u32, 8> pcs;
+	u32 sample_pc = umax, address_reg = 0, result_reg = 0;
+	std::atomic<u32> next{0};
+	// Direct mapped filter for store-PC diagnostics. A collision can evict
+	// an observed line, but never associates a write with the wrong line.
+	std::array<std::atomic<u32>, 8192> recent{};
+	std::atomic<u32>& recent_line(u32 line)
+	{
+		return recent[((line >> 7) ^ (line >> 18)) % recent.size()];
+	}
+	std::array<spu_web_atomic_slot, 8192> slots;
+};
+static std::atomic<spu_web_atomic_history*> g_spu_web_atomic_history{};
+
+// Set once during startup, before any SPU runs. Ordinary sessions allocate
+// no trace storage and never inspect the reservation payload.
+extern "C" EMSCRIPTEN_KEEPALIVE uptr rpcs3_web_watch_spu_atomics(u32 slot, u32 pc)
+{
+	if (slot >= 8 || pc >= SPU_LS_SIZE || (pc & 3))
+		return 0;
+	static const auto owner = std::make_unique<spu_web_atomic_history>();
+	auto& history = *owner;
+	if (!slot)
+		history.pcs.fill(umax);
+	history.pcs[slot] = pc;
+	g_spu_web_atomic_history.store(&history, std::memory_order_release);
+	return reinterpret_cast<uptr>(history.slots.data());
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE bool rpcs3_web_watch_ppu_load(u32 pc, u32 address_reg, u32 result_reg)
+{
+	auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire);
+	if (!history || pc & 3 || address_reg >= 32 || result_reg >= 32)
+		return false;
+	history->address_reg = address_reg;
+	history->result_reg = result_reg;
+	history->sample_pc = pc;
+	return true;
+}
+
+static spu_web_atomic_slot* spu_web_claim_atomic_slot(spu_web_atomic_history& history, u32 seq)
+{
+	auto& slot = history.slots[seq % history.slots.size()];
+	// A preempted producer may still own the slot on wrap. Drop the later
+	// event rather than wait for it from inside the reservation critical section.
+	u32 previous = slot.sequence.load(std::memory_order_acquire);
+	if (previous == umax || previous >= seq || !slot.sequence.compare_exchange_strong(previous, umax))
+		return nullptr;
+#ifdef RPCS3_WEB_JSPI
+	slot.flip = rpcs3_webgpu_frame_counter();
+#endif
+	return &slot;
+}
+
+// An observed AOT instruction boundary can expose the word consumed by the
+// PPU and a fresh, versioned view of the same cache line. Never retry a read
+// or wait here. A different stamp after the sample marks it as inconclusive.
+void spu_web_sample_ppu_load(const ppu_thread& ppu, u32 pc)
+{
+	auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire);
+	if (!history || pc != history->sample_pc)
+		return;
+	const u32 address = static_cast<u32>(ppu.gpr[history->address_reg]);
+	const auto* page = vm::g_web_pages[address >> 12];
+	if (!page || (address & 15) || !vm::check_addr<16>(address))
+		return;
+	const auto& reservation = vm::reservation_acquire(address);
+	const u64 stamp = reservation.load();
+	const u32 seq = history->next.fetch_add(1, std::memory_order_relaxed) + 1;
+	auto* slot = spu_web_claim_atomic_slot(*history, seq);
+	if (!slot)
+		return;
+	slot->thread = ppu.id;
+	slot->pc = pc;
+	slot->line = address & ~127u;
+	slot->stamp_lo = static_cast<u32>(stamp);
+	slot->stamp_hi = static_cast<u32>(stamp >> 32);
+	slot->count = umax;
+	for (u32 i = 0; i < 4; ++i)
+	{
+		be_t<u32> word;
+		std::memcpy(&word, page + (address & 4095) + 4 * i, sizeof(word));
+		slot->changes[i] = {(address & 127) + 4 * i, 0, +word};
+	}
+	const u64 end_stamp = reservation.load();
+	slot->changes[0].before = static_cast<u32>(ppu.gpr[history->result_reg]);
+	slot->changes[1].before = static_cast<u32>(g_spu_web_fault_ea_sequence.load(std::memory_order_relaxed));
+	slot->changes[2].before = static_cast<u32>(end_stamp);
+	slot->changes[3].before = static_cast<u32>(end_stamp >> 32);
+	slot->sequence.store(seq, std::memory_order_release);
+}
+
+// Only called by the instrumented PPU store helpers and successful st*cx.
+// The timestamp is sampled *after* the write. Unlike the SPU commits these
+// records do not imply the PPU held the reservation while logging the event.
+void spu_web_sample_ppu_store(u32 addr, const void* bytes, u32 size, u32 instruction_pc, bool conditional)
+{
+	auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire);
+	const u32 line = addr & ~127u;
+	if (!history || !line || history->recent_line(line).load(std::memory_order_relaxed) != line ||
+		!size || size > 8 || (addr & 127) + size > 128)
+		return;
+	const auto* ppu = get_current_cpu_thread<ppu_thread>();
+	if (!ppu)
+		return;
+	const u64 stamp = vm::reservation_acquire(addr).load();
+	const u32 seq = history->next.fetch_add(1, std::memory_order_relaxed) + 1;
+	auto* slot = spu_web_claim_atomic_slot(*history, seq);
+	if (!slot)
+		return;
+	be_t<u64> value = 0;
+	std::memcpy(reinterpret_cast<u8*>(&value) + 8 - size, bytes, size);
+	slot->thread = ppu->id;
+	slot->pc = instruction_pc;
+	slot->line = line;
+	slot->stamp_lo = static_cast<u32>(stamp);
+	slot->stamp_hi = static_cast<u32>(stamp >> 32);
+	slot->count = 0xfffffffeu;
+	slot->changes[0] = {addr & 127, static_cast<u32>(+value >> 32), static_cast<u32>(+value)};
+	slot->changes[1] = {0, size, static_cast<u32>(conditional)};
+	slot->changes[2] = {0, static_cast<u32>(ppu->lr), static_cast<u32>(ppu->cia)};
+	slot->changes[3] = {};
+	slot->sequence.store(seq, std::memory_order_release);
+}
+
+[[gnu::noinline]] static void spu_web_trace_atomic(spu_web_atomic_history& history,
+	const spu_thread& spu, u32 line, const decltype(spu_thread::rdata)& before, const decltype(spu_thread::rdata)& after)
+{
+	if (std::ranges::find(history.pcs, spu.pc) == history.pcs.end())
+		return;
+	history.recent_line(line).store(line, std::memory_order_relaxed);
+	const u32 seq = history.next.fetch_add(1, std::memory_order_relaxed) + 1;
+	auto* writable = spu_web_claim_atomic_slot(history, seq);
+	if (!writable)
+		return;
+	auto& slot = *writable;
+	slot.thread = spu.id;
+	slot.pc = spu.pc;
+	slot.line = line;
+	slot.stamp_lo = static_cast<u32>(spu.rtime);
+	slot.stamp_hi = static_cast<u32>(spu.rtime >> 32);
+	slot.count = 0;
+	for (u32 offset = 0; offset < 128; offset += 4)
+	{
+		be_t<u32> old_word, new_word;
+		std::memcpy(&old_word, reinterpret_cast<const u8*>(&before) + offset, 4);
+		std::memcpy(&new_word, reinterpret_cast<const u8*>(&after) + offset, 4);
+		if (old_word == new_word)
+			continue;
+		const u32 index = slot.count++;
+		if (index < std::size(slot.changes))
+			slot.changes[index] = {offset, +old_word, +new_word};
+	}
+	slot.sequence.store(seq, std::memory_order_release);
+}
 
 static void spu_web_record_fault_ea_event(u64 sequence, const spu_web_completed_dma& dma, bool ppu_publish = false)
 {
@@ -4395,7 +4663,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 	u32 wgsl_entry = 0;
 	u32 pending_wgsl = umax;
 	bool retry_wasm = false;
-	const auto mlaa_mode = g_spu_web_mlaa_mode.load();
+	const auto mlaa_selection = g_spu_web_mlaa_mode.load();
+	const auto mlaa_mode = spu_web_mlaa_base_mode(mlaa_selection);
 	const bool mlaa_compact_verify = mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact;
 	const bool mlaa_compact_enabled = mlaa_compact_verify || mlaa_mode == spu_web_mlaa_mode::hle ||
 		mlaa_mode == spu_web_mlaa_mode::hle_without_transpose || mlaa_mode == spu_web_mlaa_mode::hle_compact;
@@ -4507,9 +4776,19 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 		// Only a block start can be the entry of a compiled program, and a pc is one exactly when the
 		// previous instruction branched to it
 #ifdef RPCS3_WEB_JSPI
-		if (mlaa_mode != spu_web_mlaa_mode::disabled && pending_wgsl == umax && at_branch_target)
+		if (mlaa_mode == spu_web_mlaa_mode::verify_pairs && pending_wgsl == umax && at_branch_target)
+		{
+			if (spu.pc == spu_mlaa_pairs_entry || spu.pc == spu_mlaa_pairs_return)
+				spu_web_mlaa_pairs_step(spu, true);
+		}
+		else if (mlaa_mode != spu_web_mlaa_mode::disabled && pending_wgsl == umax && at_branch_target)
 		{
 			const u32 pc = spu.pc;
+			if (pc == spu_mlaa_pairs_entry && mlaa_selection == spu_web_mlaa_mode::hle_pairs && spu_web_mlaa_pairs_step(spu, false))
+			{
+				check_watched_instruction("native MLAA pairs", pc);
+				continue;
+			}
 			const bool transpose_only = mlaa_mode == spu_web_mlaa_mode::verify_transpose || mlaa_mode == spu_web_mlaa_mode::hle_transpose;
 			if (!transpose_only && mlaa_mode != spu_web_mlaa_mode::hle_runs && !mlaa_compact_only &&
 				(pc == spu_mlaa_entry || (mlaa_mode == spu_web_mlaa_mode::verify && pc == spu_mlaa_return)) &&
@@ -7872,6 +8151,22 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 			const auto* rdata64 = reinterpret_cast<const u64*>(&rdata);
 			const auto* write64 = reinterpret_cast<const u64*>(&to_write);
 			auto* super64 = reinterpret_cast<u64*>(&super_data);
+			const auto rollback = [&](usz index)
+			{
+				u64 current = write64[index];
+				if (__atomic_compare_exchange_n(&super64[index], &current, rdata64[index], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED))
+					return;
+				if (auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire)) [[unlikely]]
+				{
+					static std::atomic<u32> reports{0};
+					if (reports.fetch_add(1, std::memory_order_relaxed) < 16)
+						std::fprintf(stderr, "RPCS3 Web reservation rollback collision: seq=%u pc=0x%x ea=0x%x old=%016llx pending=%016llx actual=%016llx\n",
+							history->next.load(std::memory_order_relaxed), pc, addr + static_cast<u32>(8 * index),
+							static_cast<unsigned long long>(std::byteswap(rdata64[index])),
+							static_cast<unsigned long long>(std::byteswap(write64[index])),
+							static_cast<unsigned long long>(std::byteswap(current)));
+				}
+			};
 
 			// #6: Compute 16-bit diff_mask so modified words skip redundant Pass 1 atomic loads
 			// (the CAS in Pass 2 verifies them directly).
@@ -7922,8 +8217,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 					{
 						if (diff_mask & (1u << i))
 						{
-							u64 cur = write64[i];
-							__atomic_compare_exchange_n(&super64[i], &cur, rdata64[i], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+							rollback(i);
 						}
 					}
 					return false;
@@ -7941,8 +8235,7 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 					{
 						if (diff_mask & (1u << j))
 						{
-							u64 cur = write64[j];
-							__atomic_compare_exchange_n(&super64[j], &cur, rdata64[j], false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
+							rollback(j);
 						}
 					}
 					return false;
@@ -7976,6 +8269,10 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 #endif
 		}();
 
+#ifdef RPCS3_WEB
+		if (auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire); history && success) [[unlikely]]
+			spu_web_trace_atomic(*history, *this, addr, rdata, to_write);
+#endif
 		res += success ? 64 : 0 - 64;
 		return success;
 	}())

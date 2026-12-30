@@ -35,10 +35,14 @@
 //   node web/scripts/query-profile.mjs replay.log --watch-writers --search '0x20300580' --top 5
 //   Add --flip-report report.json to align watched writes with measured RSX flip intervals.
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
-//   node web/scripts/query-profile.mjs capture.ls --spu-call
+//   node web/scripts/query-profile.mjs capture.ls --spu-call --registers 3,7,8,10
+//   node web/scripts/query-profile.mjs fault.ls.atomics.json --atomic-trace --search 0x000025e8 --top 5
 //   node web/scripts/query-profile.mjs fault.ls --spu-snapshot --ls-range 0x200:0x240 --registers 0,1,3
 import fs from "node:fs";
+import { createHash } from "node:crypto";
 import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
+import { snapshotJobQueues } from "../public/rpcs3-job-queue-snapshot.mjs";
+import { summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { summarizeRsxTimings } from "./rsx-frame-budget.mjs";
@@ -154,6 +158,9 @@ function parseArgs(argv) {
     else if (a === "--watch-writers") opts.watchWriters = true;
     else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
     else if (a === "--spu-call") opts.spuCall = true;
+    else if (a === "--atomic-trace") opts.atomicTrace = true;
+    else if (a === "--queue-progress") opts.queueProgress = true;
+    else if (a === "--ls-hash-ranges") opts.lsHashRanges = argv[++i];
     else if (a === "--spu-snapshot") opts.spuSnapshot = true;
     else if (a === "--ls-range") opts.lsRange = argv[++i];
     else if (a === "--registers") opts.registers = argv[++i];
@@ -258,6 +265,23 @@ function summarizeReportJson(data, opts) {
   }
   const result = data.result ?? data;
   if (opts.descriptorTimeline) return summarizeDescriptorTimeline(data, result, opts);
+  if (opts.threadSnapshot) {
+    const snapshot = result.events?.findLast(event => event.threads &&
+      (event.type === "runtime-stall-snapshot" || event.type === "runtime-progress")) ??
+      (result.stall?.threads ? result.stall : result);
+    const filter = opts.search ? new RegExp(opts.search, "i") : /^(LV2|RSX|PPU|SPU) /;
+    const matches = (snapshot.threads ?? "").split(/\r?\n/).filter(line => filter.test(line));
+    const selected = matches.slice(0, Math.max(0, Math.min(opts.top, 8)));
+    const lineLimit = Math.floor(1500 / Math.max(1, selected.length));
+    const jobQueues = snapshot.jobQueues ?? snapshotJobQueues(snapshot.threads ?? "", () => undefined);
+    return {
+      type: "rpcs3-thread-snapshot",
+      ...(jobQueues.length ? { jobQueues } : {}),
+      flip: snapshot.workingSet?.flipCounter ?? snapshot.emuFlipId ?? snapshot.flip,
+      matchingThreads: matches.length,
+      threads: selected.map(line => line.slice(0, lineLimit)),
+    };
+  }
   const frames = result.frames ?? data.frames ?? [];
   if ((data.emulation || data.cadence) && !frames.length) {
     // A timing-only report intentionally has no draw-by-draw history.
@@ -505,22 +529,6 @@ function summarizeReportJson(data, opts) {
     Math.round(timedIntervals[timedIntervals.length - Math.ceil(timedIntervals.length * fraction)].durationMs * 100) / 100;
   const ok = data.acceptance?.completed ?? result.ok ?? (data.completed === true && !data.failures?.length);
   const progress = result.events?.findLast(event => event.type === "runtime-progress") ?? result.lastProgress;
-  if (opts.threadSnapshot) {
-    const snapshot = result.events?.findLast(event => event.threads &&
-      (event.type === "runtime-stall-snapshot" || event.type === "runtime-progress")) ??
-      (result.stall?.threads ? result.stall : result);
-    const filter = opts.search ? new RegExp(opts.search, "i") : /^(LV2|RSX|PPU|SPU) /;
-    const matches = (snapshot.threads ?? "").split(/\r?\n/).filter(line => filter.test(line));
-    const selected = matches.slice(0, Math.max(0, Math.min(opts.top, 8)));
-    const lineLimit = Math.floor(1500 / Math.max(1, selected.length));
-    return {
-      type: "rpcs3-thread-snapshot",
-      flip: snapshot.workingSet?.flipCounter ?? snapshot.emuFlipId ?? snapshot.flip,
-      matchingThreads: matches.length,
-      threads: selected.map(line => line.slice(0, lineLimit)),
-    };
-  }
-
   const wgslEligibility = (data.browserConsole ?? []).find(line =>
     typeof line === "string" && line.includes("SPU AOT bundle: kept "))?.match(
     /kept (\d+) of (\d+) WGSL kernels with at least (\d+) instructions/);
@@ -929,9 +937,32 @@ if (!opts.files.length) {
 }
 
 const targetFile = path.resolve(opts.files[0]);
-if (opts.spuSnapshot) {
-  const ls = fs.readFileSync(targetFile);
-  const gprs = fs.readFileSync(targetFile + ".gpr");
+if (opts.atomicTrace) {
+  const events = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+  const filter = opts.search && new RegExp(opts.search, "i");
+  const hits = events.filter(row => (!filter || filter.test(JSON.stringify(row))) &&
+    row.flip >= opts.gameplayStartFlip && row.flip <= opts.gameplayEndFlip);
+  const byPc = {};
+  const wraps = [];
+  let discontinuities = 0;
+  for (const [i, event] of events.entries()) {
+    if (i && events[i - 1].seq + 1 !== event.seq) discontinuities++;
+  }
+  for (const row of hits) {
+    byPc[row.pc] = (byPc[row.pc] ?? 0) + 1;
+    if (row.changes?.some(([, before, after]) => (Number(before) >>> 16) === 0 &&
+        (Number(after) >>> 16) === 65535 && (Number(before) & 65535) === (Number(after) & 65535))) wraps.push(row);
+  }
+  console.log(JSON.stringify({
+    total: events.length, discontinuities, matches: hits.length, byPc,
+    reservationGaps: summarizeReservationGaps(events),
+    ...(opts.queueProgress ? { queueProgress: summarizeQueueProgress(hits) } : {}),
+    firstFlip: hits[0]?.flip, lastFlip: hits.at(-1)?.flip,
+    highHalfwordWraps: wraps.length, firstWrap: wraps[0], tail: hits.slice(-opts.top),
+  }, null, 2));
+  process.exit(0);
+}
+function summarizeSpuSnapshot(ls, gprs) {
   if (ls.length !== 0x40000 || gprs.length !== 128 * 16) throw new Error("Expected a single SPU local store and register file");
   const hex = value => value.toString(16).padStart(8, "0");
   const registers = {};
@@ -954,7 +985,21 @@ if (opts.spuSnapshot) {
       lines[hex(start)] = words.join(" ");
     }
   }
-  console.log(JSON.stringify({ registers, lines }, null, 2));
+  let identity;
+  if (opts.lsHashRanges) {
+    const hash = createHash("sha1");
+    for (const range of opts.lsHashRanges.split(",")) {
+      const [begin, end] = range.split(":").map(Number);
+      if (range.split(":").length !== 2 || !Number.isInteger(begin) || !Number.isInteger(end) ||
+          begin < 0 || end <= begin || end > ls.length) throw new Error("Invalid local store hash range");
+      hash.update(ls.subarray(begin, end));
+    }
+    identity = hash.digest("hex");
+  }
+  return { registers, lines, identity };
+}
+if (opts.spuSnapshot) {
+  console.log(JSON.stringify(summarizeSpuSnapshot(fs.readFileSync(targetFile), fs.readFileSync(targetFile + ".gpr")), null, 2));
   process.exit(0);
 }
 if (opts.spuCall) {
@@ -981,6 +1026,10 @@ if (opts.spuCall) {
   }
   console.log(JSON.stringify({
     type: "rpcs3-spu-call",
+    ...(opts.lsRange || opts.registers || opts.lsHashRanges ? {
+      entry: summarizeSpuSnapshot(store.subarray(0, lsSize), regs.subarray(0, gprSize)),
+      exit: summarizeSpuSnapshot(store.subarray(lsSize), regs.subarray(gprSize)),
+    } : {}),
     returnPc: hex(scalar(0) & 0x3fffc),
     entryArguments: Array.from({ length: 6 }, (_, index) => hex(scalar(3 + index))),
     changedBytesByLane,

@@ -14,6 +14,13 @@ it("requires actual, matching MLAA comparisons on transferred guest pixels", () 
   compact.mlaaVerifiedByStage.compact = 5;
   expect(mlaaVerificationError("verify-compact", compact)).toBeUndefined();
   expect(mlaaVerificationError("off", { mlaaMode: "off" })).toBeUndefined();
+  const pairs = { ...stats, mlaaMode: "verify-pairs", mlaaVerifiedByStage: { pairs: 0 } };
+  expect(mlaaVerificationError("verify-pairs", pairs)).toMatch(/No SPU/);
+  pairs.mlaaVerifiedByStage.pairs = 2;
+  expect(mlaaVerificationError("verify-pairs", pairs)).toBeUndefined();
+  const native = { mlaaMode: "hle-pairs", mlaaDispatches: 30, mlaaPairDispatches: 0 };
+  expect(mlaaVerificationError("hle-pairs", native)).toMatch(/No SPU/);
+  expect(mlaaVerificationError("hle-pairs", { ...native, mlaaPairDispatches: 10 })).toBeUndefined();
 });
 
 it("validates the executable independently of firmware inlining", () => {

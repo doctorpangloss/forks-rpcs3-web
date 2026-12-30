@@ -1,0 +1,135 @@
+// Matches spu_web_atomic_slot. A writer claims a slot with UINT32_MAX,
+// writes the completed PUTLLC delta, then publishes its sequence number.
+const words = 20;
+const slots = 8192;
+const hex = n => "0x" + n.toString(16).padStart(8, "0");
+
+export function parseSpuAtomicPcs(value) {
+  if (!value) return;
+  const pcs = value.split(",").map(v => v.trim() ? Number(v) : NaN);
+  if (pcs.length > 8 || new Set(pcs).size !== pcs.length ||
+      pcs.some(v => !Number.isInteger(v) || v < 0 || v > 0x3fffc || (v & 3))) {
+    throw new Error("Expected up to eight distinct aligned SPU PCs for reservation tracing");
+  }
+  return pcs;
+}
+
+export function parsePpuLoadSample(value, pcs) {
+  if (!value) return;
+  const fields = value.split(":").map(v => v.trim() ? Number(v) : NaN);
+  if (!pcs?.length || fields.length !== 3 || !fields.every(Number.isInteger) || fields[0] < 0 ||
+      fields[0] > 0xfffffffc || (fields[0] & 3) || fields.slice(1).some(reg => reg < 0 || reg > 31)) {
+    throw new Error("PPU load sampling requires SPU reservation tracing and PC:address-GPR:result-GPR");
+  }
+  return fields;
+}
+
+// The queue header packs end, cursor and six active slots as BE u16.
+// The PPU reads the cursor, executes lwsync and then takes the minimum
+// across the remaining slots. Only compare against a stable cache line.
+export function summarizeQueueProgress(events) {
+  let observed = 0, stable = 0, ahead = 0;
+  let firstAhead;
+  for (const row of events) {
+    if (row.words?.length !== 4) continue;
+    observed++;
+    if (!row.stable) continue;
+    const [end, cursor, ...active] = row.words.flatMap(word => [Number(word) >>> 16, Number(word) & 65535]);
+    if (cursor > end) continue;
+    stable++;
+    const minimum = Math.min(cursor, ...active);
+    if (Number(row.result) > minimum) {
+      ahead++;
+      firstAhead ??= { ...row, minimum, end, cursor, active };
+    }
+  }
+  return { observed, stable, ahead, firstAhead };
+}
+
+// Each committed reservation adds 128. A discontinuity in an unchanged
+// line version is a lead, not proof of a failed PUTLLC. The PPU can also
+// update it. Store observations are optional and sampled after the fact.
+export function summarizeReservationGaps(events) {
+  const previous = new Map();
+  let comparable = 0, gaps = 0, stores = 0, decrements = 0;
+  let firstGap, firstDecrement;
+  for (const row of events) {
+    if (row.store != null) {
+      stores++;
+      const words = previous.get(row.line)?.words;
+      if (words) {
+        for (const address of words.keys()) {
+          if (Number(row.address) < Number(address) + 4 &&
+              Number(address) < Number(row.address) + row.size) words.delete(address);
+        }
+      }
+      continue;
+    }
+    if (!row.changes) continue;
+    const last = previous.get(row.line);
+    const stamp = BigInt(row.stamp);
+    const words = last && last.stamp + 128n === stamp ? last.words : new Map();
+    if (row.count > row.changes.length) words.clear();
+    for (const [address, before, after] of row.changes) {
+      const prior = words.get(address);
+      if (prior) {
+        comparable++;
+        if (prior.after !== before) {
+          const gap = { address, prior, seq: row.seq, flip: row.flip, pc: row.pc, stamp: row.stamp, before, after };
+          gaps++;
+          firstGap ??= gap;
+          if (((Number(prior.after) - 65536) >>> 0) === Number(before)) {
+            decrements++;
+            firstDecrement ??= gap;
+          }
+        }
+      }
+      words.set(address, { seq: row.seq, flip: row.flip, stamp: row.stamp, pc: row.pc, after });
+    }
+    previous.set(row.line, { stamp, words });
+  }
+  return { comparable, gaps, stores, decrements, firstGap, firstDecrement };
+}
+
+export function startAtomicTrace(module, pcs, ppuSample) {
+  if (!pcs?.length) return;
+  if (!module?._rpcs3_web_watch_spu_atomics) throw new Error("This core does not support monitoring SPU reservations");
+  let ptr;
+  pcs.forEach((pc, slot) => {
+    ptr = Number(module._rpcs3_web_watch_spu_atomics(slot, pc));
+    if (!ptr) throw new Error("Invalid reservation trace selection");
+  });
+  if (ppuSample && !module._rpcs3_web_watch_ppu_load?.(...ppuSample)) {
+    throw new Error("This core cannot observe compiled PPU loads");
+  }
+  return () => {
+    const view = new Uint32Array(module.HEAPU8.buffer, ptr, slots * words);
+    const events = [];
+    for (let i = 0; i < view.length; i += words) {
+      const seq = Atomics.load(view, i);
+      if (!seq || seq === 0xffffffff) continue;
+      const [, flip, thread, pc, line, lo, hi, count] = view.subarray(i, i + 8);
+      const changes = [];
+      for (let j = i + 8; j < i + 8 + Math.min(4, count) * 3; j += 3) {
+        changes.push([hex(line + view[j]), hex(view[j + 1]), hex(view[j + 2])]);
+      }
+      if (Atomics.load(view, i) !== seq) continue;
+      const common = { seq, flip, thread: hex(thread), pc: hex(pc), line: hex(line),
+        stamp: "0x" + hi.toString(16) + lo.toString(16).padStart(8, "0") };
+      if (count === 0xffffffff) {
+        events.push({ ...common, address: changes[0][0], result: changes[0][1],
+          descriptorSeq: Number(changes[1][1]), words: changes.map(c => c[2]),
+          stable: !(lo & 127) && lo === Number(changes[2][1]) && hi === Number(changes[3][1]) });
+      } else if (count === 0xfffffffe) {
+        const size = Number(changes[1][1]);
+        const value = changes[0][1].slice(2) + changes[0][2].slice(2);
+        events.push({ ...common, address: changes[0][0], size, store: "0x" + value.slice(-2 * size),
+          conditional: Boolean(Number(changes[1][2])), lr: changes[2][1], cia: changes[2][2] });
+      } else {
+        events.push({ ...common, count, changes });
+      }
+    }
+    events.sort((a, b) => a.seq - b.seq);
+    return events;
+  };
+}

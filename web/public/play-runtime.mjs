@@ -1,6 +1,7 @@
 import { readGamepad, samePadState } from "./rpcs3-gamepad.mjs";
 import { createFpsMeter, formatHudStatus } from "./rpcs3-fps-meter.mjs";
 import { runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
+import { parsePpuLoadSample, parseSpuAtomicPcs } from "./rpcs3-atomic-trace.mjs";
 import { existsInOPFS, importFromLibrary, listOPFS } from "./rpcs3-storage.mjs";
 
 const Digital1 = Object.freeze({ select: 0x01, l3: 0x02, r3: 0x04, start: 0x08, up: 0x10, right: 0x20, down: 0x40, left: 0x80 });
@@ -279,6 +280,8 @@ function updateStatus(frame) {
     spuMlaaMode: frame.spuAotTable?.mlaaMode,
     spuMlaaVerified: frame.spuAotTable?.mlaaVerified,
     spuMlaaVerifiedByStage: frame.spuAotTable?.mlaaVerifiedByStage,
+    spuMlaaPairFallbacks: frame.spuAotTable?.mlaaPairFallbacks,
+    spuMlaaPairDispatches: frame.spuAotTable?.mlaaPairDispatches,
     spuMlaaMismatches: frame.spuAotTable?.mlaaMismatches,
     spuMlaaDispatches: frame.spuAotTable?.mlaaDispatches,
     gpuMlaaDispatches: frame.spuAotTable?.gpuMlaaDispatches,
@@ -513,6 +516,8 @@ async function start() {
     spuMlaaMode: options.spuMlaaMode,
     captureSpuFault: search.has("captureSpuFault"),
     watchSpuFaultEas: search.get("watchSpuFaultEas")?.split(",").map(Number),
+    watchSpuAtomics: parseSpuAtomicPcs(search.get("watchSpuAtomics")),
+    watchPpuLoad: parsePpuLoadSample(search.get("watchPpuLoad"), search.get("watchSpuAtomics")),
     watchPpuDescriptorPublish: search.get("watchPpuDescriptorPublish")?.split(":").map(Number),
     compiledPublish: search.has("watchPpuDescriptorPublish"),
     descriptorWatchStartFlip: Number(search.get("descriptorWatchStartFlip")),

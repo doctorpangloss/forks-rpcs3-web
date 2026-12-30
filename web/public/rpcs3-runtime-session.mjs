@@ -6,6 +6,8 @@ export const spuMlaaModes = new Map([
   ["off", 0], ["verify", 1], ["hle", 2], ["edges", 3], ["runs", 4],
   ["compact", 5], ["verify-compact", 6], ["verify-transpose", 7],
   ["transpose", 8], ["hle-no-transpose", 9],
+  ["verify-pairs", 10],
+  ["hle-pairs", 11],
 ]);
 
 export function mlaaVerificationError(requested, stats) {
@@ -16,6 +18,9 @@ export function mlaaVerificationError(requested, stats) {
   if (!requested) return;
   if (!spuMlaaModes.has(requested) || requested !== stats?.mlaaMode) {
     return `Requested SPU MLAA mode ${requested}, got ${stats?.mlaaMode ?? "no telemetry"}`;
+  }
+  if (requested === "hle-pairs" && !(stats.mlaaPairDispatches > 0)) {
+    return "No SPU MLAA pair replacements executed in hle-pairs mode";
   }
   if (requested.startsWith("verify")) {
     const stage = requested.split("-")[1];

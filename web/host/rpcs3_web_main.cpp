@@ -96,6 +96,7 @@ extern atomic_t<u32> g_ppu_web_trace_delay_hits;
 extern atomic_t<u32> g_ppu_web_trace_delay_ms;
 extern atomic_t<u32> g_ppu_web_watch_address;
 extern atomic_t<u64> g_ppu_web_watch_access_sequence;
+extern void spu_web_sample_ppu_store(u32 addr, const void* bytes, u32 size, u32 instruction_pc, bool conditional);
 extern atomic_t<u32> g_spu_web_watch_ls_address;
 extern atomic_t<u32> g_spu_web_watch_dma_size;
 extern void spu_web_set_dma_capture(u32 opcode, u32 mode);
@@ -937,6 +938,7 @@ static void write_traced_guest(u32 addr, T value, u32 pc)
 		s_ppu_stores.record(addr, sizeof(T), value, pc, ppu ? ppu->id : 0);
 	}
 	write_guest_raw(addr, value, pc);
+	spu_web_sample_ppu_store(addr, &value, sizeof(value), pc, false);
 }
 
 extern "C"

@@ -45,6 +45,7 @@ import { mlaaVerificationError } from "../public/rpcs3-runtime-session.mjs";
 //   RPCS3_WATCH_SPU_DMA_EA=0x13200000   Watch SPU DMA independently of PPU tracing
 //   RPCS3_WATCH_SPU_DMA_LSA=0x3bf20   Resolve transfers covering a local-store word
 //   RPCS3_CAPTURE_SPU_FAULT=1 RPCS3_CAPTURE_SPU_DMA=fault.ls   Dump local store on DMA mapping or AOT continuation failure
+//   RPCS3_WATCH_SPU_ATOMICS=0x25e8,0x3530   Save recent committed PUTLLC changes on a fault or stall
 //   RPCS3_WATCH_SPU_FAULT_EA=0x135d0a18,0x135d0b98   Report completed SPU DMA accesses to selected words on a fault
 //   RPCS3_CAPTURE_SPU_PUT_TRANSITION=BEFORE:AFTER[:PC]   Capture a watched word change, optionally at a specific PUT instruction
 //   RPCS3_CAPTURE_SPU_PUT_PC=PC   Capture a watched DMA PUT only at the supplied SPU instruction
@@ -86,6 +87,7 @@ import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
 import { chromium } from "playwright";
 import { PNG } from "pngjs";
+import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
 import { matchesSpuCallCapture, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
   parseSpuCallReturnFilters, parseSpuFaultAddresses, parseSpuPutTransition } from "./spu-capture-options.mjs";
 
@@ -218,6 +220,8 @@ const captureDescriptorHistory = env.RPCS3_CAPTURE_DESCRIPTOR_HISTORY === "1";
 const descriptorTrace = captureSpuFault || captureDescriptorHistory;
 const captureSpuPutTransition = parseSpuPutTransition(env.RPCS3_CAPTURE_SPU_PUT_TRANSITION);
 const watchSpuFaultEas = parseSpuFaultAddresses(env.RPCS3_WATCH_SPU_FAULT_EA, descriptorTrace || captureSpuPutTransition) ?? [];
+const watchSpuAtomics = parseSpuAtomicPcs(env.RPCS3_WATCH_SPU_ATOMICS);
+if (watchSpuAtomics && !spuDmaCapturePath) throw new Error("Set RPCS3_CAPTURE_SPU_DMA to save reservation history");
 const watchPpuDescriptorPublish = parsePpuDescriptorPublish(env.RPCS3_WATCH_PPU_DESCRIPTOR_PUBLISH, descriptorTrace, watchSpuFaultEas);
 const descriptorWatchStartFlip = parseDescriptorWatchStartFlip(env.RPCS3_DESCRIPTOR_WATCH_START_FLIP, watchSpuFaultEas);
 if (captureSpuPutTransition && (!spuDmaCapturePath || !watchSpuFaultEas.length || captureSpuPutPc !== undefined)) {
@@ -348,6 +352,9 @@ const runOptions = {
   captureSpuFault,
   captureDescriptorHistory,
   watchSpuFaultEas,
+  watchSpuAtomics,
+  watchPpuLoad: parsePpuLoadSample(env.RPCS3_WATCH_PPU_LOAD, watchSpuAtomics),
+  compiledPublish: env.RPCS3_COMPILED_PUBLISH === "1",
   watchPpuDescriptorPublish,
   descriptorWatchStartFlip,
   captureSpuPutTransition,
@@ -666,7 +673,9 @@ try {
         stall = { lastFlip, lastProgress, timeoutMs: ms, detail };
         onProgress = undefined;
         // A responsive page can serialize its frames even when the worker is stalled.
-        watchdog = setTimeout(() => resolve({ ok: false, detail, frames: [] }), 3_000);
+        // failTimeout gives the worker 10s to collect a thread dump. Allow
+        // the page to finish it before falling back to an empty report.
+        watchdog = setTimeout(() => resolve({ ok: false, detail, frames: [] }), 15_000);
         page.evaluate((message) => { window.__rpcs3Runtime?.abort(message); }, detail).catch(() => {});
       }, ms);
     };
@@ -698,6 +707,12 @@ try {
       / ((pressureDuringGameplay.hostMs - pressureBeforeGameplay.hostMs) * 10)).toFixed(2)),
   };
   const spuDmaCapture = result.spuDmaCapture ?? result.shutdown?.spuDmaCapture;
+  const snapshot = result.events?.findLast(event => event.atomicTrace?.length);
+  const atomicTrace = spuDmaCapture?.atomicTrace ?? snapshot?.atomicTrace;
+  if (atomicTrace?.length && spuDmaCapturePath) {
+    await writeFile(spuDmaCapturePath + ".atomics.json", JSON.stringify(atomicTrace) + "\n", { flag: "wx" });
+    if (snapshot) delete snapshot.atomicTrace;
+  }
   const callCapture = captureSpuCall && matchesSpuCallCapture(spuDmaCapture, runOptions.watchSpuLs);
   if (spuDmaCapture && spuDmaCapturePath) {
     const { lsa, ea, watchedPc, bytes, gprs, threadId } = spuDmaCapture;

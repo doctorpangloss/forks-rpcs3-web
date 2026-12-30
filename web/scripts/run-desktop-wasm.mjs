@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { mlaaVerificationError, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
+import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
 import { encodePresentationPpm } from "./presentation-ppm.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { replayTitleBundles } from "./replay-checkpoint.mjs";
@@ -235,6 +236,8 @@ function parseArgs(argv) {
     else if (a === "--capture-spu-fault") opts.captureSpuFault = true;
     else if (a === "--capture-descriptor-history") opts.captureDescriptorHistory = true;
     else if (a === "--watch-spu-fault-ea" && argv[i + 1]) opts.watchSpuFaultEas = argv[++i];
+    else if (a === "--watch-spu-atomics" && argv[i + 1]) opts.watchSpuAtomics = parseSpuAtomicPcs(argv[++i]);
+    else if (a === "--watch-ppu-load" && argv[i + 1]) opts.watchPpuLoad = argv[++i];
     else if (a === "--mount" && argv[i + 1]) opts.mounts.push(argv[++i]);
     else throw new Error(`Unknown argument: ${a}`);
   }
@@ -295,6 +298,8 @@ function parseArgs(argv) {
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
   const descriptorTrace = opts.captureSpuFault || opts.captureDescriptorHistory;
+  if (opts.watchSpuAtomics && !opts.captureSpuDmaPath) throw new Error("Use --capture-spu-dma to save reservation history");
+  opts.watchPpuLoad = parsePpuLoadSample(opts.watchPpuLoad, opts.watchSpuAtomics);
   const watchedFaultAddresses = parseSpuFaultAddresses(opts.watchSpuFaultEas, descriptorTrace);
   opts.watchSpuFaultEas = watchedFaultAddresses;
   opts.ppuStoreHistory = parsePpuStoreHistory(opts.ppuStoreHistory, opts.tracePc);
@@ -706,6 +711,8 @@ async function main() {
       captureSpuFault: opts.captureSpuFault,
       captureDescriptorHistory: opts.captureDescriptorHistory,
       watchSpuFaultEas: opts.watchSpuFaultEas,
+      watchSpuAtomics: opts.watchSpuAtomics,
+      watchPpuLoad: opts.watchPpuLoad,
       watchPpuDescriptorPublish: opts.watchPpuDescriptorPublish,
       compiledPublish: opts.compiledPublish,
       descriptorWatchStartFlip: opts.descriptorWatchStartFlip,
@@ -929,6 +936,8 @@ async function main() {
       spuWgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
       spuMlaaVerified: lastFrameResult.spuAotTable?.mlaaVerified,
       spuMlaaVerifiedByStage: lastFrameResult.spuAotTable?.mlaaVerifiedByStage,
+      spuMlaaPairFallbacks: lastFrameResult.spuAotTable?.mlaaPairFallbacks,
+      spuMlaaPairDispatches: lastFrameResult.spuAotTable?.mlaaPairDispatches,
       spuMlaaMismatches: lastFrameResult.spuAotTable?.mlaaMismatches,
       spuMlaaDispatches: lastFrameResult.spuAotTable?.mlaaDispatches,
       gpuMlaaDispatches: lastFrameResult.spuAotTable?.gpuMlaaDispatches,
@@ -1090,6 +1099,9 @@ async function main() {
         worker.postMessage({ type: "stall-snapshot" });
         stall = await snapshot;
         faultTimeline ??= stall?.descriptorTimeline;
+        if (stall?.atomicTrace?.length && opts.captureSpuDmaPath) {
+          fs.writeFileSync(opts.captureSpuDmaPath + ".atomics.json", JSON.stringify(stall.atomicTrace) + "\n", { flag: "wx" });
+        }
       }
       writeReport({
         host: "desktop-node-wasm-dawn-webgpu",
@@ -1108,6 +1120,7 @@ async function main() {
         descriptorWatchActualFlip: lastCompletedFrame?.descriptorWatchActualFlip,
         presentationHash,
         threads: stall?.threads,
+        jobQueues: stall?.jobQueues,
         workingSet: stall?.workingSet,
         detail: error.message.split("\n", 1)[0],
         lastProgress,
@@ -1142,6 +1155,9 @@ async function main() {
     const { lsa, ea, watchedPc, bytes, gprs } = capture;
     fs.writeFileSync(opts.captureSpuDmaPath, bytes, { flag: "wx" });
     if (gprs) fs.writeFileSync(`${opts.captureSpuDmaPath}.gpr`, gprs, { flag: "wx" });
+    if (capture.atomicTrace?.length) {
+      fs.writeFileSync(opts.captureSpuDmaPath + ".atomics.json", JSON.stringify(capture.atomicTrace) + "\n", { flag: "wx" });
+    }
     const origin = opts.captureSpuFault ? `local store at SPU fault${ea ? ` (DMA address 0x${ea.toString(16)})` : ""}` :
       ea ? `DMA source 0x${ea.toString(16)}` : "live local store";
     console.error(`[desktop-wasm] Captured ${bytes.length} SPU bytes from ${origin} at LS 0x${lsa.toString(16)} for PC 0x${watchedPc.toString(16)} in ${opts.captureSpuDmaPath}`);

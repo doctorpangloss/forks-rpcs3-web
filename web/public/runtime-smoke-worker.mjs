@@ -1,6 +1,8 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
 import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
 import { ppuCodegenPolicies, spuMlaaModes } from "./rpcs3-runtime-session.mjs";
+import { readJobQueueSnapshot } from "./rpcs3-job-queue-snapshot.mjs";
+import { startAtomicTrace } from "./rpcs3-atomic-trace.mjs";
 // RPCS3 surface store effects carried by packets discarded without rendering; the next rendered frame applies them first
 let carriedSurfaceOps = [];
 import { createPpuDispatcher } from "./rpcs3-ppu-dispatcher.mjs";
@@ -112,7 +114,7 @@ function spuAotStats() {
   const verifiedStage = module._rpcs3_web_spu_mlaa_verified_stage;
   const mlaaVerifiedByStage = verifiedStage && spuMlaaMode?.startsWith("verify")
     ? { edges: verifiedStage(0) >>> 0, runs: verifiedStage(1) >>> 0,
-      compact: verifiedStage(2) >>> 0, transpose: verifiedStage(3) >>> 0 }
+      compact: verifiedStage(2) >>> 0, transpose: verifiedStage(3) >>> 0, pairs: verifiedStage(4) >>> 0 }
     : undefined;
   return {
     ...(spuAotTable || {}),
@@ -123,6 +125,8 @@ function spuAotStats() {
     mlaaMode: spuMlaaMode,
     mlaaVerified: module._rpcs3_web_spu_mlaa_verified?.() >>> 0,
     mlaaVerifiedByStage,
+    mlaaPairFallbacks: module._rpcs3_web_spu_mlaa_pair_fallbacks?.() >>> 0,
+    mlaaPairDispatches: module._rpcs3_web_spu_mlaa_pair_dispatches?.() >>> 0,
     mlaaMismatches: module._rpcs3_web_spu_mlaa_mismatches?.() >>> 0,
     mlaaDispatches: module._rpcs3_web_spu_mlaa_dispatches?.() >>> 0,
     gpuMlaaDispatches: module._rpcs3_web_gpu_mlaa_dispatches?.() >>> 0,
@@ -142,6 +146,7 @@ function frameTimings() {
   })) };
 }
 
+let readAtomicTrace;
 function readSpuDmaCapture() {
   const capture = Number(module?._rpcs3_web_spu_dma_capture_address?.() ?? 0);
   if (!capture) return undefined;
@@ -151,6 +156,7 @@ function readSpuDmaCapture() {
   return {
     lsa, ea, watchedPc, bytes: heap.slice(capture + 16, capture + 16 + size),
     threadId: module._rpcs3_web_spu_dma_capture_thread?.() >>> 0,
+    atomicTrace: readAtomicTrace?.(),
     gprs: gprs ? heap.slice(gprs, gprs + (size === 0x80000 ? 2 : 1) * 128 * 16) : undefined,
   };
 }
@@ -443,8 +449,11 @@ async function progress(includeThreads = false, includeDescriptorHistory = false
     progressInFlight = false;
     return;
   }
+  const threads = includeThreads ? module.ccall("rpcs3_web_thread_snapshot", "string", ["number"], [includeDescriptorHistory ? 3 : 0]) : "";
   scope.postMessage({
     type: includeDescriptorHistory ? "runtime-stall-snapshot" : "runtime-progress",
+    jobQueues: includeDescriptorHistory ? readJobQueueSnapshot(threads, module) : undefined,
+    atomicTrace: includeDescriptorHistory ? readAtomicTrace?.() : undefined,
     frameTimings: frameTimings(),
     descriptorTimeline: includeDescriptorHistory ? descriptorHistorySnapshot() : undefined,
     bootResult,
@@ -476,7 +485,7 @@ async function progress(includeThreads = false, includeDescriptorHistory = false
     tracePc,
     clockScale,
     traceHits: module.ccall("rpcs3_web_trace_hits", "number", [], []) >>> 0,
-    threads: includeThreads ? module.ccall("rpcs3_web_thread_snapshot", "string", ["number"], [includeDescriptorHistory ? 3 : 0]) : "",
+    threads,
     logs: diagnostics ? logs.slice(-200) : undefined,
     elapsedMs: bootStartedAt ? performance.now() - bootStartedAt : 0,
   });
@@ -1330,6 +1339,7 @@ scope.addEventListener("message", async (event) => {
     }
     module._rpcs3_web_set_spu_dma_trace_range?.(spuDmaTraceRange?.[0] ?? 0, spuDmaTraceRange?.[1] ?? 0,
       spuDmaTraceRange?.[2] ?? 0, spuDmaTraceRange?.[3] ?? 0);
+    readAtomicTrace = startAtomicTrace(module, event.data.watchSpuAtomics, event.data.watchPpuLoad);
     const faultWatch = event.data.watchSpuFaultEas ?? (event.data.watchSpuFaultEa ? [event.data.watchSpuFaultEa] : []);
     pendingDescriptorWatch = undefined;
     descriptorWatchActualFlip = undefined;
