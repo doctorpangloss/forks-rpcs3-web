@@ -18,6 +18,32 @@ it("identifies the manifest URL when an SPU bundle serves an HTML fallback", asy
 
 const recompiler = process.env.RPCS3_PS3RECOMP ?? fileURLToPath(new URL("../../build-rpcs3-native/bin/ps3recomp", import.meta.url));
 
+it.skipIf(!existsSync(recompiler))("adds offline resume points for reachable committed SPU waits, without changing straight-line code", () => {
+  const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-wait-entry-"));
+  try {
+    const image = Buffer.alloc(0x40000);
+    const rdch = channel => 0x01a00002 | (channel << 7);
+    image.writeUInt32BE(0x40200000, 0x140); // nop
+    image.writeUInt32BE(rdch(0), 0x144); // SPU_RdEventStat
+    image.writeUInt32BE(rdch(11), 0x148); // SPU_RdEventMask, non-blocking
+    image.writeUInt32BE(rdch(29), 0x14c); // SPU_RdInMbox
+    image.writeUInt32BE(2, 0x150); // stop 2
+    image.writeUInt32BE(rdch(0), 0x270); // unreachable data
+    const imagePath = join(scratch, "code.ls");
+    const catalogPath = join(scratch, "entries.json");
+    writeFileSync(imagePath, image);
+    execFileSync(recompiler, ["spu-ir", imagePath, "-o", scratch, "--entry", "0x140",
+      "--follow-direct", "--entry-catalog", catalogPath], { stdio: "pipe", env: { ...process.env, RPCS3_WASM64: "1" } });
+    const entries = JSON.parse(readFileSync(catalogPath, "utf8"));
+    expect(entries).toEqual(expect.arrayContaining([0x140, 0x144, 0x14c]));
+    expect(entries).not.toContain(0x148);
+    expect(entries).not.toContain(0x270);
+    expect(entries.length).toBe(new Set(entries).size);
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+});
+
 it.skipIf(!existsSync(recompiler))("publishes only compiled entries when optional SPU continuations fail", () => {
   const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-optional-entry-"));
   try {

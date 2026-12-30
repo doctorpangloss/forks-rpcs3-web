@@ -3094,8 +3094,19 @@ spu_program spu_recompiler_base::analyse(const be_t<u32>* ls, u32 entry_point, s
 				m_use_rc.set(pos / 4);
 		}
 
+		// The Wasm lifter commits PC and registers before a blocking event
+		// or inbox read. A checkpoint taken in that helper resumes at RDCH,
+		// even in the middle of a basic block. Give the offline compiler an
+		// additional entry without splitting the normal fall-through path.
+		const auto type = g_spu_itype.decode(data);
+		if (out_dispatch_targets && type == spu_itype::RDCH &&
+			(op.ra == SPU_RdEventStat || op.ra == SPU_RdInMbox))
+		{
+			out_dispatch_targets->push_back(pos);
+		}
+
 		// Analyse instruction
-		switch (const auto type = g_spu_itype.decode(data))
+		switch (type)
 		{
 		case spu_itype::UNK:
 		case spu_itype::DFCEQ:
