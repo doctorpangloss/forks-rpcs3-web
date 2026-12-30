@@ -1,6 +1,34 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { parsePpuLoadSample, parseSpuAtomicPcs, startAtomicTrace, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
+import { decodeMfcTrace, parsePpuLoadSample, parseSpuAtomicPcs, startAtomicTrace, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
+
+test("native MFC records decode like the worker ring, with no sample padding on short DMA", () => {
+  const native = Uint32Array.from([
+    52, 9, 3, 0x100, 0x2003, 0x2023, 1, 0xfffffffd,
+    1, 0x204, 87, 0x21a00a84, 0xa0000000, 0, 0, 0, 0xa0000000, 0, 0, 0,
+    51, 9, 2, 0x110, 0x2000, 0x3000, 48, 0xfffffffd,
+    0, 0x810, 86, 0x21a00a85, 0x112233a0, 2, 3, 4, 5, 6, 7, 0xfeffeedd,
+  ]);
+  const buffer = new SharedArrayBuffer(16 + 8192 * 80);
+  new Uint32Array(buffer, 16).set(native);
+  const read = startAtomicTrace({
+    _rpcs3_web_watch_spu_atomics: () => 16,
+    HEAPU8: new Uint8Array(buffer),
+  }, [0x100, 0x110]);
+  const events = decodeMfcTrace(native);
+  assert.deepEqual(read(), events);
+  assert.deepEqual(events.map(e => [e.direction, e.address, e.size, e.descriptorSeq]), [
+    ["PUT", "0x00002000", 48, 86], ["GET", "0x00002003", 1, 87],
+  ]);
+  assert.equal(events[0].head, "112233a0000000020000000300000004");
+  assert.equal(events[0].tail, "000000050000000600000007feffeedd");
+  assert.equal(events[1].head, "a0");
+  assert.equal(events[1].tail, "a0");
+  assert.equal(events[1].opcode, "0x21a00a84");
+  assert.equal(events[1].ls, "0x00002023");
+  assert.equal(summarizeReservationGaps(events).comparable, 0);
+  assert.throws(() => decodeMfcTrace(native.subarray(1)), /whole/);
+});
 
 test("reservation probes use distinct aligned local-store addresses and reject incompatible cores", () => {
   assert.deepEqual(parseSpuAtomicPcs("0,0x3fffc"), [0, 0x3fffc]);

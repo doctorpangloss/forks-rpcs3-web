@@ -38,13 +38,15 @@
 //   node web/scripts/query-profile.mjs capture.ls --spu-call --registers 3,7,8,10
 //   node web/scripts/query-profile.mjs fault.ls.atomics.json --atomic-trace --search 0x000025e8 --top 5
 //   node web/scripts/query-profile.mjs active.spu.json --dma-sites --top 5
+//   node web/scripts/query-profile.mjs native.mfc --atomic-trace --search 0x00003160 --top 5
 //   node web/scripts/query-profile.mjs fault.ls --spu-snapshot --ls-range 0x200:0x240 --registers 0,1,3
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
 import { snapshotJobQueues } from "../public/rpcs3-job-queue-snapshot.mjs";
-import { summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
+import { decodeMfcTrace, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
 import { summarizeDmaSites } from "./dma-sites.mjs";
+import { mfcOrder } from "./mfc-order.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { summarizeRsxTimings } from "./rsx-frame-budget.mjs";
@@ -161,6 +163,10 @@ function parseArgs(argv) {
     else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
     else if (a === "--spu-call") opts.spuCall = true;
     else if (a === "--atomic-trace") opts.atomicTrace = true;
+    else if (a === "--mfc-order") {
+      opts.atomicTrace = true;
+      opts.mfcOrder = argv[++i] ?? "";
+    }
     else if (a === "--dma-sites") opts.dmaSites = true;
     else if (a === "--queue-progress") opts.queueProgress = true;
     else if (a === "--ls-hash-ranges") opts.lsHashRanges = argv[++i];
@@ -941,7 +947,11 @@ if (!opts.files.length) {
 
 const targetFile = path.resolve(opts.files[0]);
 if (opts.atomicTrace) {
-  const events = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+  const data = fs.readFileSync(targetFile);
+  if (targetFile.endsWith(".mfc") && data.byteLength % 4) throw new Error("Truncated native MFC trace");
+  const events = targetFile.endsWith(".mfc")
+    ? decodeMfcTrace(new Uint32Array(data.buffer, data.byteOffset, data.byteLength / 4))
+    : JSON.parse(data.toString("utf8"));
   const filter = opts.search && new RegExp(opts.search, "i");
   const hits = events.filter(row => (!filter || filter.test(JSON.stringify(row))) &&
     row.flip >= opts.gameplayStartFlip && row.flip <= opts.gameplayEndFlip);
@@ -958,6 +968,7 @@ if (opts.atomicTrace) {
   }
   console.log(JSON.stringify({
     total: events.length, discontinuities, matches: hits.length, byPc,
+    ...(opts.mfcOrder !== undefined ? { order: mfcOrder(events, opts.mfcOrder) } : {}),
     reservationGaps: summarizeReservationGaps(events),
     ...(opts.queueProgress ? { queueProgress: summarizeQueueProgress(hits) } : {}),
     firstFlip: hits[0]?.flip, lastFlip: hits.at(-1)?.flip,

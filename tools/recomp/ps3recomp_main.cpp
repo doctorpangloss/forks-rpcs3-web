@@ -35,6 +35,7 @@
 
 extern void ppu_initialize_modules(struct ppu_linkage_info* link);
 extern const ppu_decoder<ppu_iname> g_ppu_iname;
+extern const ppu_decoder<ppu_itype> g_ppu_itype;
 extern const spu_decoder<spu_itype> g_spu_itype;
 
 namespace
@@ -595,7 +596,7 @@ namespace
 			"  ps3recomp spu-overlay <module_or_file> -o <local_store.ls> (--range <guest_start:end> | --file-range <start:end>) --load-at <ls_address> [--base-image <local_store.ls>] [--sdata] [--zlib-offset <offset>]\n"
 			"  ps3recomp find-bytes <file> --signature <hex_bytes> [--zlib-streams] [--sdata]\n"
 			"  ps3recomp spu-jobs <archive> -o <image_dir> [--base-image <local_store.ls>] [--sdata]\n"
-			"  ps3recomp disasm   <in.ps3r|elf> --range START:END [--data] [--prx-base 0x28000000] [--relocatable]\n"
+			"  ps3recomp disasm   <in.ps3r|elf> --range START:END [--data | --branches-to ADDRESS ...] [--prx-base 0x28000000] [--relocatable]\n"
 			"  ps3recomp plan     <in.ps3r|elf> -o <plan.json> [--prx-base 0x28000000] [--relocatable] [--shard-blocks 2048] [--plan-range START:END]\n"
 			"  ps3recomp lift     <in.ps3r|elf> -o <lifted_dir> [--frontend llvm-ir|ghidra-cpp] [--shard-blocks 2048] [--relocatable]\n"
 			"    --observe-ppu PC   Instrument this guest instruction in a diagnostic build or lift (repeatable).\n"
@@ -651,6 +652,7 @@ int main(int argc, char** argv)
 	uint32_t prx_base = 0;
 	bool relocatable_wasm = false;
 	bool data_range = false;
+	std::set<u32> branch_targets;
 	bool shard_blocks_explicit = false;
 	bool frontend_explicit = false;
 	std::string shard_filter;
@@ -740,6 +742,18 @@ int main(int argc, char** argv)
 		else if (arg == "--prx-base" && i + 1 < argc) prx_base = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
 		else if (arg == "--relocatable") relocatable_wasm = true;
 		else if (arg == "--data") data_range = true;
+		else if (arg == "--branches-to" && cmd == "disasm" && i + 1 < argc)
+		{
+			const char* text = argv[++i];
+			char* end = nullptr;
+			const auto target = std::strtoull(text, &end, 0);
+			if (end == text || *end || target > 0xffffffffull || (target & 3))
+			{
+				std::cerr << "[disasm] invalid branch target: " << text << "\n";
+				clean_exit(2);
+			}
+			branch_targets.insert(static_cast<u32>(target));
+		}
 		else if (arg == "--frontend" && i + 1 < argc)
 		{
 			const std::string fe = argv[++i];
@@ -1110,6 +1124,11 @@ int main(int argc, char** argv)
 
 	if (cmd == "disasm")
 	{
+		if (data_range && !branch_targets.empty())
+		{
+			std::cerr << "[disasm] --branches-to requires instructions, not --data\n";
+			clean_exit(2);
+		}
 		if (plan_ranges.size() != 1 || plan_ranges[0].first >= plan_ranges[0].second)
 		{
 			std::cerr << "disasm requires exactly one --range START:END\n";
@@ -1166,17 +1185,31 @@ int main(int argc, char** argv)
 
 		json << "{\"module\":\"" << desc.name << "\",\"begin\":" << begin << ",\"end\":" << end << ",\"instructions\":[";
 		bool first = true;
-		for (uint32_t addr = begin; addr < end; addr += 4)
+		for (u64 offset = begin; offset + 4 <= end; offset += 4)
 		{
+			const u32 addr = static_cast<u32>(offset);
 			uint32_t word = 0;
 			if (!desc.read_u32_be(addr, word))
 			{
 				continue;
 			}
 			const ppu_opcode_t op{word};
+			u32 target = 0;
+			if (!branch_targets.empty())
+			{
+				const auto type = g_ppu_itype.decode(word);
+				if (type != ppu_itype::B && type != ppu_itype::BC)
+					continue;
+				target = (op.aa ? 0 : addr) + (type == ppu_itype::B ? +op.bt24 : +op.bt14);
+				if (!branch_targets.contains(target))
+					continue;
+			}
 			if (!first) json << ',';
 			first = false;
-			json << "{\"addr\":" << addr << ",\"word\":" << word << ",\"opcode\":\"" << g_ppu_iname.decode(word)
+			json << "{\"addr\":" << addr << ",\"word\":" << word;
+			if (!branch_targets.empty())
+				json << ",\"target\":" << target << ",\"link\":" << (op.lk ? "true" : "false");
+			json << ",\"opcode\":\"" << g_ppu_iname.decode(word)
 			     << "\",\"rd\":" << +op.rd << ",\"ra\":" << +op.ra << ",\"rb\":" << +op.rb
 			     << ",\"simm16\":" << op.simm16 << ",\"bt24\":" << op.bt24 << '}';
 		}

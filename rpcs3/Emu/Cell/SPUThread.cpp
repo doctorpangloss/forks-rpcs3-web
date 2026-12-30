@@ -62,6 +62,58 @@
 #endif
 #endif
 
+// The same trace layout is consumed in a worker and from an opt-in native
+// reference run. A sequence orders observations, not the start of each DMA.
+// See web/public/rpcs3-atomic-trace.mjs.
+struct spu_mfc_trace_slot
+{
+	std::atomic<u32> sequence{0};
+	u32 flip, thread, pc, line, stamp_lo, stamp_hi, count;
+	struct { u32 offset, before, after; } changes[4];
+
+	void reservation(const spu_thread& spu, u32 address, const decltype(spu_thread::rdata)& before, const decltype(spu_thread::rdata)& after)
+	{
+		thread = spu.id;
+		pc = spu.pc;
+		line = address;
+		stamp_lo = static_cast<u32>(spu.rtime);
+		stamp_hi = static_cast<u32>(spu.rtime >> 32);
+		count = 0;
+		for (u32 offset = 0; offset < 128; offset += 4)
+		{
+			be_t<u32> old_word, new_word;
+			std::memcpy(&old_word, reinterpret_cast<const u8*>(&before) + offset, 4);
+			std::memcpy(&new_word, reinterpret_cast<const u8*>(&after) + offset, 4);
+			if (old_word == new_word)
+				continue;
+			const u32 index = count++;
+			if (index < std::size(changes))
+				changes[index] = {offset, +old_word, +new_word};
+		}
+	}
+
+	void dma(const spu_thread& spu, u32 ea, u32 lsa, u32 size, const u8* bytes, bool get, u32 descriptor_seq)
+	{
+		thread = spu.id;
+		pc = spu.pc;
+		line = ea;
+		stamp_lo = lsa;
+		stamp_hi = size;
+		count = 0xfffffffdu;
+		// Encode both ends of the transfer, including short and unaligned
+		// ones. Stay inside this fragment even for a wrapped local store.
+		std::array<be_t<u32>, 8> sample{};
+		const u32 n = std::min<u32>(size, 16);
+		std::memcpy(sample.data(), bytes, n);
+		std::memcpy(sample.data() + 4, bytes + size - n, n);
+		changes[0] = {static_cast<u32>(get), spu.gpr[0]._u32[3], descriptor_seq};
+		changes[1] = {+spu._ref<be_t<u32>>(pc & 0x3fffc), +sample[0], +sample[1]};
+		changes[2] = {+sample[2], +sample[3], +sample[4]};
+		changes[3] = {+sample[5], +sample[6], +sample[7]};
+	}
+};
+static_assert(sizeof(spu_mfc_trace_slot) == 20 * sizeof(u32));
+
 // Hash the same aligned span for the PPU publication and the SPU transfer.
 // A transfer that covers only part of the span still reports the watched word.
 static u64 descriptor_fingerprint(const u8* bytes)
@@ -1913,13 +1965,7 @@ static std::array<spu_web_fault_ea_slot, 128> g_spu_web_fault_ea_history{};
 // A bounded diagnostic trace of committed reservation deltas. Capture these
 // while holding the line, before another SPU can claim or retire a job on it.
 // Only the JS reader accesses a published slot, checking its sequence twice.
-struct spu_web_atomic_slot
-{
-	std::atomic<u32> sequence{0};
-	u32 flip, thread, pc, line, stamp_lo, stamp_hi, count;
-	struct { u32 offset, before, after; } changes[4];
-};
-static_assert(sizeof(spu_web_atomic_slot) == 20 * sizeof(u32));
+using spu_web_atomic_slot = spu_mfc_trace_slot;
 struct spu_web_atomic_history
 {
 	std::array<u32, 8> pcs;
@@ -2021,7 +2067,9 @@ void spu_web_sample_ppu_store(u32 addr, const void* bytes, u32 size, u32 instruc
 {
 	auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire);
 	const u32 line = addr & ~127u;
-	if (!history || !line || history->recent_line(line).load(std::memory_order_relaxed) != line ||
+	// Include command publication via stdcx. even for a command buffer never
+	// reserved by an SPU. Its queue header usually occupies a different line.
+	if (!history || !line || (!(conditional && size == 8) && history->recent_line(line).load(std::memory_order_relaxed) != line) ||
 		!size || size > 8 || (addr & 127) + size > 128)
 		return;
 	const auto* ppu = get_current_cpu_thread<ppu_thread>();
@@ -2043,7 +2091,7 @@ void spu_web_sample_ppu_store(u32 addr, const void* bytes, u32 size, u32 instruc
 	slot->changes[0] = {addr & 127, static_cast<u32>(+value >> 32), static_cast<u32>(+value)};
 	slot->changes[1] = {0, size, static_cast<u32>(conditional)};
 	slot->changes[2] = {0, static_cast<u32>(ppu->lr), static_cast<u32>(ppu->cia)};
-	slot->changes[3] = {};
+	slot->changes[3] = {0, static_cast<u32>(g_spu_web_fault_ea_sequence.load(std::memory_order_relaxed)), 0};
 	slot->sequence.store(seq, std::memory_order_release);
 }
 
@@ -2057,25 +2105,21 @@ void spu_web_sample_ppu_store(u32 addr, const void* bytes, u32 size, u32 instruc
 	auto* writable = spu_web_claim_atomic_slot(history, seq);
 	if (!writable)
 		return;
-	auto& slot = *writable;
-	slot.thread = spu.id;
-	slot.pc = spu.pc;
-	slot.line = line;
-	slot.stamp_lo = static_cast<u32>(spu.rtime);
-	slot.stamp_hi = static_cast<u32>(spu.rtime >> 32);
-	slot.count = 0;
-	for (u32 offset = 0; offset < 128; offset += 4)
+	writable->reservation(spu, line, before, after);
+	writable->sequence.store(seq, std::memory_order_release);
+}
+
+[[gnu::noinline]] static void spu_web_trace_mfc(spu_web_atomic_history& history,
+	const spu_thread& spu, u32 ea, u32 lsa, u32 size, const u8* bytes, bool get)
+{
+	if (std::ranges::find(history.pcs, spu.pc) == history.pcs.end())
+		return;
+	const u32 seq = history.next.fetch_add(1, std::memory_order_relaxed) + 1;
+	if (auto* slot = spu_web_claim_atomic_slot(history, seq))
 	{
-		be_t<u32> old_word, new_word;
-		std::memcpy(&old_word, reinterpret_cast<const u8*>(&before) + offset, 4);
-		std::memcpy(&new_word, reinterpret_cast<const u8*>(&after) + offset, 4);
-		if (old_word == new_word)
-			continue;
-		const u32 index = slot.count++;
-		if (index < std::size(slot.changes))
-			slot.changes[index] = {offset, +old_word, +new_word};
+		slot->dma(spu, ea, lsa, size, bytes, get, static_cast<u32>(g_spu_web_fault_ea_sequence.load(std::memory_order_relaxed)));
+		slot->sequence.store(seq, std::memory_order_release);
 	}
-	slot.sequence.store(seq, std::memory_order_release);
 }
 
 static void spu_web_record_fault_ea_event(u64 sequence, const spu_web_completed_dma& dma, bool ppu_publish = false)
@@ -6255,6 +6299,92 @@ void spu_thread::push_snr(u32 number, u32 value)
 }
 #endif
 
+#ifndef RPCS3_WEB
+// Collect the reference run without synchronous logging in a reservation or
+// DMA operation. Slots are never reused. Flush completed slots once on the
+// first matching event after the requested interval, outside the measured run.
+struct native_spu_mfc_trace
+{
+	std::array<u32, 8> pcs;
+	u32 first, last;
+	const char* path;
+	std::atomic<u32> next{0};
+	std::atomic_flag closed{};
+	std::array<spu_mfc_trace_slot, 32768> slots;
+
+	static std::unique_ptr<native_spu_mfc_trace> create()
+	{
+		const char* setting = std::getenv("RPCS3_NATIVE_SPU_MFC_TRACE");
+		if (!setting)
+			return {};
+		auto result = std::make_unique<native_spu_mfc_trace>();
+		result->path = std::getenv("RPCS3_NATIVE_SPU_MFC_OUT");
+		int consumed = 0;
+		if (!result->path || !*result->path || std::sscanf(setting, "%u:%u:%n", &result->first, &result->last, &consumed) != 2 ||
+			!consumed || result->first > result->last)
+			fmt::throw_exception("Expected first:last:pc[,pc...] and RPCS3_NATIVE_SPU_MFC_OUT");
+		setting += consumed;
+		result->pcs.fill(umax);
+		for (u32 i = 0;; ++i)
+		{
+			unsigned pc = 0;
+			if (i == result->pcs.size() || std::sscanf(setting, "%x%n", &pc, &consumed) != 1 || (pc & 3) || pc >= SPU_LS_SIZE ||
+				std::ranges::find(result->pcs, pc) != result->pcs.end())
+				fmt::throw_exception("Expected 1 to 8 unique hexadecimal SPU instruction addresses");
+			result->pcs[i] = pc;
+			setting += consumed;
+			if (!*setting)
+				break;
+			if (*setting++ != ',')
+				fmt::throw_exception("Expected comma-separated SPU instruction addresses");
+		}
+		return result;
+	}
+
+	void finish()
+	{
+		if (closed.test_and_set(std::memory_order_relaxed))
+			return;
+		auto* file = std::fopen(path, "wb");
+		if (!file)
+		{
+			std::fprintf(stderr, "Failed to open MFC trace %s\n", path);
+			return;
+		}
+		const u32 total = next.load();
+		u32 written = 0;
+		for (const auto& slot : slots)
+		{
+			if (slot.sequence.load(std::memory_order_acquire) && std::fwrite(&slot, sizeof(slot), 1, file) == 1)
+				written++;
+		}
+		const int error = std::fclose(file);
+		std::fprintf(stderr, "RPCS3 native MFC trace: events=%u written=%u close=%d\n", total, written, error);
+	}
+
+	template <typename F>
+	void record(const spu_thread& spu, F fill)
+	{
+		if (closed.test(std::memory_order_relaxed) || std::ranges::find(pcs, spu.pc) == pcs.end())
+			return;
+		const auto flip = utils::frame_timing::position();
+		if (flip < first)
+			return;
+		if (flip > last)
+			return finish();
+		const u32 index = next.fetch_add(1, std::memory_order_relaxed);
+		if (index >= slots.size())
+			return;
+		auto& slot = slots[index];
+		slot.flip = static_cast<u32>(flip);
+		fill(slot);
+		slot.sequence.store(index + 1, std::memory_order_release);
+	}
+};
+
+static const auto g_native_spu_mfc_trace = native_spu_mfc_trace::create();
+#endif
+
 void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8* ls)
 {
 	perf_meter<"DMA"_u32> perf_;
@@ -6351,11 +6481,19 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 		u16 size;
 		const u8* word;
 		bool is_get;
-		int exception_depth = word ? std::uncaught_exceptions() : 0;
+		const u8* payload;
+		int exception_depth = word || payload ? std::uncaught_exceptions() : 0;
 
 		~completed_dma_probe()
 		{
-			if (!word || std::uncaught_exceptions() != exception_depth)
+			if ((!word && !payload) || std::uncaught_exceptions() != exception_depth)
+				return;
+			if (payload)
+				g_native_spu_mfc_trace->record(*spu, [&](spu_mfc_trace_slot& slot)
+				{
+					slot.dma(*spu, ea - offset, lsa, size, payload, is_get, 0);
+				});
+			if (!word)
 				return;
 			static atomic_t<u32> samples[2]{};
 			if (samples[is_get].fetch_add(1) >= 1024)
@@ -6373,7 +6511,8 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 				static_cast<unsigned long long>(fingerprint), span.c_str());
 		}
 	} dma_probe{_this, args.eal + watched_offset, args.lsa & (SPU_LS_SIZE - 1), watched_offset, args.size,
-		watched && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr, is_get};
+		watched && probe_lsa <= SPU_LS_SIZE - sizeof(u32) ? ls + probe_lsa : nullptr, is_get,
+		g_native_spu_mfc_trace && _this && ls && args.cmd != MFC_SDCRZ_CMD ? ls + (args.lsa & (SPU_LS_SIZE - 1)) : nullptr};
 #endif
 #ifdef RPCS3_WEB
 	if (const u32 watch = g_spu_web_watch_ls_address; watch < SPU_LS_SIZE && is_get && _this && g_spu_web_capture_mode.load() != spu_web_capture_mode::fault) [[unlikely]]
@@ -6527,6 +6666,8 @@ void spu_thread::do_dma_transfer(spu_thread* _this, const spu_mfc_cmd& args, u8*
 			spu_web_copy_dma<false>(_this, eal, lsa, dst, src, args.size);
 		spu_web_trace_dma_watch(_this, eal, lsa, args.size, is_get ? dst : src, is_get,
 			/*record_history=*/true, /*descriptors_recorded=*/true);
+		if (auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire); history && _this) [[unlikely]]
+			spu_web_trace_mfc(*history, *_this, eal, lsa, args.size, is_get ? dst : src, is_get);
 		return;
 	}
 #endif
@@ -8378,6 +8519,12 @@ bool spu_thread::do_putllc(const spu_mfc_cmd& args)
 				const u32 lsa = args.lsa & 0x3ff80;
 				spu_web_trace_dma_watch(this, addr, lsa, 128, _ptr<u8>(lsa), false, false);
 			}
+#else
+			if (g_native_spu_mfc_trace) [[unlikely]]
+				g_native_spu_mfc_trace->record(*this, [&](spu_mfc_trace_slot& slot)
+				{
+					slot.reservation(*this, addr, rdata, _ref<spu_rdata_t>(args.lsa & 0x3ff80));
+				});
 #endif
 			if (raddr != spurs_addr || pc != 0x11e4)
 			{

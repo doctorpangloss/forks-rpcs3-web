@@ -1,4 +1,4 @@
-// Matches spu_web_atomic_slot. A writer claims a slot with UINT32_MAX,
+// Matches spu_mfc_trace_slot. A writer claims a slot with UINT32_MAX,
 // writes the completed PUTLLC delta, then publishes its sequence number.
 const words = 20;
 const slots = 8192;
@@ -102,34 +102,47 @@ export function startAtomicTrace(module, pcs, ppuSample) {
   if (ppuSample && !module._rpcs3_web_watch_ppu_load?.(...ppuSample)) {
     throw new Error("This core cannot observe compiled PPU loads");
   }
-  return () => {
-    const view = new Uint32Array(module.HEAPU8.buffer, ptr, slots * words);
-    const events = [];
-    for (let i = 0; i < view.length; i += words) {
-      const seq = Atomics.load(view, i);
-      if (!seq || seq === 0xffffffff) continue;
-      const [, flip, thread, pc, line, lo, hi, count] = view.subarray(i, i + 8);
-      const changes = [];
-      for (let j = i + 8; j < i + 8 + Math.min(4, count) * 3; j += 3) {
-        changes.push([hex(line + view[j]), hex(view[j + 1]), hex(view[j + 2])]);
-      }
+  return () => decodeMfcTrace(new Uint32Array(module.HEAPU8.buffer, ptr, slots * words));
+}
+
+export function decodeMfcTrace(view) {
+  if (!(view instanceof Uint32Array) || !view.length || view.length % words) {
+    throw new Error("Expected whole, nonempty MFC trace slots");
+  }
+  const events = [];
+  for (let i = 0; i < view.length; i += words) {
+    const seq = Atomics.load(view, i);
+    if (!seq || seq === 0xffffffff) continue;
+    const [, flip, thread, pc, line, lo, hi, count] = view.subarray(i, i + 8);
+    const id = { seq, flip, thread: hex(thread), pc: hex(pc) };
+    if (count === 0xfffffffd) {
+      const [get, lr, descriptorSeq, opcode, ...payload] = view.subarray(i + 8, i + words);
       if (Atomics.load(view, i) !== seq) continue;
-      const common = { seq, flip, thread: hex(thread), pc: hex(pc), line: hex(line),
-        stamp: "0x" + hi.toString(16) + lo.toString(16).padStart(8, "0") };
-      if (count === 0xffffffff) {
-        events.push({ ...common, address: changes[0][0], result: changes[0][1],
-          descriptorSeq: Number(changes[1][1]), words: changes.map(c => c[2]),
-          stable: !(lo & 127) && lo === Number(changes[2][1]) && hi === Number(changes[3][1]) });
-      } else if (count === 0xfffffffe) {
-        const size = Number(changes[1][1]);
-        const value = changes[0][1].slice(2) + changes[0][2].slice(2);
-        events.push({ ...common, address: changes[0][0], size, store: "0x" + value.slice(-2 * size),
-          conditional: Boolean(Number(changes[1][2])), lr: changes[2][1], cia: changes[2][2] });
-      } else {
-        events.push({ ...common, count, changes });
-      }
+      const sample = payload.map(v => hex(v).slice(2)).join("");
+      const length = Math.min(hi, 16) * 2;
+      events.push({ ...id, direction: get ? "GET" : "PUT", address: hex(line), ls: hex(lo), size: hi,
+        lr: hex(lr), descriptorSeq, opcode: hex(opcode), head: sample.slice(0, length), tail: sample.slice(32, 32 + length) });
+      continue;
     }
-    events.sort((a, b) => a.seq - b.seq);
-    return events;
-  };
+    const changes = [];
+    for (let j = i + 8; j < i + 8 + Math.min(4, count) * 3; j += 3) {
+      changes.push([hex(line + view[j]), hex(view[j + 1]), hex(view[j + 2])]);
+    }
+    if (Atomics.load(view, i) !== seq) continue;
+    const common = { ...id, line: hex(line), stamp: "0x" + hi.toString(16) + lo.toString(16).padStart(8, "0") };
+    if (count === 0xffffffff) {
+      events.push({ ...common, address: changes[0][0], result: changes[0][1],
+        descriptorSeq: Number(changes[1][1]), words: changes.map(c => c[2]),
+        stable: !(lo & 127) && lo === Number(changes[2][1]) && hi === Number(changes[3][1]) });
+    } else if (count === 0xfffffffe) {
+      const size = Number(changes[1][1]);
+      const value = changes[0][1].slice(2) + changes[0][2].slice(2);
+      events.push({ ...common, address: changes[0][0], size, store: "0x" + value.slice(-2 * size),
+        conditional: Boolean(Number(changes[1][2])), lr: changes[2][1], cia: changes[2][2], descriptorSeq: Number(changes[3][1]) });
+    } else {
+      events.push({ ...common, count, changes });
+    }
+  }
+  events.sort((a, b) => a.seq - b.seq);
+  return events;
 }

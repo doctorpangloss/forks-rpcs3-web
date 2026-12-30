@@ -17,6 +17,8 @@ if (!target || !directory || !config) throw new Error("usage: run-native-perform
 // RPCS3_NATIVE_SPU_DMA_PROBE=put:PC:OFFSET samples a completed PUT's local-store word.
 // RPCS3_NATIVE_SPU_DMA_PROBE=ea:ADDRESS samples both DMA directions at a guest address.
 // RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP=N arms the native DMA probe after flip N.
+// RPCS3_NATIVE_SPU_MFC_TRACE=FIRST:LAST:PC[,PC...] records PUTLLC and DMA completions.
+// RPCS3_NATIVE_SPU_MFC_OUT=/path/to/native.mfc saves the bounded trace for query-profile.mjs.
 // RPCS3_NATIVE_SPU_DMA_PROBE_SHAPE=LSA:SIZE selects a transfer shape in hexadecimal.
 // RPCS3_NATIVE_SPU_DMA_PROBE_CODE=LS_OFFSET:WORD_PAIR requires two adjacent big-endian instruction words.
 // RPCS3_NATIVE_PPU_PUBLISH_PROBE=PC:REGISTER:OFFSET:ADDRESS samples the word at register + offset.
