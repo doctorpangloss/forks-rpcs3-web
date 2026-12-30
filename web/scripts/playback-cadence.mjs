@@ -97,6 +97,7 @@ export function probeCanvas(seconds) {
   const context = canvas.getContext("2d", { willReadFrequently: true });
   let previous, first, last, lastChange, longest = 0, cost = 0;
   let samples = 0, changes = 0, black = 0, motion = 0;
+  const holds = [];
   const start = window.__rpcs3Playable.status();
   return new Promise((resolve, reject) => {
     function tick(t) {
@@ -114,7 +115,11 @@ export function probeCanvas(seconds) {
         lastChange ??= t;
         longest = Math.max(longest, t - lastChange);
         if (!lit) black++;
-        if (changed) { changes++; lastChange = t; }
+        if (changed) {
+          if (changes) holds.push(t - lastChange);
+          changes++;
+          lastChange = t;
+        }
         if (changed >= canvas.width * canvas.height * 0.01) motion++;
         samples++;
         previous = pixels;
@@ -124,11 +129,15 @@ export function probeCanvas(seconds) {
         if (elapsed < seconds * 1000) return requestAnimationFrame(tick);
         const end = window.__rpcs3Playable.status();
         const rate = n => Math.round(100000 * n / elapsed) / 100;
+        holds.sort((a, b) => a - b);
+        const percentile = p => holds.length ? Number(holds[Math.ceil(p * holds.length) - 1].toFixed(2)) : null;
         resolve({
           firstFlip: start.frames, lastFlip: end.frames, elapsedMs: Math.round(elapsed),
           samples, changes, black, sampleHz: rate(samples - 1),
           canvasChangesPerSecond: rate(changes), onePercentAreaChangesPerSecond: rate(motion),
           notificationsPerSecond: rate(end.presented - start.presented),
+          holdP50Ms: percentile(0.5), holdP95Ms: percentile(0.95), holdP99Ms: percentile(0.99),
+          holdsOver40ms: holds.filter(ms => ms > 40).length,
           longestHoldMs: Math.round(longest), meanProbeMs: Math.round(100 * cost / samples) / 100,
         });
       } catch (err) { reject(err); }

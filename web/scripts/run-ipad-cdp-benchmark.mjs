@@ -79,6 +79,7 @@ function parseArgs(argv) {
     throw new Error("Touch calibration must be between 0 and 30 seconds");
   }
   if (opts.touchProbeSeconds && opts.probeSeconds) throw new Error("Choose one probe at a time");
+  if (opts.touchProbeSeconds && opts.livePad) throw new Error("Calibrate touch separately from pad replay");
   return opts;
 }
 
@@ -227,16 +228,19 @@ async function main() {
   await cdp.connect();
   await cdp.send("Runtime.enable");
   await cdp.send("Page.enable");
-  if (opts.probeSeconds || opts.touchProbeSeconds) {
+  async function runProbe() {
     const probe = opts.touchProbeSeconds ? sampleTouch : probeCanvas;
     const seconds = opts.touchProbeSeconds || opts.probeSeconds;
-    const result = await cdp.evalJson(`(${probe})(${seconds})`, true, 15000 + seconds * 1000);
-    const summary = JSON.stringify(result, null, 2);
-    if (opts.summaryOut) await writeFile(opts.summaryOut, summary + "\n");
-    console.log(summary);
-    cdp.close();
-    return;
+    try {
+      const result = await cdp.evalJson(`(${probe})(${seconds})`, true, 15000 + seconds * 1000);
+      const summary = JSON.stringify(result, null, 2);
+      if (opts.summaryOut) await writeFile(opts.summaryOut, summary + "\n");
+      console.log(summary);
+    } finally {
+      cdp.close();
+    }
   }
+  if (opts.touchProbeSeconds || (opts.probeSeconds && !opts.livePad)) return runProbe();
   if (opts.inspect) {
     if (opts.traceOut) {
       const trace = await cdp.evalJson("window.__rpcs3Playable.exportInputTrace()");
@@ -355,6 +359,7 @@ async function main() {
       !Number.isSafeInteger(e.frame) || e.frame < (entries[i - 1]?.frame ?? 0))) throw new Error("Invalid relative pad trace");
     await cdp.evalJson(`(() => {
       const game = window.__rpcs3Playable;
+      if (document.hidden || game?.status().state !== "running") throw new Error("Live input needs foreground gameplay");
       const initial = game.status().frames;
       const entries = ${JSON.stringify(entries)};
       let next = 0;
@@ -366,6 +371,7 @@ async function main() {
       drive();
       return initial;
     })()`, false);
+    if (opts.probeSeconds) return runProbe();
   }
 
   async function tapKey(code, holdMs = 140) {

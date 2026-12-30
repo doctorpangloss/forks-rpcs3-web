@@ -111,6 +111,8 @@ test("a 60 Hz probe sees a 1.5 Hz game behind a 30 Hz submission stream", async 
   assert.equal(stats.sampleHz, 60);
   assert.equal(stats.canvasChangesPerSecond, 1.5);
   assert.equal(stats.longestHoldMs, 667);
+  assert.equal(stats.holdP95Ms, 666.67);
+  assert.equal(stats.holdsOver40ms, 14);
   document.hidden = true;
   await assert.rejects(probe(1), /hidden/);
 });
