@@ -1055,6 +1055,7 @@ struct alignas(128) spu_web_dispatch_stats
 	std::array<atomic_t<u64>, 2> dma_full_lines{};
 	std::array<atomic_t<u64>, 2> dma_partial_lines{};
 	std::array<atomic_t<u64>, 2> dma_reservation_slow_paths{};
+	std::array<atomic_t<u64>, 2> dma_grouped_copies{};
 	atomic_t<u64> dma_locked_list_batches{0};
 	struct dma_site
 	{
@@ -1274,7 +1275,7 @@ std::string spu_web_dispatch_profile_report()
 		}
 	}
 	report += "]}";
-	std::array<u64, 2> full_lines{}, partial_lines{}, slow_paths{};
+	std::array<u64, 2> full_lines{}, partial_lines{}, slow_paths{}, grouped{};
 	u64 locked_list_batches = 0;
 	for (const auto& slot : g_spu_web_stats)
 	{
@@ -1284,12 +1285,14 @@ std::string spu_web_dispatch_profile_report()
 			full_lines[direction] += slot.dma_full_lines[direction].load();
 			partial_lines[direction] += slot.dma_partial_lines[direction].load();
 			slow_paths[direction] += slot.dma_reservation_slow_paths[direction].load();
+			grouped[direction] += slot.dma_grouped_copies[direction].load();
 		}
 	}
 	fmt::append(report, R"(,"dmaCopyLines":{"get":{"full":%u,"partial":%u},"put":{"full":%u,"partial":%u}})",
 		full_lines[0], partial_lines[0], full_lines[1], partial_lines[1]);
 	fmt::append(report, R"(,"dmaReservationSlowPaths":{"get":%u,"put":%u})", slow_paths[0], slow_paths[1]);
 	fmt::append(report, R"(,"dmaLockedListBatches":%u)", locked_list_batches);
+	fmt::append(report, R"(,"dmaGroupedCopies":{"get":%u,"put":%u})", grouped[0], grouped[1]);
 	spu_web_append_dma_sites(report);
 	if constexpr (g_spu_web_cache_profile_enabled)
 	{
@@ -2555,19 +2558,25 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_reservation_trace_us(u32 
 	g_spu_web_reservation_trace_us = minimum_us;
 }
 
-// Single diagnostic mask collapsing all 7 per-DMA watch/profile/trace atomics into 1 relaxed load.
-static std::atomic<u32> g_spu_web_dma_diag_mask{0};
+static inline bool spu_web_observe_dma(const spu_thread& spu)
+{
+	if (auto* history = g_spu_web_atomic_history.load(std::memory_order_acquire)) [[unlikely]]
+	{
+		if (std::ranges::find(history->pcs, spu.pc) != history->pcs.end())
+			return true;
+	}
+	return g_spu_web_capture_mode.load() != spu_web_capture_mode::disabled ||
+		g_spu_web_watch_ls_address.load() < SPU_LS_SIZE || spu_web_dma_watch_address() ||
+		g_spu_web_fault_watch_eas.front().load(std::memory_order_relaxed) ||
+		g_spu_web_reservation_trace_us.load(std::memory_order_relaxed);
+}
 
 // Rank-1 single-4K-page wasm64 main-RAM GET/PUT fast path for direct spu_exec_mfc_cmd.
 // Falls through to process_mfc_cmd() for queued/multi-page/reserved/RSX/MMIO/diagnostic transfers.
 extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
 {
 #ifdef RPCS3_WEB_MEMORY64
-	if (spu.mfc_size != 0 || g_spu_web_dma_diag_mask.load(std::memory_order_relaxed) != 0) [[unlikely]]
-		return false;
-	if (g_spu_web_capture_mode.load() != spu_web_capture_mode::disabled
-		|| g_spu_web_watch_ls_address.load() < SPU_LS_SIZE || spu_web_dma_watch_address()
-		|| g_spu_web_fault_watch_eas.front().load(std::memory_order_relaxed)) [[unlikely]]
+	if (spu.mfc_size != 0 || spu_web_observe_dma(spu) || g_spu_web_dispatch_profile.load()) [[unlikely]]
 		return false;
 	const u32 cmd_base = spu.ch_mfc_cmd.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK);
 	if (cmd_base != MFC_GET_CMD && cmd_base != MFC_PUT_CMD)
@@ -3042,7 +3051,7 @@ static u64 spu_web_dma_site_key(const spu_thread& spu)
 	return (static_cast<u64>(tag) << 32) | ((spu.gpr[0]._u32[3] & 0x3fffc) << 14) | (pc >> 2);
 }
 
-static void spu_web_record_dma_site(spu_web_dispatch_stats& stats, u32 direction, u64 key, u32 bytes, u64 elapsed_ns, u32 slow_paths)
+static void spu_web_record_dma_site(spu_web_dispatch_stats& stats, u32 direction, u64 key, u32 bytes, u64 elapsed_ns, u32 slow_paths, u32 elements = 1)
 {
 	auto& table = stats.dma_sites[direction];
 	const u32 hash = static_cast<u32>((key ^ (key >> 32)) * 2654435761u) >> 24;
@@ -3056,12 +3065,55 @@ static void spu_web_record_dma_site(spu_web_dispatch_stats& stats, u32 direction
 			entry.elapsed_ns += elapsed_ns;
 			if (slow_paths)
 				entry.contended++;
-			entry.calls++;
+			entry.calls += elements;
 			return;
 		}
 	}
-	stats.dma_site_drops++;
+	stats.dma_site_drops += elements;
 }
+
+// Sample once per group, weighting calls and bytes by the number of
+// elements. Charge elapsed time once and count only successful groups.
+// Failed attempts are accounted for by their normal per-element replay.
+struct spu_web_list_profile
+{
+	spu_web_dispatch_stats* stats = nullptr;
+	u64 site = 0;
+	double begin = 0;
+
+	explicit spu_web_list_profile(const spu_thread& spu)
+	{
+		if (!g_spu_web_dispatch_profile.load()) [[likely]] return;
+		stats = &g_spu_web_stats[spu.index % g_spu_web_stats.size()];
+		static thread_local u32 clock = 0;
+		clock = clock * 1664525u + 1013904223u;
+		if ((clock >> 24) == (spu.index & 255))
+		{
+			site = spu_web_dma_site_key(spu);
+			begin = emscripten_get_now();
+		}
+	}
+
+	template <typename Element>
+	[[gnu::noinline]] void record(u32 direction, const Element* items, u32 count, u32 size) const
+	{
+		if (site)
+			spu_web_record_dma_site(*stats, direction, site, count * size,
+				static_cast<u64>((emscripten_get_now() - begin) * 1e6), 0, count);
+		stats->dma_grouped_copies[direction] += count;
+		stats->dma_copy_sizes[direction][size <= 16 ? 0 : size <= 128 ? 1 : 2] += count;
+		u32 full = 0, partial = 0;
+		for (u32 i = 0; i < count; ++i)
+		{
+			const u32 leading = std::min(size, (0u - items[i].ea) & 127);
+			const u32 remaining = size - leading;
+			full += remaining / 128;
+			partial += (leading != 0) + ((remaining & 127) != 0);
+		}
+		stats->dma_full_lines[direction] += full;
+		stats->dma_partial_lines[direction] += partial;
+	}
+};
 
 template <bool IsGet>
 static void spu_web_copy_dma(const spu_thread* spu, u32 ea, u32 lsa, u8* destination, const u8* source, u32 size)
@@ -7462,7 +7514,9 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 	u8 optimization_compatible = transfer.cmd & (MFC_GET_CMD | MFC_PUT_CMD);
 
 #ifdef RPCS3_WEB
-	if (spu_log.trace) [[unlikely]]
+	// Check the configured watches once per command. Both the six-row
+	// batches and the single-row inline PUT bypass the MFC history hook.
+	if (spu_log.trace || spu_web_observe_dma(*this)) [[unlikely]]
 	{
 		optimization_compatible = 0;
 	}
@@ -7521,8 +7575,6 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					if (!element_size) return true;
 					if (element_size > 512 || (element_size < 16 ? !std::has_single_bit(element_size) : (element_size & 15) != 0))
 						return false;
-					if (g_spu_web_dma_diag_mask.load(std::memory_order_relaxed)) [[unlikely]]
-						return false;
 					const u32 stride = utils::align<u32>(element_size, 16);
 					if (arg_lsa > SPU_LS_SIZE - fetch_size * stride)
 						return false;
@@ -7554,6 +7606,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 								++end;
 							}
 							auto& page_state = vm::g_web_page_rsrv_state[page];
+							const spu_web_list_profile profile(*this);
 							if (vm::g_web_write_page_watches[page].load(std::memory_order_acquire) == 0
 								&& !(vm::g_pages[page].load() & (1u << 2))
 								&& vm::web_dma_page::try_put(page_state)) [[likely]]
@@ -7565,6 +7618,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 								}
 								vm::web_dma_page::end_put(page_state);
 								vm::web_note_write_page(page);
+								if (profile.stats) [[unlikely]] profile.record(1, items + i, end - i, element_size);
 								i = end;
 								continue;
 							}
@@ -7604,13 +7658,6 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					if (!element_size) return true;
 					if (element_size > 512 || (element_size < 16 ? !std::has_single_bit(element_size) : (element_size & 15) != 0))
 						return false;
-					if (g_spu_web_dma_diag_mask.load(std::memory_order_relaxed)) [[unlikely]]
-						return false;
-					// Both batch copy paths bypass per-element diagnostics.
-					if (g_spu_web_capture_mode.load() != spu_web_capture_mode::disabled
-						|| g_spu_web_watch_ls_address.load() < SPU_LS_SIZE || spu_web_dma_watch_address()
-						|| g_spu_web_fault_watch_eas.front().load(std::memory_order_relaxed)) [[unlikely]]
-						return false;
 					const u32 stride = utils::align<u32>(element_size, 16);
 					if (arg_lsa > SPU_LS_SIZE - fetch_size * stride)
 						return false;
@@ -7647,6 +7694,7 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 					}
 					if (can_single_fence)
 					{
+						const spu_web_list_profile profile(*this);
 						for (u32 i = 0; i < fetch_size; ++i)
 							std::memcpy(ls + arg_lsa + i * stride + offsets[i], sources[i], element_size);
 						std::atomic_thread_fence(std::memory_order_acquire);
@@ -7661,7 +7709,10 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 							}
 						}
 						if (all_ok)
+						{
+							if (profile.stats) [[unlikely]] profile.record(0, items, fetch_size, element_size);
 							return true;
+						}
 					}
 					for (u32 i = 0; i < fetch_size; ++i)
 					{

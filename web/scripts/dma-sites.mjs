@@ -24,9 +24,21 @@ export function summarizeDmaSites(data, { top = 10, search } = {}) {
     }));
   const counts = profile.dmaCopySizes;
   const calls = counts && [...counts.get, ...counts.put].reduce((sum, n) => sum + n, 0);
+  const grouped = profile.dmaGroupedCopies;
+  if (grouped) {
+    for (const direction of ["get", "put"]) {
+      if (!Number.isSafeInteger(grouped[direction]) || grouped[direction] < 0 ||
+          !Array.isArray(counts?.[direction]) || grouped[direction] > counts[direction].reduce((sum, n) => sum + n, 0)) {
+        throw new Error(`Invalid grouped ${direction} count`);
+      }
+    }
+  }
   return {
     type: "spu-dma-sites", startFlip: profile.startFlip, endFlip: profile.endFlip, period: sample.period,
     calls, ...totals, dropped: sample.dropped, matched: sites.length, distinct: sample.sites.length,
+    ...(grouped && { grouped, groupedShare: share(grouped.get + grouped.put, calls) }),
+    coverage: grouped ? "Grouped list transfers are included. Samples count elements, elapsed time counts each group once."
+      : "Older profile. Some grouped list transfers may be missing.",
     timing: "Sampled worker elapsed time includes preemption and overlaps other workers.",
     byElapsed: ranked("sampleNs"), byCalls: ranked("samples"), byBytes: ranked("sampleBytes"),
   };

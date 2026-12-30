@@ -21,10 +21,19 @@ test("wasm64 portability: vm.cpp web_notify_rsx_waiter and SPUThread do_cell_ato
     "do_cell_atomic_128_store must stay on web path under wasm64 too");
 });
 
-test("Rank 2: single g_spu_web_dma_diag_mask, batched PUT locking, and fused note_put_t", () => {
+test("check active watches once per DMA list, before grouped or inline copies", () => {
   const spuCpp = read("rpcs3/Emu/Cell/SPUThread.cpp");
-  assert.match(spuCpp, /g_spu_web_dma_diag_mask/,
-    "must collapse per-DMA watch/profile/trace atomics into g_spu_web_dma_diag_mask");
+  // The old diagnostic mask was never set. Its presence alone said
+  // nothing about whether a watched transfer actually took the slow path.
+  const observe = spuCpp.slice(spuCpp.indexOf("static inline bool spu_web_observe_dma("),
+    spuCpp.indexOf('extern "C" bool spu_web_fast_mfc_cmd('));
+  for (const watch of ["g_spu_web_capture_mode", "spu_web_dma_watch_address()", "g_spu_web_watch_ls_address",
+    "g_spu_web_fault_watch_eas", "g_spu_web_reservation_trace_us", "g_spu_web_atomic_history", "history->pcs"]) {
+    assert.ok(observe.includes(watch), `missing DMA observer ${watch}`);
+  }
+  const list = spuCpp.slice(spuCpp.indexOf("bool spu_thread::do_list_transfer("), spuCpp.indexOf("const auto web_batch_put ="));
+  assert.match(list, /spu_web_observe_dma\(\*this\)[^{}]*\{\s*optimization_compatible = 0;/);
+  assert.match(spuCpp, /spu_web_observe_dma\(spu\) \|\| g_spu_web_dispatch_profile\.load\(\)/);
   assert.match(spuCpp, /spu_web_copy_dma_put_batch/,
     "must implement deadlock-free try_lock batched PUT on reserved pages");
   assert.match(spuCpp, /web_note_write_page\(/,

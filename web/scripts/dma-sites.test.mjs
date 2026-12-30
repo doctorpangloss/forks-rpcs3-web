@@ -13,6 +13,7 @@ test("DMA rankings preserve overlay identity and share the same denominator afte
   };
   const report = summarizeDmaSites({ result: { spuDispatchProfile: profile } });
   assert.equal(report.calls, 3010);
+  assert.match(report.coverage, /may be missing/);
   assert.equal(report.dropped, 2);
   assert.equal(report.byCalls[0].codeTag, "ab");
   assert.equal(report.byBytes[0].codeTag, "bc");
@@ -21,6 +22,21 @@ test("DMA rankings preserve overlay identity and share the same denominator afte
   assert.equal(selected.matched, 1);
   assert.equal(selected.byCalls[0].callShare, 25);
   assert.equal(selected.byCalls[0].meanBytes, 400);
+});
+
+test("grouped list samples count elements without multiplying the elapsed time", () => {
+  const profile = {
+    dmaCopySizes: { get: [0, 0, 6], put: [2] }, dmaGroupedCopies: { get: 6, put: 0 },
+    dmaSites: { period: 256, dropped: 0, sites: [
+      { direction: "GET", pc: "0x04008", samples: 6, sampleBytes: 3072, sampleNs: 180, contended: 0 },
+    ] },
+  };
+  const report = summarizeDmaSites(profile);
+  assert.equal(report.calls, 8);
+  assert.equal(report.groupedShare, 75);
+  assert.equal(report.byElapsed[0].meanBytes, 512);
+  assert.equal(report.sampleNs, 180);
+  assert.throws(() => summarizeDmaSites({ ...profile, dmaGroupedCopies: { get: 7, put: 0 } }), /Invalid grouped/);
 });
 
 test("missing or broken samples fail instead of appearing to be zero-cost", () => {
