@@ -3,6 +3,7 @@ import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
 import { ppuCodegenPolicies, spuMlaaModes } from "./rpcs3-runtime-session.mjs";
 import { readJobQueueSnapshot } from "./rpcs3-job-queue-snapshot.mjs";
 import { startAtomicTrace } from "./rpcs3-atomic-trace.mjs";
+import { collectSpuWaitSamples } from "./rpcs3-spu-wait-samples.mjs";
 // RPCS3 surface store effects carried by packets discarded without rendering; the next rendered frame applies them first
 let carriedSurfaceOps = [];
 import { createPpuDispatcher } from "./rpcs3-ppu-dispatcher.mjs";
@@ -91,9 +92,13 @@ let spuProfileStartFlip;
 let spuProfileActualFlip;
 let spuProfileEndFlip;
 let spuProfileSnapshot;
+let spuWaitSamples, spuWaitTimer;
 
 function readSpuProfile(endFlip) {
   if (spuProfileActualFlip === undefined || !module) return;
+  if (spuWaitSamples) {
+    return { startFlip: spuProfileActualFlip, endFlip, waitSamples: spuWaitSamples.report() };
+  }
   return {
     startFlip: spuProfileActualFlip, endFlip, reservationTraceUs: spuReservationTraceUs,
     ...JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])),
@@ -102,6 +107,10 @@ function readSpuProfile(endFlip) {
 let spuReservationTraceUs;
 
 function startSpuProfile() {
+  if (spuWaitSamples) {
+    spuWaitTimer = setInterval(spuWaitSamples.sample, 3);
+    return;
+  }
   module.ccall("rpcs3_web_spu_dispatch_profile_enable", null, [], []);
   if (spuReservationTraceUs !== undefined) {
     module._rpcs3_web_set_spu_reservation_trace_us(spuReservationTraceUs);
@@ -708,6 +717,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   // Snapshot here so inspector latency does not extend the workload. A single
   // snapshot also keeps profile serialization out of the gameplay loop.
   if (spuProfileEndFlip !== undefined && !spuProfileSnapshot && emuFlipId >= spuProfileEndFlip) {
+    clearInterval(spuWaitTimer);
     spuProfileSnapshot = readSpuProfile(emuFlipId);
   }
   const ppuInstructions = Number(module.ccall("rpcs3_web_ppu_instruction_count", "bigint", [], []));
@@ -923,6 +933,7 @@ scope.addEventListener("message", async (event) => {
     };
     try {
       stopping("requested");
+      clearInterval(spuWaitTimer);
       if (event.data.reportProgress && module) module.rpcs3ShutdownStage = stopping;
       clearInterval(progressTimer);
       if (hostTaskPromise) {
@@ -1710,6 +1721,15 @@ scope.addEventListener("message", async (event) => {
     spuProfileActualFlip = undefined;
     spuProfileSnapshot = undefined;
     spuProfileEndFlip = event.data.spuProfileEndFlip;
+    if (spuProfileEndFlip !== undefined && (!Number.isSafeInteger(spuProfileEndFlip) ||
+        spuProfileStartFlip === undefined || spuProfileEndFlip <= spuProfileStartFlip)) {
+      throw new Error("Expected an increasing SPU profiling window");
+    }
+    clearInterval(spuWaitTimer);
+    spuWaitSamples = event.data.spuWaitSamples ? collectSpuWaitSamples(module) : undefined;
+    if (spuWaitSamples && (spuProfileStartFlip === undefined || benchmark || event.data.spuReservationTraceUs !== undefined)) {
+      throw new Error("SPU wait sampling requires a profile start flip and no dispatch or reservation tracing");
+    }
     module._rpcs3_web_set_spu_reservation_trace_us?.(0);
     spuReservationTraceUs = event.data.spuReservationTraceUs;
     if (spuReservationTraceUs !== undefined) {

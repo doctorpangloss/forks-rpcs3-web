@@ -169,6 +169,8 @@ function parseArgs(argv) {
     else if (a === "--no-fiber-context-hle") opts.fiberContextHle = false;
     else if (a === "--spu-single-block") opts.spuSingleBlock = true;
     else if (a === "--spu-wgsl-min-prefix" && argv[i + 1] !== undefined) opts.spuWgslMinPrefix = Number(argv[++i]);
+    else if (a === "--spu-wait-samples") opts.spuWaitSamples = true;
+    else if (a === "--spu-profile-end-flip" && argv[i + 1] !== undefined) opts.spuProfileEndFlip = Number(argv[++i]);
     else if (a === "--spu-profile-start-flip" && argv[i + 1] !== undefined) {
       const flip = Number(argv[++i]);
       if (!Number.isSafeInteger(flip) || flip < 0) throw new Error("--spu-profile-start-flip requires a nonnegative integer");
@@ -300,6 +302,11 @@ function parseArgs(argv) {
     throw new Error("SPU GET or PUT capture requires --capture-spu-dma and --watch-spu-dma-ea or --watch-spu-dma-ls without another capture selector");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
+  if (opts.spuWaitSamples && opts.spuProfileStartFlip === undefined) throw new Error("--spu-wait-samples requires --spu-profile-start-flip");
+  if (opts.spuProfileEndFlip !== undefined && (!Number.isSafeInteger(opts.spuProfileEndFlip) ||
+      opts.spuProfileStartFlip === undefined || opts.spuProfileEndFlip <= opts.spuProfileStartFlip)) {
+    throw new Error("--spu-profile-end-flip requires an increasing profiling window");
+  }
   if (opts.spuChainEdges && !opts.gameplayWindow) throw new Error("--spu-chain-edges requires --gameplay-window START:END");
   const descriptorTrace = opts.captureSpuFault || opts.captureDescriptorHistory;
   if (opts.watchSpuAtomics && !opts.captureSpuDmaPath) throw new Error("Use --capture-spu-dma to save reservation history");
@@ -667,6 +674,8 @@ async function main() {
       spuSingleBlock: opts.spuSingleBlock,
       spuWgslMinPrefix: opts.spuWgslMinPrefix,
       spuProfileStartFlip: opts.spuProfileStartFlip,
+      spuProfileEndFlip: opts.spuProfileEndFlip,
+      spuWaitSamples: opts.spuWaitSamples,
       spuReservationTraceUs: opts.spuReservationTraceUs,
       wasmRegions: opts.wasmRegions,
       ppuAotBundle: bundleOptions.strictAot ? bundleOptions.ppuAotBundle : undefined,
@@ -1025,6 +1034,9 @@ async function main() {
       const profile = waitNextResult("spu-dispatch-profile", opts.timeoutMs);
       worker.postMessage({ type: "spu-dispatch-profile" });
       report.spuDispatchProfile = (await profile).report;
+      if (opts.spuWaitSamples && !report.spuDispatchProfile?.waitSamples?.polls) throw new Error("Missing SPU wait samples");
+      if (opts.spuProfileEndFlip !== undefined && (report.spuDispatchProfile?.startFlip !== opts.spuProfileStartFlip ||
+          report.spuDispatchProfile?.endFlip !== opts.spuProfileEndFlip)) throw new Error("Incomplete SPU profiling window");
     }
     if (opts.diagnostics) {
       const snap = waitNextResult("thread-snapshot", opts.timeoutMs);

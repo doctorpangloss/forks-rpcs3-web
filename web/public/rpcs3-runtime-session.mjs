@@ -151,6 +151,9 @@ export function playbackPlan(search, suspending) {
     }
     window.spuProfileStartFlip = Number(start);
     if (end !== null) window.spuProfileEndFlip = Number(end);
+    if (search.get("spuWaitSamples") === "1") window.spuWaitSamples = true;
+  } else if (search.get("spuWaitSamples") === "1") {
+    throw new Error("SPU wait sampling requires a profile start flip");
   }
   if (capture && (!Number.isSafeInteger(every) || every < 1)) throw new Error("Invalid captureEvery");
   return {

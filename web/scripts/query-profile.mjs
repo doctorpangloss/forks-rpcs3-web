@@ -38,6 +38,7 @@
 //   node web/scripts/query-profile.mjs capture.ls --spu-call --registers 3,7,8,10
 //   node web/scripts/query-profile.mjs fault.ls.atomics.json --atomic-trace --search 0x000025e8 --top 5
 //   node web/scripts/query-profile.mjs active.spu.json --dma-sites --top 5
+//   node web/scripts/query-profile.mjs active.spu.json --spu-wait-samples --top 5
 //   node web/scripts/query-profile.mjs native.mfc --atomic-trace --search 0x00003160 --top 5
 //   node web/scripts/query-profile.mjs fault.ls --spu-snapshot --ls-range 0x200:0x240 --registers 0,1,3
 import fs from "node:fs";
@@ -46,6 +47,7 @@ import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, pa
 import { snapshotJobQueues } from "../public/rpcs3-job-queue-snapshot.mjs";
 import { decodeMfcTrace, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
 import { summarizeDmaSites } from "./dma-sites.mjs";
+import { summarizeSpuWaitSamples } from "./spu-wait-samples.mjs";
 import { mfcOrder } from "./mfc-order.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { mlaaWindow, percentile, replayTiming } from "./performance-metrics.mjs";
@@ -168,6 +170,7 @@ function parseArgs(argv) {
       opts.mfcOrder = argv[++i] ?? "";
     }
     else if (a === "--dma-sites") opts.dmaSites = true;
+    else if (a === "--spu-wait-samples") opts.spuWaitSamples = true;
     else if (a === "--queue-progress") opts.queueProgress = true;
     else if (a === "--ls-hash-ranges") opts.lsHashRanges = argv[++i];
     else if (a === "--spu-snapshot") opts.spuSnapshot = true;
@@ -1192,6 +1195,10 @@ if (opts.watchWriters) {
   process.exit(0);
 }
 let raw = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+if (opts.spuWaitSamples) {
+  console.log(JSON.stringify(summarizeSpuWaitSamples(raw, opts), null, 2));
+  process.exit(0);
+}
 if (opts.dmaSites) {
   console.log(JSON.stringify(summarizeDmaSites(raw, opts), null, 2));
   process.exit(0);

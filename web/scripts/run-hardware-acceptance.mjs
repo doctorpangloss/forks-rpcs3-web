@@ -29,6 +29,8 @@ import { mlaaVerificationError } from "../public/rpcs3-runtime-session.mjs";
 //   RPCS3_DIRECT_SUBMIT_DRAWS=256   Submit pending direct-renderer commands after this many draws
 //   RPCS3_PACKET_TIMEOUT_MS=60000   Maximum time to wait for an individual frame
 //   RPCS3_SPU_PROFILE_START_FLIP=3340   Collect SPU dispatch counters from this flip onward
+//   RPCS3_SPU_PROFILE_END_FLIP=3940     Snapshot counters at this flip
+//   RPCS3_SPU_WAIT_SAMPLES=1            Sample SPU activity by RSX wait instead of dispatch counters
 //   RPCS3_SPU_RESERVATION_TRACE_US=100  Trace SPU reservation waits at least this long when SPU profiling starts
 //   RPCS3_SPURS_JOB_CHAIN_HLE=0   Run the firmware job-chain constructor through guest AOT
 //   RPCS3_SPURS_HANDLER_HLE=1      Use the host PPU scheduler for resource-backed SPURS
@@ -294,6 +296,8 @@ const runOptions = {
   frameTiming: ["waits", "readback"].includes(env.RPCS3_FRAME_TIMING)
     ? env.RPCS3_FRAME_TIMING : env.RPCS3_FRAME_TIMING === "1",
   spuProfileStartFlip: env.RPCS3_SPU_PROFILE_START_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_START_FLIP),
+  spuProfileEndFlip: env.RPCS3_SPU_PROFILE_END_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_END_FLIP),
+  spuWaitSamples: env.RPCS3_SPU_WAIT_SAMPLES === "1",
   spuReservationTraceUs: env.RPCS3_SPU_RESERVATION_TRACE_US === undefined ? undefined : Number(env.RPCS3_SPU_RESERVATION_TRACE_US),
   spuFallbackHistogram: env.RPCS3_SPU_FALLBACK_HIST === "1",
   spuInterpFallback: env.RPCS3_SPU_INTERP_FALLBACK === "1",

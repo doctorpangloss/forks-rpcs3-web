@@ -40,6 +40,7 @@ function parseArgs(argv) {
     ppuInlineWrites: "",
     ppuLinkReserve: "",
     spursJobChainHle: "",
+    spursHandlerHle: "",
     spursFirmwareAot: "",
     trace: "",
     traceOut: "",
@@ -74,6 +75,7 @@ function parseArgs(argv) {
     timingOut: "",
     phaseOut: "",
     spuProfileOut: "",
+    spuWaitSamples: false,
     spuFaultOut: "",
     watchSpuFaultEas: "",
     watchSpuAtomics: "",
@@ -91,6 +93,7 @@ function parseArgs(argv) {
     if (a === "--stop") { opts.stop = true; continue; }
     if (a === "--detachStop") { opts.detachStop = true; continue; }
     if (a === "--attach") { opts.attach = true; continue; }
+    if (a === "--spuWaitSamples") { opts.spuWaitSamples = true; continue; }
     if (!a.startsWith("--")) throw new Error(`Unexpected argument ${a}`);
     const key = a.slice(2);
     const val = argv[++i];
@@ -111,9 +114,10 @@ function parseArgs(argv) {
   if (opts.ppuLinkReserve && (!Number.isInteger(+opts.ppuLinkReserve) || +opts.ppuLinkReserve < 0 || +opts.ppuLinkReserve > 585000)) {
     throw new Error("Invalid --ppuLinkReserve");
   }
-  for (const key of ["spursJobChainHle", "spursFirmwareAot"]) {
+  for (const key of ["spursJobChainHle", "spursHandlerHle", "spursFirmwareAot"]) {
     if (!["", "0", "1"].includes(opts[key])) throw new Error(`Expected --${key} 0 or 1`);
   }
+  if (opts.spursHandlerHle === "1" && opts.spursFirmwareAot === "1") throw new Error("The SPURS host handler needs host initialization");
   if (!["", "timer", "message", "queue", "raf", "adaptive"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
   if (opts.spuMlaaMode && !spuMlaaModes.has(opts.spuMlaaMode)) throw new Error("Invalid --spuMlaaMode");
   opts.watchSpuFaultEas = parseSpuFaultAddresses(opts.watchSpuFaultEas || undefined, opts.spuFaultOut);
@@ -125,6 +129,7 @@ function parseArgs(argv) {
   if (opts.attach && (opts.watchSpuFaultEas || opts.watchSpuAtomics)) throw new Error("Configure watches when starting playback");
   if (["raf", "adaptive"].includes(opts.presentationYield) && opts.captureEvery) throw new Error("Frame alignment requires a displayed canvas");
   if (opts.spuProfileOut && opts.telemetry !== "timing") throw new Error("Use timing telemetry with --spuProfileOut");
+  if (opts.spuWaitSamples && !opts.spuProfileOut) throw new Error("Use --spuWaitSamples with --spuProfileOut");
   if (!["", "1", "waits", "readback"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
   if (opts.timingOut && !opts.attach && !opts.frameTiming && opts.telemetry !== "profile") {
     throw new Error("Use --frameTiming 1 or --frameTiming waits to capture RSX timings");
@@ -388,7 +393,7 @@ async function main() {
     opts.spuMlaaMode = params.get("spuMlaaMode") ?? "";
     opts.captureEvery = params.has("capture") ? Number(params.get("captureEvery") ?? 1) : 0;
     if (!opts.fromFlip) opts.fromFlip = await cdp.evalJson("window.__rpcs3Playable.status().frames", false);
-    for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "pthreadPoolSize", "spuDecoder", "spuInterpFallback", "strictAot", "trace", "spursJobChainHle", "spursFirmwareAot"]) {
+    for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "pthreadPoolSize", "spuDecoder", "spuInterpFallback", "strictAot", "trace", "spursJobChainHle", "spursHandlerHle", "spursFirmwareAot"]) {
       opts[key] = params.get(key) ?? "";
     }
   }
@@ -411,7 +416,7 @@ async function main() {
     surface: opts.surface,
   });
   if (opts.frameTiming) query.set("frameTiming", opts.frameTiming);
-  for (const key of ["ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "pthreadPoolSize", "spursJobChainHle", "spursFirmwareAot"]) {
+  for (const key of ["ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "pthreadPoolSize", "spursJobChainHle", "spursHandlerHle", "spursFirmwareAot"]) {
     if (opts[key]) query.set(key, opts[key]);
   }
   if (opts.presentationYield) query.set("presentationYield", opts.presentationYield);
@@ -425,6 +430,7 @@ async function main() {
   if (opts.phaseOut) query.set("surfaceTiming", "1");
   if (opts.spuProfileOut) {
     query.set("spuProfileStartFlip", opts.fromFlip);
+    if (opts.spuWaitSamples) query.set("spuWaitSamples", "1");
     if (Number.isFinite(opts.toFlip)) query.set("spuProfileEndFlip", opts.toFlip);
   }
   if (opts.captureEvery) {
@@ -830,6 +836,7 @@ async function main() {
         const spuDispatchProfile = JSON.parse(result);
         const { startFlip, endFlip } = spuDispatchProfile;
         if (!(endFlip > startFlip)) throw new Error("Empty SPU profiling window");
+        if (opts.spuWaitSamples && !spuDispatchProfile.waitSamples?.polls) throw new Error("Missing SPU wait samples");
         await writeFile(opts.spuProfileOut, JSON.stringify({ spuDispatchProfile }) + "\n");
         profileWindow = { startFlip, endFlip };
       }
@@ -874,7 +881,9 @@ async function main() {
     gpuMlaaSkippedUploads: lastStatus?.gpuMlaaSkippedUploads,
   });
   if (mlaaError) diagnostics.push(mlaaError);
-  const completed = !sessionInterrupted && !stall && !mlaaError && lastStatus?.state === "running" && emulation?.flips > 0 &&
+  const verifiedHandler = opts.spursHandlerHle !== "1" || lastStatus?.spursHandlerHleEntries > 0;
+  if (!verifiedHandler) diagnostics.push("SPURS host handler was requested but never entered");
+  const completed = !sessionInterrupted && !stall && !mlaaError && verifiedHandler && lastStatus?.state === "running" && emulation?.flips > 0 &&
     (!opts.recordOut || recordingDone) && (opts.toFlip === Infinity || emulation.reachedEnd) &&
     !lastStatus.workerErrorCount && (!staticOnly || zeroFallback) && (!opts.timingOut || timings?.length === emulation.flips + 1) &&
     (!opts.spuProfileOut || Boolean(profileWindow)) && (!opts.presentationYield || opts.presentationYield === lastStatus.presentationYield);
@@ -888,6 +897,7 @@ async function main() {
     ppuLinkReserve: opts.ppuLinkReserve ? Number(opts.ppuLinkReserve) : undefined,
     spursFirmwareAot: opts.spursFirmwareAot === "1",
     spursJobChainHle: opts.spursJobChainHle !== "0",
+    spursHandlerHle: opts.spursHandlerHle === "1",
     spuAot: opts.spuAot,
     pthreadPoolSize: opts.pthreadPoolSize,
     spuMlaaMode: opts.spuMlaaMode || "off",

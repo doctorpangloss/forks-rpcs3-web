@@ -3300,6 +3300,47 @@ extern "C"
 #endif
 	}
 
+	// Poll from the main worker only. Capture the current semaphore line on
+	// both sides of the snapshot and discard a sample that crossed a change.
+	// No timing imports or counter updates on the emulation threads.
+	EMSCRIPTEN_KEEPALIVE const u32* rpcs3_web_spu_wait_sample()
+	{
+		// Header: RSX line, count, overflow. Then id, state, waiting, pc, lr,
+		// 16-byte instruction tag. Do not keep guest pointers after idm::select.
+		static std::array<u32, 3 + 32 * 6> words;
+		words[0] = vm::g_web_rsx_wait_raddr.load(std::memory_order_acquire);
+		words[1] = words[2] = 0;
+		idm::select<named_thread<spu_thread>>([&](u32, spu_thread& spu)
+		{
+			if (words[1] >= 32)
+			{
+				words[2]++;
+				return;
+			}
+			const auto state = spu.state.load();
+			u32* row = words.data() + 3 + words[1]++ * 6;
+			row[0] = spu.lv2_id;
+			row[1] = static_cast<u32>(+state);
+			row[2] = !!(state & (cpu_flag::wait + cpu_flag::stop + cpu_flag::exit + cpu_flag::suspend + cpu_flag::pause));
+			// These are concurrently changing guest registers. Sample the
+			// shared Wasm memory directly and never dereference a guest value
+			// as a host pointer. The tag uses the DMA site's FNV byte order.
+			EM_ASM({
+				const index = Number($0) / 4;
+				const pc = Atomics.load(HEAPU32, Number($1) / 4) & 0x3fffc;
+				const lr = Atomics.load(HEAPU32, Number($2) / 4) & 0x3fffc;
+				const base = Number($3) + (pc & ~15);
+				let tag = 2166136261;
+				for (let i = 0; i < 16; ++i)
+					tag = Math.imul(tag ^ Atomics.load(HEAPU8, base + i), 16777619);
+				HEAPU32[index + 3] = pc;
+				HEAPU32[index + 4] = lr;
+				HEAPU32[index + 5] = tag;
+			}, row, &spu.pc, &spu.gpr[0]._u32[3], spu.ls);
+		});
+		return words[0] == vm::g_web_rsx_wait_raddr.load(std::memory_order_acquire) ? words.data() : nullptr;
+	}
+
 	EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_thread_snapshot(u32 include_registers)
 	{
 		static std::string snapshot;

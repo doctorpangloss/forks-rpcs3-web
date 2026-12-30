@@ -260,7 +260,11 @@ const verifiedSpursFirmwareControl = env.RPCS3_SPURS_FIRMWARE_AOT !== "1" || [
 ].every(count => count === 0);
 const fiberContextHle = list.at(-1)?.fiberContextHle ?? null;
 const verifiedFiberControl = env.RPCS3_FIBER_CONTEXT_HLE !== "0" || fiberContextHle === 0;
-const runtimeOk = code === 0 && verifiedSpursControl && verifiedSpursFirmwareControl && verifiedFiberControl && replayInputVerified &&
+const spuProfile = report.result?.spuDispatchProfile;
+const verifiedSpuProfile = (env.RPCS3_SPU_WAIT_SAMPLES !== "1" || spuProfile?.waitSamples?.polls > 0) &&
+  (env.RPCS3_SPU_PROFILE_END_FLIP === undefined || (spuProfile?.startFlip === Number(env.RPCS3_SPU_PROFILE_START_FLIP) &&
+    spuProfile?.endFlip === Number(env.RPCS3_SPU_PROFILE_END_FLIP)));
+const runtimeOk = code === 0 && verifiedSpuProfile && verifiedSpursControl && verifiedSpursFirmwareControl && verifiedFiberControl && replayInputVerified &&
   (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
 const wallMs = Math.round(performance.now() - startedAt);
 const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - performance.timeOrigin - startedAt) : undefined;
@@ -274,6 +278,7 @@ const summary = {
   spursTasksetAttributeHleCreations,
   spursHleFinalizations,
   verifiedSpursFirmwareControl,
+  verifiedSpuProfile,
   runId,
   out,
   report: reportPath,
@@ -337,7 +342,7 @@ const summary = {
   droppedPackets,
   stoppedCleanly,
   spuDispatchProfile: report.result?.spuDispatchProfile
-    ? Object.fromEntries(Object.entries(report.result.spuDispatchProfile).filter(([key]) => key !== "descriptorTimeline")) : null,
+    ? Object.fromEntries(Object.entries(report.result.spuDispatchProfile).filter(([key]) => key !== "descriptorTimeline" && key !== "waitSamples")) : null,
   fiberContextHle,
   descriptorRecords: descriptorTimeline(report).length,
   accurateSpuDma: env.RPCS3_ACCURATE_SPU_DMA === undefined ? null : env.RPCS3_ACCURATE_SPU_DMA === "1",
