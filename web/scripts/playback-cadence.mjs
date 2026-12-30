@@ -187,6 +187,17 @@ export async function probeGuestThreads(seconds, api = window.__rpcs3Playable) {
   };
 }
 
+export async function probeWorkerWaits(seconds, api = window.__rpcs3Playable) {
+  if (!api?.workerWaits || document.hidden || api.status().state !== "running") throw new Error("Foreground gameplay with worker wait counters required");
+  const start = await api.workerWaits(true);
+  if (!start?.mark) throw new Error(start?.error ?? "No worker wait start");
+  await new Promise(resolve => setTimeout(resolve, seconds * 1000));
+  const end = await api.workerWaits(false);
+  if (!end?.report) throw new Error(end?.error ?? "No worker wait report");
+  if (document.hidden || api.status().state !== "running" || end.report.lastFlip <= start.mark.flip) throw new Error("Playback interrupted during worker wait probe");
+  return end.report;
+}
+
 // Measure the clock in a worker of the same origin. Resample timeOrigin
 // separately to distinguish drift in the epoch from the relative clock.
 export async function probeWorkerClock(iterations) {

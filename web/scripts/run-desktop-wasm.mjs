@@ -200,6 +200,7 @@ function parseArgs(argv) {
     else if (a === "--input-trace" && argv[i + 1]) opts.inputTracePath = path.resolve(argv[++i]);
     else if (a === "--gameplay-trace") opts.gameplayTrace = true;
     else if (a === "--spu-chain-edges") opts.spuChainEdges = true;
+    else if (a === "--worker-waits") opts.workerWaits = true;
     else if (a === "--gameplay-window" && argv[i + 1]) {
       const match = /^(\d+):(\d+)$/.exec(argv[++i]);
       const start = Number(match?.[1]);
@@ -315,6 +316,7 @@ function parseArgs(argv) {
     throw new Error("--spu-profile-end-flip requires an increasing profiling window");
   }
   if (opts.spuChainEdges && !opts.gameplayWindow) throw new Error("--spu-chain-edges requires --gameplay-window START:END");
+  if (opts.workerWaits && !opts.gameplayWindow) throw new Error("--worker-waits requires --gameplay-window START:END");
   const descriptorTrace = opts.captureSpuFault || opts.captureDescriptorHistory;
   if (opts.watchSpuAtomics && !opts.captureSpuDmaPath) throw new Error("Use --capture-spu-dma to save reservation history");
   opts.watchPpuLoad = parsePpuLoadSample(opts.watchPpuLoad, opts.watchSpuAtomics);
@@ -781,6 +783,17 @@ async function main() {
     const frameTimesMs = [];
     const gameplaySamples = [];
     const guestSamples = opts.threadSamples && new GuestThreadSamples(opts.threadSamples);
+    let workerWaitStart, workerWaits;
+    const captureWorkerWaits = async flip => {
+      if (workerWaits || flip < opts.gameplayWindow.start - 1) return;
+      if (workerWaitStart && flip < opts.gameplayWindow.end) return;
+      const result = waitNextResult("worker-waits", opts.timeoutMs);
+      worker.postMessage({ type: "worker-waits", start: !workerWaitStart });
+      const snapshot = await result;
+      if (snapshot.error) throw new Error(snapshot.error);
+      if (!workerWaitStart) workerWaitStart = snapshot.mark;
+      else workerWaits = snapshot.report;
+    };
     const sampleThreads = async (flip) => {
       const pending = waitNextResult("thread-snapshot", opts.timeoutMs);
       worker.postMessage({ type: "thread-snapshot" });
@@ -820,6 +833,7 @@ async function main() {
 
       if (edgeWindow && gameplaySamples[0].emuFlipId === edgeWindow.requestedFrom) await captureChainEdges("begin");
       if (guestSamples?.due(gameplaySamples[0].emuFlipId)) await sampleThreads(gameplaySamples[0].emuFlipId);
+      if (opts.workerWaits) await captureWorkerWaits(gameplaySamples[0].emuFlipId);
       for (let f = 2; f <= opts.frames; f++) {
         const t0 = performance.now();
         const isLast = f === opts.frames;
@@ -843,6 +857,7 @@ async function main() {
           wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
         });
         if (guestSamples?.due(gameplaySamples.at(-1).emuFlipId)) await sampleThreads(gameplaySamples.at(-1).emuFlipId);
+        if (opts.workerWaits) await captureWorkerWaits(gameplaySamples.at(-1).emuFlipId);
         if (edgeWindow) {
           const current = gameplaySamples.at(-1).emuFlipId;
           if (!edgeWindow.begin && current === edgeWindow.requestedFrom) await captureChainEdges("begin");
@@ -855,6 +870,7 @@ async function main() {
       }
 
       const samples = snapshot => snapshot.report.edges.reduce((sum, [, , count]) => sum + count, 0);
+      if (opts.workerWaits && !workerWaits) throw new Error("Incomplete worker wait interval");
       if (edgeWindow && (!edgeWindow.begin || !edgeWindow.end ||
           !(samples(edgeWindow.end) > samples(edgeWindow.begin)))) {
         throw new Error("Missing edge samples in gameplay window. Build with --spu-profile-edges.");
@@ -950,6 +966,7 @@ async function main() {
       gameplayWindow,
       ...(edgeWindow ? { diagnostic: true, edgeWindow, artifacts } : {}),
       ...(guestSamples ? { diagnostic: true, threadSamples: guestSamples.report() } : {}),
+      ...(workerWaits ? { diagnostic: true, workerWaits } : {}),
       ...(opts.spursSelector === "verify" ? { diagnostic: true } : {}),
       runtimeOptions: {
         jspi: opts.jspi,

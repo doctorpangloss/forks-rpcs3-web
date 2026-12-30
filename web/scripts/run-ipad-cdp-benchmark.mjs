@@ -28,8 +28,9 @@ import { replayTitleBundles } from "./replay-checkpoint.mjs";
 import { importCheckpoint } from "./ipad-checkpoint.mjs";
 import { parseSpuFaultAddresses, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish } from "./spu-capture-options.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
-import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
+import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, probeWorkerClock, probeWorkerWaits, sampleTouch } from "./playback-cadence.mjs";
 import { padFrameGaps, probeGamepad } from "./pad-frame-gaps.mjs";
+import { livePageHud } from "./live-page-hud.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -55,6 +56,7 @@ function parseArgs(argv) {
     skipMovie: "",
     traceOut: "",
     livePad: "",
+    pageHud: "",
     spuDecoder: "static",
     spuInterpFallback: "0",
     strictAot: "1",
@@ -80,6 +82,7 @@ function parseArgs(argv) {
     snapshotDir: "",
     touchProbeSeconds: 0,
     threadProbeSeconds: 0,
+    workerWaitSeconds: 0,
     clockProbe: 0,
     probeSeconds: 0,
     telemetry: "timing",
@@ -172,13 +175,18 @@ function parseArgs(argv) {
     throw new Error("--traceOffset requires a checkpoint, --trace and a nonnegative integer offset");
   }
   if (opts.livePad && (!opts.attach || opts.autoDrive)) throw new Error("--livePad requires --attach without --autoDrive");
+  if (opts.pageHud && (!opts.attach || !["on", "off"].includes(opts.pageHud) || opts.livePad || opts.stop || opts.inspect)) {
+    throw new Error("Use --attach --pageHud on|off by itself");
+  }
   if (!Number.isFinite(opts.touchProbeSeconds) || opts.touchProbeSeconds < 0 || opts.touchProbeSeconds > 30) {
     throw new Error("Touch calibration must be between 0 and 30 seconds");
   }
   if (!Number.isSafeInteger(opts.clockProbe) || opts.clockProbe < 0 || opts.clockProbe > 5_000_000) throw new Error("Invalid clock probe length");
   if (!Number.isFinite(opts.threadProbeSeconds) || opts.threadProbeSeconds < 0 || opts.threadProbeSeconds > 120 ||
       (opts.threadProbeSeconds && !opts.attach)) throw new Error("Use --attach --threadProbeSeconds 1..120");
-  if ([opts.touchProbeSeconds, opts.probeSeconds, opts.clockProbe, opts.threadProbeSeconds].filter(Boolean).length > 1) throw new Error("Choose one probe at a time");
+  if (!Number.isFinite(opts.workerWaitSeconds) || opts.workerWaitSeconds < 0 || opts.workerWaitSeconds > 120 ||
+      (opts.workerWaitSeconds && !opts.attach)) throw new Error("Use --attach --workerWaitSeconds 1..120");
+  if ([opts.touchProbeSeconds, opts.probeSeconds, opts.clockProbe, opts.threadProbeSeconds, opts.gamepadProbeSeconds, opts.workerWaitSeconds].filter(Boolean).length > 1) throw new Error("Choose one probe at a time");
   if (opts.touchProbeSeconds && opts.livePad) throw new Error("Calibrate touch separately from pad replay");
   return opts;
 }
@@ -344,6 +352,15 @@ async function main() {
   await cdp.connect();
   await cdp.send("Runtime.enable");
   await cdp.send("Page.enable");
+  if (opts.pageHud) {
+    try {
+      const result = await cdp.evalJson(`(${livePageHud})(${JSON.stringify(opts.pageHud)})`, true);
+      console.log(JSON.stringify(result));
+    } finally {
+      cdp.close();
+    }
+    return;
+  }
   const stopExpression = `(async () => {
     const player = window.__rpcs3Playable;
     const before = player?.status?.().workingSet;
@@ -389,8 +406,8 @@ async function main() {
     return;
   }
   async function runProbe() {
-    const probe = opts.gamepadProbeSeconds ? probeGamepad : opts.clockProbe ? probeWorkerClock : opts.touchProbeSeconds ? sampleTouch : opts.threadProbeSeconds ? probeGuestThreads : probeCanvas;
-    const seconds = opts.gamepadProbeSeconds || opts.touchProbeSeconds || opts.probeSeconds || opts.threadProbeSeconds;
+    const probe = opts.workerWaitSeconds ? probeWorkerWaits : opts.gamepadProbeSeconds ? probeGamepad : opts.clockProbe ? probeWorkerClock : opts.touchProbeSeconds ? sampleTouch : opts.threadProbeSeconds ? probeGuestThreads : probeCanvas;
+    const seconds = opts.workerWaitSeconds || opts.gamepadProbeSeconds || opts.touchProbeSeconds || opts.probeSeconds || opts.threadProbeSeconds;
     try {
       const result = await cdp.evalJson(`(${probe})(${opts.clockProbe || seconds})`, true, 15000 + seconds * 1000);
       const summary = JSON.stringify(result, null, 2);
@@ -400,7 +417,7 @@ async function main() {
       cdp.close();
     }
   }
-  if (opts.gamepadProbeSeconds || opts.clockProbe || opts.touchProbeSeconds || ((opts.probeSeconds || opts.threadProbeSeconds) && !opts.livePad)) return runProbe();
+  if (opts.gamepadProbeSeconds || opts.clockProbe || opts.touchProbeSeconds || ((opts.workerWaitSeconds || opts.probeSeconds || opts.threadProbeSeconds) && !opts.livePad)) return runProbe();
   if (opts.inspect) {
     if (opts.padTimingOut) {
       const result = await cdp.evalJson(`(async () => {
@@ -612,7 +629,7 @@ async function main() {
       drive();
       return initial;
     })()`, false);
-    if (opts.probeSeconds || opts.threadProbeSeconds) return runProbe();
+    if (opts.workerWaitSeconds || opts.probeSeconds || opts.threadProbeSeconds) return runProbe();
   }
 
   async function tapKey(code, holdMs = 140) {

@@ -10,6 +10,7 @@
 
 #ifdef USE_WEB_FUTEX
 #include <emscripten/threading.h>
+#include "web_wait.hpp"
 #endif
 
 #ifdef _MSC_VER
@@ -1235,7 +1236,8 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 				const s64 timeout_ns = static_cast<s64>(std::max(0.0, timeout_ms) * 1'000'000.0);
 				// Inline Wasm memory.atomic.wait32 avoids Emscripten's C/JS wrapper
 				// on worker threads (matches __builtin_wasm_memory_atomic_notify).
-				__builtin_wasm_memory_atomic_wait32(reinterpret_cast<int*>(&cond->sync), static_cast<int>(val), timeout_ns);
+				const int result = __builtin_wasm_memory_atomic_wait32(reinterpret_cast<int*>(&cond->sync), static_cast<int>(val), timeout_ns);
+				web_wait::record(timeout_ns, result);
 			}
 		}
 #elif defined(USE_STD)

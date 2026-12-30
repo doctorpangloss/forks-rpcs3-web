@@ -4,6 +4,7 @@ import { createIntroStart, ppuCodegenPolicies, spuMlaaModes, spursSelectorModes 
 import { readJobQueueSnapshot } from "./rpcs3-job-queue-snapshot.mjs";
 import { startAtomicTrace } from "./rpcs3-atomic-trace.mjs";
 import { collectSpuWaitSamples } from "./rpcs3-spu-wait-samples.mjs";
+import { workerWaitReport } from "./rpcs3-worker-waits.mjs";
 // RPCS3 surface store effects carried by packets discarded without rendering; the next rendered frame applies them first
 let carriedSurfaceOps = [];
 import { createPpuDispatcher } from "./rpcs3-ppu-dispatcher.mjs";
@@ -69,6 +70,7 @@ let padState = { digital1: 0, digital2: 0, leftX: 128, leftY: 128, rightX: 128, 
 let moduleCreateMs = 0;
 let recordInputs = false;
 let introStart;
+let workerWaitStart;
 const inputTrace = [];
 const pendingScheduledInput = [];
 let inputScheduleReady = false;
@@ -941,6 +943,21 @@ scope.addEventListener("message", async (event) => {
     return;
   }
 
+  if (event.data?.type === "worker-waits") {
+    try {
+      const begin = event.data.start === true;
+      if (!module?._rpcs3_web_worker_waits) throw new Error("This core lacks worker wait counters");
+      if (begin === !!workerWaitStart) throw new Error("Unexpected worker wait boundary");
+      const mark = { at: performance.now(), flip: module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0 };
+      const raw = module.ccall("rpcs3_web_worker_waits", "string", ["number"], [Number(begin)]);
+      const previous = workerWaitStart;
+      workerWaitStart = begin ? mark : undefined;
+      scope.postMessage({ type: "worker-waits", mark, report: begin ? undefined : workerWaitReport(raw, previous, mark) });
+    } catch (error) {
+      scope.postMessage({ type: "worker-waits", error: String(error?.message ?? error) });
+    }
+    return;
+  }
   if (event.data?.type === "thread-snapshot") {
     scope.postMessage({
       type: "thread-snapshot",
@@ -1161,6 +1178,7 @@ scope.addEventListener("message", async (event) => {
   presentLatestOnly = event.data.presentLatestOnly === true;
   recordInputs = event.data.recordInputs === true;
   introStart = undefined;
+  workerWaitStart = undefined;
   inputTrace.length = 0;
   pendingScheduledInput.length = 0;
   inputScheduleReady = false;

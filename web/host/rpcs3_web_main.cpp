@@ -57,6 +57,7 @@ void initialize_timebased_time(u64 timebased_init, bool reset = false);
 #include "Loader/PUP.h"
 #include "Loader/TAR.h"
 #include "Utilities/Thread.h"
+#include "util/web_wait.hpp"
 #include "util/serialization.hpp"
 #include "util/logs.hpp"
 #include "util/video_source.h"
@@ -3285,6 +3286,13 @@ extern "C"
 		static std::string names;
 		names = thread_ctrl::web_live_thread_names();
 		return names.c_str();
+	}
+
+	EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_worker_waits(u32 start)
+	{
+		static std::string result;
+		result = web_wait::snapshot(start != 0);
+		return result.c_str();
 	}
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_vm_mapped_pages()

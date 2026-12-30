@@ -735,6 +735,7 @@ window.__rpcs3Playable = {
   exportSpuMisses: () => worker ? requestRuntime(worker, { type: "spu-misses" }, "spu-misses") : Promise.resolve(undefined),
   exportPpuProfile: () => worker ? requestRuntime(worker, { type: "ppu-profile" }, "ppu-profile") : Promise.resolve(undefined),
   threadSnapshot: (registers = false) => worker ? requestRuntime(worker, { type: "thread-snapshot", registers }, "thread-snapshot") : Promise.resolve(undefined),
+  workerWaits: (start) => worker ? requestRuntime(worker, { type: "worker-waits", start }, "worker-waits") : Promise.resolve(undefined),
   stallSnapshot: () => worker ? requestRuntime(worker, { type: "stall-snapshot" }, "runtime-stall-snapshot", 3000) : Promise.resolve(undefined),
   // Read back only on an explicit request, outside the measurement window.
   capturePng: () => {

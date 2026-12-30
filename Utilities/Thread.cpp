@@ -7,6 +7,9 @@
 #include "Emu/Cell/lv2/sys_process.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Thread.h"
+#ifdef RPCS3_WEB
+#include "util/web_wait.hpp"
+#endif
 #include "Utilities/JIT.h"
 #include <cfenv>
 #include <map>
@@ -2781,13 +2784,18 @@ namespace
 	thread_local bool g_tls_web_stack_painted = false;
 	std::mutex g_web_stack_mutex;
 	std::map<std::string, std::pair<u64, u64>> g_web_stack_usage; // name -> {max used bytes, stack size}
-	std::map<const thread_base*, std::string> g_web_live_threads;
+	struct web_worker_info
+	{
+		std::string name;
+		web_wait::counters* waits = nullptr;
+	};
+	std::map<const thread_base*, web_worker_info> g_web_live_threads;
 
 	void web_thread_started(const thread_base* thread, const std::string& name)
 	{
 		{
 			std::lock_guard lock(g_web_stack_mutex);
-			g_web_live_threads[thread] = name;
+			g_web_live_threads[thread].name = name;
 		}
 		g_web_threads_started++;
 		const u32 live = ++g_web_threads_live;
@@ -2873,13 +2881,38 @@ namespace
 	}
 }
 
+std::string web_wait::snapshot(bool start)
+{
+	std::string rows;
+	std::lock_guard lock(g_web_stack_mutex);
+	enabled.store(false, std::memory_order_relaxed);
+	for (const auto& [thread, info] : g_web_live_threads)
+	{
+		if (!info.waits) continue;
+		if (start)
+		{
+			for (auto& value : *info.waits) value.store(0, std::memory_order_relaxed);
+			continue;
+		}
+		for (auto& value : *info.waits)
+		{
+			rows += std::to_string(value.load(std::memory_order_relaxed));
+			rows += '\t';
+		}
+		for (const char c : info.name) rows += c == '\n' || c == '\r' || c == '\t' ? ' ' : c;
+		rows += '\n';
+	}
+	enabled.store(start, std::memory_order_relaxed);
+	return rows;
+}
+
 std::string thread_ctrl::web_live_thread_names()
 {
 	std::string names;
 	std::lock_guard lock(g_web_stack_mutex);
-	for (const auto& [thread, name] : g_web_live_threads)
+	for (const auto& [thread, info] : g_web_live_threads)
 	{
-		names += name;
+		names += info.name;
 		names += '\n';
 	}
 	return names;
@@ -2973,8 +3006,9 @@ void thread_base::start()
 		}
 	}
 #endif
-	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
 #ifdef RPCS3_WEB
+	// Register before creation. A short-lived worker may initialize and
+	// finalize before the creating thread returns from pthread_create.
 	if (const auto name = m_tname.load())
 	{
 		web_thread_started(this, *name);
@@ -2984,6 +3018,7 @@ void thread_base::start()
 		web_thread_started(this, "");
 	}
 #endif
+	ensure(pthread_create(&thread_id, nullptr, entry_point, this) == 0);
 #endif
 
 #ifndef _WIN32
@@ -3027,6 +3062,11 @@ void thread_base::initialize(void (*error_cb)())
 	thread_ctrl::g_tls_error_callback = error_cb;
 
 #ifdef RPCS3_WEB
+	{
+		// Only the worker itself can publish the address of its TLS.
+		std::lock_guard lock(g_web_stack_mutex);
+		g_web_live_threads[this].waits = &web_wait::local;
+	}
 	web_stack_paint();
 #endif
 
