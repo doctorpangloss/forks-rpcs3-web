@@ -2,7 +2,34 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { playbackPlan, presentationCanvas } from "../public/rpcs3-runtime-session.mjs";
 import { createFpsMeter, formatHudStatus } from "../public/rpcs3-fps-meter.mjs";
-import { emulationRate, playbackCadence, probeCanvas } from "../scripts/playback-cadence.mjs";
+import { emulationRate, playbackCadence, probeCanvas, sampleTouch } from "../scripts/playback-cadence.mjs";
+
+test("USB tap calibration reports the viewport and releases its listener on tap or timeout", async () => {
+  let listener;
+  const window = {
+    __rpcs3Playable: {},
+    addEventListener(type, cb, capture) {
+      assert.equal(type, "pointerdown");
+      assert.equal(capture, true);
+      listener = cb;
+    },
+    removeEventListener(type, cb) { assert.equal(cb, listener); listener = undefined; },
+  };
+  const document = { hidden: false };
+  const probe = Function("window", "document", "screen", "innerWidth", "innerHeight", "return (" + sampleTouch + ")")(
+    window, document, { width: 1032, height: 1376 }, 1376, 946);
+  const pending = probe(1);
+  listener({ pointerType: "touch", screenX: 535, screenY: 662, clientX: 535, clientY: 662 });
+  assert.deepEqual(await pending, {
+    width: 1032, height: 1376, viewport: [1376, 946],
+    point: { type: "touch", x: 535, y: 662, clientX: 535, clientY: 662 },
+  });
+  assert.equal(listener, undefined);
+  assert.equal((await probe(0)).point, null);
+  assert.equal(listener, undefined);
+  document.hidden = true;
+  assert.throws(() => probe(1), /foreground/);
+});
 
 test("RSX FPS uses the flip delta and elapsed worker time even without a paint", () => {
   const samples = [{ flipId: 3000, t: 50 }, { flipId: 3103, t: 6200 }, { flipId: 3600, t: 20050 }];

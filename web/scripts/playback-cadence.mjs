@@ -66,6 +66,25 @@ export function playbackCadence(benchmark, from = 0, to = Infinity, now = perfor
   };
 }
 
+// Calibrate a USB tap against the game viewport. Mobile Safari can return
+// portrait screen dimensions and viewport-relative screenX/Y in landscape.
+export function sampleTouch(seconds) {
+  if (!window.__rpcs3Playable || document.hidden) throw new Error("Open gameplay in the foreground");
+  return new Promise(resolve => {
+    const finish = event => {
+      clearTimeout(timer);
+      window.removeEventListener("pointerdown", finish, true);
+      const point = event && {
+        type: event.pointerType, x: event.screenX, y: event.screenY,
+        clientX: event.clientX, clientY: event.clientY,
+      };
+      resolve({ width: screen.width, height: screen.height, viewport: [innerWidth, innerHeight], point: point ?? null });
+    };
+    const timer = setTimeout(finish, seconds * 1000);
+    window.addEventListener("pointerdown", finish, true);
+  });
+}
+
 // Diagnostic only. drawImage/getImageData can synchronize with the GPU.
 // Sample the game canvas directly, before the recorder adds a changing HUD.
 // A repeated image can be intentional. Never call pixel changes display FPS.

@@ -5,6 +5,9 @@
 // describes separate rAF observations of surface notifications. Use
 // --telemetry profile separately for RSX phases. --probeSeconds 10 samples
 // the current tab in place with GPU readback and never navigates.
+// --recordOut is a canvas movie. For an iPadOS recording, use Screen Recording
+// in Control Center and --attach --livePad for an active 3D input sequence.
+// --touchProbeSeconds 8 observes one tap to calibrate USB device orientation.
 // Connects to ios-safari-debug-cdp.service (default http://127.0.0.1:9333).
 //
 // Examples:
@@ -19,7 +22,7 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { emulationRate, playbackCadence, probeCanvas } from "./playback-cadence.mjs";
+import { emulationRate, playbackCadence, probeCanvas, sampleTouch } from "./playback-cadence.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -45,6 +48,7 @@ function parseArgs(argv) {
     inspect: false,
     attach: false,
     snapshotDir: "",
+    touchProbeSeconds: 0,
     probeSeconds: 0,
     telemetry: "timing",
     captureEvery: 0,
@@ -71,6 +75,10 @@ function parseArgs(argv) {
   }
   if (opts.trace && opts.autoDrive) throw new Error("Scheduled replay owns the pad. Choose --trace or --autoDrive.");
   if (opts.livePad && (!opts.attach || opts.autoDrive)) throw new Error("--livePad requires --attach without --autoDrive");
+  if (!Number.isFinite(opts.touchProbeSeconds) || opts.touchProbeSeconds < 0 || opts.touchProbeSeconds > 30) {
+    throw new Error("Touch calibration must be between 0 and 30 seconds");
+  }
+  if (opts.touchProbeSeconds && opts.probeSeconds) throw new Error("Choose one probe at a time");
   return opts;
 }
 
@@ -219,8 +227,10 @@ async function main() {
   await cdp.connect();
   await cdp.send("Runtime.enable");
   await cdp.send("Page.enable");
-  if (opts.probeSeconds) {
-    const result = await cdp.evalJson(`(${probeCanvas})(${opts.probeSeconds})`, true, 15000 + opts.probeSeconds * 1000);
+  if (opts.probeSeconds || opts.touchProbeSeconds) {
+    const probe = opts.touchProbeSeconds ? sampleTouch : probeCanvas;
+    const seconds = opts.touchProbeSeconds || opts.probeSeconds;
+    const result = await cdp.evalJson(`(${probe})(${seconds})`, true, 15000 + seconds * 1000);
     const summary = JSON.stringify(result, null, 2);
     if (opts.summaryOut) await writeFile(opts.summaryOut, summary + "\n");
     console.log(summary);
