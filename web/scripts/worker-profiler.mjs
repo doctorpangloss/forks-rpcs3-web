@@ -276,6 +276,7 @@ export function createWorkerProfiler(session, samplingIntervalUs) {
 // every node whose function is `name` and reports the callers by the samples they account for.
 export function callersOf(profile, name, limit = 8, {
   depth = 1, lastSeconds = 0, trailingSeconds = 0, startTimeUs, endTimeUs, samples,
+  includeSample = false,
 } = {}) {
   const byId = new Map(profile.nodes.map((node) => [node.id, node]));
   const parents = new Map();
@@ -297,6 +298,9 @@ export function callersOf(profile, name, limit = 8, {
       }
       parent = byId.get(parents.get(parent.id));
     }
+    // Attribution may need the sampled program itself. Keep the requested
+    // number of parents so a helper still resolves through its wrappers.
+    if (includeSample) chain.unshift(sampledName || "(anonymous)");
     const caller = chain.length ? chain.join(" <- ") : "(root)";
     counts.set(caller, (counts.get(caller) ?? 0) + 1);
     total++;

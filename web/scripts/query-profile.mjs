@@ -32,6 +32,7 @@
 //   node web/scripts/query-profile.mjs spu-edge-profile.json --search '0x07820' --top 8
 //   node web/scripts/query-profile.mjs cold-edge-profile.json --edge-baseline quick-edge-profile.json --top 8
 //   Add --spu-catalog spu-program-catalog.json to compare transitions by source image.
+//   With CPU profiles, attribute the sampled SPU program or the closest SPU caller of a helper.
 //   node web/scripts/query-profile.mjs replay.log --watch-writers --search '0x20300580' --top 5
 //   Add --flip-report report.json to align watched writes with measured RSX flip intervals.
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
@@ -725,6 +726,7 @@ function analyzeCpuProfile(profile, label, opts, targetInfo) {
     result.callers = callersOf(profile, opts.callers, opts.spuCatalog ? Infinity : opts.top, {
       depth: opts.depth,
       samples,
+      includeSample: Boolean(opts.spuCatalog),
     });
   }
   return result;
@@ -737,13 +739,21 @@ function attributeSpuCallers(summaries, opts) {
   const samplesBySource = new Map();
   let samples = 0;
   let programSamples = 0;
+  let directProgramSamples = 0;
+  let workerSamples = 0;
+  let activeWorkerSamples = 0;
   let attributedSamples = 0;
   for (const summary of summaries) {
     if (summary.role !== "SPU") continue;
+    workerSamples += summary.totalSamples;
+    activeWorkerSamples += summary.activeWorkSamples;
     for (const { caller, samples: count } of summary.callers) {
       samples += count;
-      const symbol = caller.match(/__spu-0x[\da-f]+-[\da-z]+/i)?.[0];
-      if (!symbol) continue;
+      const match = caller.match(/__spu-0x[\da-f]+-[\da-z]+/i);
+      if (!match) continue;
+      const symbol = match[0];
+      const boundary = caller.indexOf(" <- ");
+      if (boundary === -1 || match.index < boundary) directProgramSamples += count;
       programSamples += count;
       samplesByProgram.set(symbol, (samplesByProgram.get(symbol) ?? 0) + count);
       const source = sources.get(symbol);
@@ -755,6 +765,7 @@ function attributeSpuCallers(summaries, opts) {
   const top = (entries) => [...entries].sort((a, b) => b[1] - a[1]).slice(0, opts.top);
   const unidentifiedPrograms = [...samplesByProgram].filter(([symbol]) => !sources.get(symbol));
   return { target: String(opts.callers), window: opts.profileWindow, samples, programSamples, attributedSamples,
+    directProgramSamples, helperProgramSamples: programSamples - directProgramSamples, workerSamples, activeWorkerSamples,
     programs: top(samplesByProgram).map(([symbol, samples]) => ({ symbol, samples, source: sources.get(symbol) ?? null })),
     unidentifiedPrograms: top(unidentifiedPrograms).map(([symbol, samples]) => ({ symbol, samples })),
     sources: top(samplesBySource).map(([source, samples]) => ({ source, samples })),

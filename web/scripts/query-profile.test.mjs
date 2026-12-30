@@ -5,6 +5,31 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+test("SPU source attribution starts at the sampled function and never bills its parent twice", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rpcs3-spu-owners-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const profile = join(directory, "sample.json");
+  const catalog = join(directory, "catalog.json");
+  const outer = "__spu-0x028e0-ABC", inner = "__spu-0x028e0-DEF", absent = "__spu-0x03000-Y";
+  const nodes = ["(root)", outer, inner, "spu_web_copy_dma", absent].map((functionName, i) => ({
+    id: i + 1, callFrame: { functionName, url: "" }, children: [[2, 5], [3], [4], [], []][i],
+  }));
+  await writeFile(profile, JSON.stringify({ nodes, samples: [2, 3, 3, 4, 5], timeDeltas: [0, 10, 10, 10, 10], startTime: 0, endTime: 40 }));
+  await writeFile(catalog, JSON.stringify([{ symbol: outer, source: "outer.ls" }, { symbol: inner, source: "inner.ls" }]));
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [query.pathname, profile, ...args]));
+  const result = run("--callers-regex", "^(__spu-|spu_web_)", "--spu-catalog", catalog, "--depth", "5");
+  assert.equal(result.samples, 5);
+  assert.equal(result.programSamples, 5);
+  assert.equal(result.attributedSamples, 4);
+  assert.equal(result.directProgramSamples, 4);
+  assert.equal(result.helperProgramSamples, 1);
+  assert.deepEqual(result.sources, [{ source: "inner.ls", samples: 3 }, { source: "outer.ls", samples: 1 }]);
+  assert.deepEqual(result.unidentifiedPrograms, [{ symbol: absent, samples: 1 }]);
+  // The ordinary --callers interface still means callers, excluding the leaf.
+  assert.equal(run("--callers", inner, "--depth", "1").callers[0].caller, outer);
+});
+
 test("group SPU transitions by full source identity and retain the unfiltered denominator", async t => {
   const directory = await mkdtemp(join(tmpdir(), "rpcs3-edge-query-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
