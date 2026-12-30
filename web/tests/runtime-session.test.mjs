@@ -36,6 +36,18 @@ it("validates the executable independently of firmware inlining", () => {
   expect(stores.firmware).toEqual(stores.executable);
 });
 
+it("distinguishes verified guest threshold calls from replacements", () => {
+  const guest = { mlaaMode: "verify-threshold", mlaaVerifiedByStage: { threshold: 250 },
+    mlaaPairDispatches: 10, mlaaThresholdDispatches: 0, mlaaMismatches: 0 };
+  expect(mlaaVerificationError("verify-threshold", guest)).toBeUndefined();
+  expect(mlaaVerificationError("verify-threshold", { ...guest, mlaaThresholdDispatches: 1 })).toMatch(/replaced/);
+  expect(mlaaVerificationError("verify-threshold", { ...guest, mlaaVerifiedByStage: { pairs: 1 } })).toMatch(/No SPU/);
+  const hle = { ...guest, mlaaMode: "hle-threshold", mlaaThresholdDispatches: 4 };
+  expect(mlaaVerificationError("hle-threshold", hle)).toBeUndefined();
+  expect(mlaaVerificationError("hle-threshold", { ...hle, mlaaThresholdDispatches: 0 })).toMatch(/threshold replacements/);
+  expect(mlaaVerificationError("hle-threshold", { ...hle, mlaaPairDispatches: 0 })).toMatch(/pair replacements/);
+});
+
 it("finds a stable presentation period despite alternating early and late frames", () => {
   for (const hz of [60, 120]) {
     const tick = createDisplayPacer();

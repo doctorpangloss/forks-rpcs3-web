@@ -19,9 +19,13 @@ it("never fills missing timings with averages or reuses a notification count as 
 });
 
 it("measures framebuffer skips within the window and distinguishes missing or reset counters from zero", () => {
-  const frame = (uploads, reads) => ({ spuAotTable: { gpuMlaaSkippedUploads: uploads, gpuMlaaSkippedReadbacks: reads } });
+  const frame = (uploads, reads) => ({ spuAotTable: {
+    gpuMlaaSkippedUploads: uploads, gpuMlaaSkippedReadbacks: reads, mlaaThresholdDispatches: 100 * uploads, mlaaThresholdFallbacks: 7,
+  } });
   expect(mlaaWindow(frame(30, 30), frame(32, 30))).toEqual({
     spuMlaaDispatches: null, gpuMlaaDispatches: null, gpuMlaaSkippedUploads: 2, gpuMlaaSkippedReadbacks: 0,
+    spuMlaaPairDispatches: null, spuMlaaPairFallbacks: null,
+    spuMlaaThresholdDispatches: 200, spuMlaaThresholdFallbacks: 0,
   });
   expect(mlaaWindow(frame(30, 30), frame(0, 1)).gpuMlaaSkippedUploads).toBeNull();
 });

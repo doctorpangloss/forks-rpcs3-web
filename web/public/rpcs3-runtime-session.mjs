@@ -8,6 +8,8 @@ export const spuMlaaModes = new Map([
   ["transpose", 8], ["hle-no-transpose", 9],
   ["verify-pairs", 10],
   ["hle-pairs", 11],
+  ["verify-threshold", 12],
+  ["hle-threshold", 13],
 ]);
 
 export function mlaaVerificationError(requested, stats) {
@@ -19,8 +21,14 @@ export function mlaaVerificationError(requested, stats) {
   if (!spuMlaaModes.has(requested) || requested !== stats?.mlaaMode) {
     return `Requested SPU MLAA mode ${requested}, got ${stats?.mlaaMode ?? "no telemetry"}`;
   }
-  if (requested === "hle-pairs" && !(stats.mlaaPairDispatches > 0)) {
-    return "No SPU MLAA pair replacements executed in hle-pairs mode";
+  if (["hle-pairs", "verify-threshold", "hle-threshold"].includes(requested) && !(stats.mlaaPairDispatches > 0)) {
+    return `No SPU MLAA pair replacements executed in ${requested} mode`;
+  }
+  if (requested === "hle-threshold" && !(stats.mlaaThresholdDispatches > 0)) {
+    return "No SPU MLAA threshold replacements executed in hle-threshold mode";
+  }
+  if (requested === "verify-threshold" && stats.mlaaThresholdDispatches) {
+    return "A verification run replaced the guest threshold operation";
   }
   if (requested.startsWith("verify")) {
     const stage = requested.split("-")[1];

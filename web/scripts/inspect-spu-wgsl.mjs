@@ -29,7 +29,7 @@ if (localWords || captureRegisters) {
     [`r${register}`, hex(gprs.readUInt32LE(register * 16 + 12))])) }));
   process.exit(0);
 }
-if (options.length === 1 && ["--pair-effects", "--pairing-abi"].includes(options[0])) {
+if (options.length === 1 && ["--pair-effects", "--pairing-abi", "--threshold-abi", "--blend-abi"].includes(options[0])) {
   const localStoreSize = 0x40000;
   const [capture, registers] = await Promise.all([readFile(imagePath), readFile(`${imagePath}.gpr`)]);
   if (capture.length !== localStoreSize * 2 || registers.length !== 4096) {
@@ -37,6 +37,70 @@ if (options.length === 1 && ["--pair-effects", "--pairing-abi"].includes(options
   }
   const registerSize = 16;
   const entryLane = reg => registers.readUInt32LE(reg * registerSize + 12);
+  if (options[0] === "--blend-abi") {
+    const before = capture.subarray(0, localStoreSize);
+    const image = createHash("sha1").update(before.subarray(0x6a00, 0x6cb4))
+      .update(before.subarray(0xb4c0, 0xb650)).update(before.subarray(0x45c0, 0x470c)).digest("hex");
+    const hex = value => "0x" + value.toString(16);
+    const spans = [];
+    const count = entryLane(4);
+    if (!count || count > 1280 || entryLane(3) < (count - 1) * 32) throw new Error("Invalid span list");
+    for (let i = 0; i < count; ++i) {
+      const p = entryLane(3) - 32 * i;
+      spans.push([before.readUInt16BE(p), before.readUInt16BE(p + 2),
+        before.readUInt16BE(p + 4), before.readUInt16BE(p + 6),
+        hex(before.readUInt32BE(p + 8)), hex(before.readUInt32BE(p + 12))]);
+    }
+    const changed = Array.from({ length: 128 }, (_, i) => i).filter(i => {
+      const a = i * registerSize;
+      return !registers.subarray(a, a + 16).equals(registers.subarray(2048 + a, 2064 + a));
+    });
+    console.log(JSON.stringify({ image, lr: hex(entryLane(0)), descriptor: hex(entryLane(3)),
+      count, masks: hex(entryLane(5)), spans: spans.slice(0, 3),
+      rowBases: [...new Set(spans.flatMap(span => span.slice(4)))].slice(0, 8),
+      clobbered: changed.filter(i => i < 2 || i >= 80),
+      outputs: [3, 4, 5].map(reg => Array.from({ length: 4 }, (_, lane) => {
+        const off = reg * registerSize + lane * 4;
+        return hex((registers.readUInt32LE(off + 2048) - registers.readUInt32LE(off)) >>> 0);
+      })) }));
+    process.exit(0);
+  }
+  if (options[0] === "--threshold-abi") {
+    // This SDK leaf processes complete 64-pixel groups, including the tail.
+    // The SPU shuffles out A,R,G,B in increasing byte order in local store.
+    const address = entryLane(3), count = entryLane(4), scale = entryLane(5) & 0xffff, floor = entryLane(6) & 255;
+    const pixels = Math.ceil(count / 64) * 64;
+    if (!count || address % 16 || address + pixels * 4 > localStoreSize) throw new Error("Invalid threshold tile");
+    const before = capture.subarray(0, localStoreSize);
+    const after = capture.subarray(localStoreSize);
+    const expected = Buffer.from(before);
+    for (let i = address; i < address + pixels * 4; i += 4) {
+      const peak = Math.max(before[i + 1], before[i + 2], before[i + 3]);
+      expected[i] = Math.max(floor, ((peak * scale) >>> 8) & 255);
+    }
+    let mismatches = 0, changed = 0;
+    for (let i = 0; i < localStoreSize; ++i) {
+      changed += before[i] !== after[i];
+      mismatches += expected[i] !== after[i];
+    }
+    const returnLanes = [0, 1, 2, 3].map(lane => {
+      const offset = 3 * registerSize + lane * 4;
+      return registers.readUInt32LE(2048 + offset) === ((registers.readUInt32LE(offset) + pixels * 4) >>> 0);
+    });
+    const preserved = [0, 1, ...Array.from({ length: 48 }, (_, i) => i + 80)].every(reg => {
+      const offset = reg * registerSize;
+      return registers.subarray(offset, offset + registerSize).equals(
+        registers.subarray(2048 + offset, 2048 + offset + registerSize));
+    });
+    const lr = entryLane(0);
+    const rows = [0x44b8, 0x44f8, 0x4538, 0x4578, 0x45b8].includes(lr);
+    const caller = rows ? before.subarray(0x41a0, 0x45c0) : before.subarray(0x9cd8, 0x9fa0);
+    const image = createHash("sha1").update(before.subarray(0x7350, 0x76a4))
+      .update(before.subarray(0xb6d0, 0xb740)).update(caller).digest("hex");
+    console.log(JSON.stringify({ image, rows, lr: lr.toString(16), address, count, pixels, scale, floor,
+      changed, mismatches, returnLanes, preserved }));
+    process.exit(mismatches || !preserved || returnLanes.includes(false) ? 1 : 0);
+  }
   if (options[0] === "--pairing-abi") {
     console.log(JSON.stringify({
       recordOffset: entryLane(8), orientation: entryLane(9), candidates: entryLane(10) & 0xffffff, width: entryLane(11) / 4,
@@ -92,7 +156,7 @@ if (!imagePath || !addresses.length || ((batched || skipCompleted || validate) &
   (regionCatalogPath && (instructions || leaf || cfg || stores || loopLiveness || recurrenceOption || range)) ||
   recurrenceRegisters.some(register => !Number.isInteger(register) || register < 0 || register > 127) ||
   addresses.some(pc => !Number.isInteger(pc) || pc < 0 || pc >= localStoreBytes || pc % 4)) {
-  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --loop-recurrences[=REG,...] | --loop-slice=REG,... | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects | --pairing-abi]");
+  throw new Error("usage: inspect-spu-wgsl.mjs LOCAL_STORE [--region-catalog=PATH | --leaf [--batch] [--skip-completed] [--validate-webgpu] [--output=SHADER.wgsl] | --stores | --cfg | --loop-liveness | --loop-recurrences[=REG,...] | --loop-slice=REG,... | --instructions [--end=PC]] PC [PC ...], or PAIRED_CALL [--entry-image=PATH | --pair-effects | --pairing-abi | --threshold-abi | --blend-abi]");
 }
 
 function selfLoopDependencies(body) {

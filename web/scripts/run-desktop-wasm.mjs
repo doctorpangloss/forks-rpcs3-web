@@ -290,8 +290,9 @@ function parseArgs(argv) {
   }
   if (opts.watchStartFlip !== undefined && (!Number.isSafeInteger(opts.watchStartFlip) ||
       opts.watchStartFlip < 1 || opts.watchStartFlip > 0xffffffff ||
-      (!opts.watchAddress && watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined))) {
-    throw new Error("--watch-start-flip requires a positive flip and an address or DMA watch");
+      (!opts.watchAddress && watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined &&
+       !opts.captureSpuCall && !opts.captureSpuLsWrite))) {
+    throw new Error("--watch-start-flip requires a positive flip and an address, DMA, SPU call or LS write watch");
   }
   if (opts.transferTarget && (!opts.captureSpuDmaPath || (watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined) ||
       opts.captureSpuCall || opts.captureSpuEntry || opts.captureSpuFault || opts.captureSpuEventWait ||
@@ -975,6 +976,8 @@ async function main() {
       spuMlaaVerifiedByStage: lastFrameResult.spuAotTable?.mlaaVerifiedByStage,
       spuMlaaPairFallbacks: lastFrameResult.spuAotTable?.mlaaPairFallbacks,
       spuMlaaPairDispatches: lastFrameResult.spuAotTable?.mlaaPairDispatches,
+      spuMlaaThresholdDispatches: lastFrameResult.spuAotTable?.mlaaThresholdDispatches,
+      spuMlaaThresholdFallbacks: lastFrameResult.spuAotTable?.mlaaThresholdFallbacks,
       spuMlaaMismatches: lastFrameResult.spuAotTable?.mlaaMismatches,
       spuMlaaDispatches: lastFrameResult.spuAotTable?.mlaaDispatches,
       gpuMlaaDispatches: lastFrameResult.spuAotTable?.gpuMlaaDispatches,

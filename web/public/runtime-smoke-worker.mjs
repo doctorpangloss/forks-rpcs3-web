@@ -114,7 +114,8 @@ function spuAotStats() {
   const verifiedStage = module._rpcs3_web_spu_mlaa_verified_stage;
   const mlaaVerifiedByStage = verifiedStage && spuMlaaMode?.startsWith("verify")
     ? { edges: verifiedStage(0) >>> 0, runs: verifiedStage(1) >>> 0,
-      compact: verifiedStage(2) >>> 0, transpose: verifiedStage(3) >>> 0, pairs: verifiedStage(4) >>> 0 }
+      compact: verifiedStage(2) >>> 0, transpose: verifiedStage(3) >>> 0, pairs: verifiedStage(4) >>> 0,
+      threshold: verifiedStage(5) >>> 0 }
     : undefined;
   return {
     ...(spuAotTable || {}),
@@ -127,6 +128,8 @@ function spuAotStats() {
     mlaaVerifiedByStage,
     mlaaPairFallbacks: module._rpcs3_web_spu_mlaa_pair_fallbacks?.() >>> 0,
     mlaaPairDispatches: module._rpcs3_web_spu_mlaa_pair_dispatches?.() >>> 0,
+    mlaaThresholdDispatches: module._rpcs3_web_spu_mlaa_threshold_calls ? module._rpcs3_web_spu_mlaa_threshold_calls(0) >>> 0 : undefined,
+    mlaaThresholdFallbacks: module._rpcs3_web_spu_mlaa_threshold_calls ? module._rpcs3_web_spu_mlaa_threshold_calls(1) >>> 0 : undefined,
     mlaaMismatches: module._rpcs3_web_spu_mlaa_mismatches?.() >>> 0,
     mlaaDispatches: module._rpcs3_web_spu_mlaa_dispatches?.() >>> 0,
     gpuMlaaDispatches: module._rpcs3_web_gpu_mlaa_dispatches?.() >>> 0,

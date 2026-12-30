@@ -351,6 +351,8 @@ const summary = {
   spuMlaaVerifiedByStage: list.at(-1)?.spuAotTable?.mlaaVerifiedByStage ?? null,
   spuMlaaPairFallbacks: list.at(-1)?.spuAotTable?.mlaaPairFallbacks ?? null,
   spuMlaaPairDispatches: list.at(-1)?.spuAotTable?.mlaaPairDispatches ?? null,
+  spuMlaaThresholdDispatches: list.at(-1)?.spuAotTable?.mlaaThresholdDispatches ?? null,
+  spuMlaaThresholdFallbacks: list.at(-1)?.spuAotTable?.mlaaThresholdFallbacks ?? null,
   spuMlaaMismatches: list.at(-1)?.spuAotTable?.mlaaMismatches ?? null,
   spuMlaaDispatches: list.at(-1)?.spuAotTable?.mlaaDispatches ?? null,
   gpuMlaaDispatches: list.at(-1)?.spuAotTable?.gpuMlaaDispatches ?? null,

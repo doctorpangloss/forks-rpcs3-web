@@ -869,6 +869,7 @@ async function main() {
     mlaaMode: lastStatus?.spuMlaaMode, mlaaVerified: lastStatus?.spuMlaaVerified,
     mlaaVerifiedByStage: lastStatus?.spuMlaaVerifiedByStage, mlaaMismatches: lastStatus?.spuMlaaMismatches,
     mlaaPairDispatches: lastStatus?.spuMlaaPairDispatches,
+    mlaaThresholdDispatches: lastStatus?.spuMlaaThresholdDispatches,
     gpuMlaaSkippedReadbacks: lastStatus?.gpuMlaaSkippedReadbacks,
     gpuMlaaSkippedUploads: lastStatus?.gpuMlaaSkippedUploads,
   });
@@ -925,6 +926,8 @@ async function main() {
       spuMlaaVerified: lastStatus.spuMlaaVerified,
       spuMlaaVerifiedByStage: lastStatus.spuMlaaVerifiedByStage,
       spuMlaaPairDispatches: lastStatus.spuMlaaPairDispatches,
+      spuMlaaThresholdDispatches: lastStatus.spuMlaaThresholdDispatches,
+      spuMlaaThresholdFallbacks: lastStatus.spuMlaaThresholdFallbacks,
       spuMlaaPairFallbacks: lastStatus.spuMlaaPairFallbacks,
       spuMlaaMismatches: lastStatus.spuMlaaMismatches,
       spuMlaaDispatches: lastStatus.spuMlaaDispatches,

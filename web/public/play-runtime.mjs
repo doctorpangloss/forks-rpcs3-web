@@ -283,6 +283,8 @@ function updateStatus(frame) {
     spuMlaaVerifiedByStage: frame.spuAotTable?.mlaaVerifiedByStage,
     spuMlaaPairFallbacks: frame.spuAotTable?.mlaaPairFallbacks,
     spuMlaaPairDispatches: frame.spuAotTable?.mlaaPairDispatches,
+    spuMlaaThresholdDispatches: frame.spuAotTable?.mlaaThresholdDispatches,
+    spuMlaaThresholdFallbacks: frame.spuAotTable?.mlaaThresholdFallbacks,
     spuMlaaMismatches: frame.spuAotTable?.mlaaMismatches,
     spuMlaaDispatches: frame.spuAotTable?.mlaaDispatches,
     gpuMlaaDispatches: frame.spuAotTable?.gpuMlaaDispatches,

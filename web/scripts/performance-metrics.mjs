@@ -63,6 +63,8 @@ export function mlaaWindow(first, last) {
   };
   return {
     spuMlaaDispatches: delta("mlaaDispatches"), gpuMlaaDispatches: delta("gpuMlaaDispatches"),
+    spuMlaaPairDispatches: delta("mlaaPairDispatches"), spuMlaaPairFallbacks: delta("mlaaPairFallbacks"),
+    spuMlaaThresholdDispatches: delta("mlaaThresholdDispatches"), spuMlaaThresholdFallbacks: delta("mlaaThresholdFallbacks"),
     gpuMlaaSkippedReadbacks: delta("gpuMlaaSkippedReadbacks"), gpuMlaaSkippedUploads: delta("gpuMlaaSkippedUploads"),
   };
 }
