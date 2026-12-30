@@ -168,6 +168,36 @@ export function preferGpuCompletion({ userAgent = "", maxTouchPoints = 0 }, tran
     (/iPhone|iPod|iPad/i.test(userAgent) || (/Macintosh/i.test(userAgent) && maxTouchPoints > 1));
 }
 
+// Return the number of animation ticks per presentation, or zero to publish
+// immediately. Observe the existing rate, never impose a target game rate.
+// Count over a window so a 1/3/1/3 pattern is recognized as two ticks.
+export function createDisplayPacer() {
+  let start, last, base, ticks = 0, period = 0;
+  return (timestamp, presented) => {
+    if (last === undefined || timestamp <= last || timestamp - last > 100 || presented < base) {
+      start = last = timestamp;
+      base = presented;
+      ticks = period = 0;
+      return 0;
+    }
+    last = timestamp;
+    ticks++;
+    const elapsed = timestamp - start;
+    if (elapsed >= 499) {
+      const frames = presented - base;
+      const divisor = frames > 0 ? Math.round(ticks / frames) : 0;
+      // Allow one frame of phase error at the window boundary. At low
+      // throughput even one extra wait materially lengthens the critical path.
+      period = divisor >= 2 && divisor * elapsed / ticks <= 1000 / 24 &&
+        Math.abs(ticks - divisor * frames) <= divisor ? divisor : 0;
+      start = timestamp;
+      base = presented;
+      ticks = 0;
+    }
+    return period;
+  };
+}
+
 // Turning on telemetry must not change the resolution or the work that the
 // browser's compositor has to do. 720p is an explicit cross-device control.
 export function playbackSize(search, { width, height }, pixelRatio) {

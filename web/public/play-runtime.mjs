@@ -1,6 +1,6 @@
 import { readGamepad, samePadState } from "./rpcs3-gamepad.mjs";
 import { createFpsMeter, formatHudStatus } from "./rpcs3-fps-meter.mjs";
-import { runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
+import { createDisplayPacer, runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "./rpcs3-atomic-trace.mjs";
 import { existsInOPFS, importFromLibrary, listOPFS } from "./rpcs3-storage.mjs";
 
@@ -26,8 +26,8 @@ const statusElement = document.querySelector("#status");
 const detailElement = document.querySelector("#detail");
 const search = new URLSearchParams(location.search);
 const pageEpochMs = performance.timeOrigin;
-const displayClock = search.get("presentationYield") === "raf" && typeof SharedArrayBuffer === "function"
-  ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
+const presentationYield = search.get("presentationYield") ?? undefined;
+let displayPacer, displayClock;
 const surfaceSamples = [];
 const bootPath = search.get("boot");
 const keys = new Set();
@@ -135,6 +135,7 @@ function startRafMeter() {
   const tick = (rafTs) => {
     if (stopped) { rafLoopId = 0; return; }
     if (displayClock) {
+      if (displayPacer) Atomics.store(displayClock, 1, displayPacer(rafTs, presentedFrames));
       Atomics.add(displayClock, 0, 1);
       Atomics.notify(displayClock, 0, 1);
     }
@@ -401,6 +402,13 @@ async function start() {
   // Keep diagnostic bitmap capture explicit. Transferring the surface to the
   // renderer is what makes every frame eligible for display during timing.
   const plan = playbackPlan(search, suspending);
+  const preferCompletion = preferGpuCompletion(navigator, plan.transfer);
+  // Older worker cores accept the RAF clock but don't understand adaptive
+  // pacing. Leave the mode unset for automatic selection by the loaded core.
+  const adaptive = presentationYield === "adaptive" || (!presentationYield && preferCompletion);
+  displayPacer = adaptive ? createDisplayPacer() : undefined;
+  displayClock = (adaptive || presentationYield === "raf") && typeof SharedArrayBuffer === "function"
+    ? new Int32Array(new SharedArrayBuffer(adaptive ? 8 : 4)) : undefined;
   const presentation = presentationCanvas(canvas, plan.transfer);
   presentationMode = plan.transfer ? "direct" : plan.capture ? "capture" : "bitmap";
   const directCanvas = presentation.gpuCanvas;
@@ -529,9 +537,10 @@ async function start() {
     ppuInlineWrites: options.ppuInlineWrites === true,
     ppuLinkReserve: search.has("ppuLinkReserve") ? Number(search.get("ppuLinkReserve")) : undefined,
     bindGroupCache: search.get("bindGroupCache") !== "0",
-    presentationYield: search.get("presentationYield") ?? undefined,
-    displayClock,
-    preferGpuCompletion: preferGpuCompletion(navigator, plan.transfer),
+    presentationYield,
+    displayClock: displayPacer ? undefined : displayClock,
+    adaptiveClock: displayPacer ? displayClock : undefined,
+    preferGpuCompletion: preferCompletion,
     capture: plan.capture,
     llvmCompilerUrl: search.get("llvmCompiler") || undefined,
     spuBlockSize: ["safe", "mega", "giga"].includes(search.get("spuBlockSize")) ? search.get("spuBlockSize") : undefined,

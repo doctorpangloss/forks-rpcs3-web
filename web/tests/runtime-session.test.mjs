@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { createDisplayPacer, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 
 it("requires actual, matching MLAA comparisons on transferred guest pixels", () => {
   const stats = { mlaaMode: "verify", mlaaVerified: 40, mlaaMismatches: 0 };
@@ -34,6 +34,44 @@ it("validates the executable independently of firmware inlining", () => {
   const stores = ppuCodegenPolicies({ ppuInlineWrites: true }, options);
   expect(stores.executable.inlineStoreAbi).toBe(1);
   expect(stores.firmware).toEqual(stores.executable);
+});
+
+it("finds a stable presentation period despite alternating early and late frames", () => {
+  for (const hz of [60, 120]) {
+    const tick = createDisplayPacer();
+    expect(tick(0, 0)).toBe(0);
+    const period = hz / 30;
+    let frames = 0;
+    for (let t = 1; t <= hz; t++) {
+      if (t % (2 * period) === 1 || t % (2 * period) === 0) frames++;
+      expect(tick(t * 1000 / hz, frames)).toBe(t < hz / 2 ? 0 : period);
+    }
+  }
+});
+
+it("releases overloaded, full-rate and backgrounded renderers, then re-locks", () => {
+  const tick = createDisplayPacer();
+  let time = 0, total = 0;
+  tick(0, 0);
+  function window(frames) {
+    let result;
+    for (let i = 1; i <= 30; i++) {
+      result = tick(time + i * 1000 / 60, total + Math.floor(frames * i / 30));
+    }
+    total += frames;
+    time += 500;
+    return result;
+  }
+  expect(window(15)).toBe(2);
+  expect(window(14)).toBe(2);
+  expect(window(9)).toBe(0);
+  expect(window(10)).toBe(0);
+  expect(window(30)).toBe(0);
+  expect(window(15)).toBe(2);
+  time += 4000;
+  expect(tick(time, total)).toBe(0);
+  expect(window(15)).toBe(2);
+  expect(tick(time + 17, 0)).toBe(0);
 });
 
 it("prefers GPU completion on a displayed iPad or iPhone canvas", () => {

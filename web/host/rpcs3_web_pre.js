@@ -664,16 +664,18 @@ Module["rpcs3InstallHotTable"] = (ppuLoad, spuLoad) => {
   return { base, spuBase };
 };
 
-Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield, bindGroupCache = true, preferGpuCompletion = false, displayClock) => new Promise((resolve, reject) => {
+Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield, bindGroupCache = true, preferGpuCompletion = false, displayClock, adaptiveClock) => new Promise((resolve, reject) => {
   // Select the default here so older cores can ignore the preference and
   // retain their own supported yield mode during a rolling update.
-  presentationYield ??= preferGpuCompletion ? "queue" : "message";
+  presentationYield ??= preferGpuCompletion ? (adaptiveClock ? "adaptive" : "queue") : "message";
+  if (presentationYield === "adaptive") displayClock = adaptiveClock;
   const PThread = Module["PThread"];
   const worker = PThread.unusedWorkers[PThread.unusedWorkers.length - 1];
   if (!worker) { reject(new Error("no idle pthread worker to host the GPU device")); return; }
   // This worker holds the only WebGPU device, and a thread that is not the RSX thread must never be
   // given it: emscripten_webgpu_get_device asserts on a worker that was never prepared. Hold it out
   // of the pool from here, so neither the device setup below nor a saturated pool can spend it.
+  Module["__rpcs3InitialPoolSize"] = PThread.unusedWorkers.length;
   PThread.unusedWorkers.splice(PThread.unusedWorkers.indexOf(worker), 1);
   const deadline = setTimeout(() => reject(new Error("GPU worker did not answer")), 60_000);
   let sentCanvas = false;
@@ -850,6 +852,11 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
           return worker;
         }
       }
+      // A general service cannot borrow a specialized worker either. The
+      // ordinary Emscripten allocator would pop the last one unconditionally.
+      const worker = growRolePool();
+      if (worker) attachSpuHotRelay(worker);
+      return worker;
     }
     // Keep the GPU device worker out of general circulation: only the RSX
     // spawn path above may take it, or emscripten_webgpu_get_device throws
@@ -874,6 +881,7 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
     const worker = takeWorker();
     if (!worker) return worker;
     stats.checkouts++;
+    worker.__rpcs3Checkout = stats.checkouts;
     if (used.has(worker)) {
       stats.reused++;
     } else {
@@ -881,7 +889,7 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
       worker.addEventListener?.("error", (e) => {
         stats.failures++;
         const role = worker.__rpcs3GpuDevice ? "rsx" : worker.__rpcs3Role ?? "general";
-        Module["printErr"]?.(`Pthread ${role} error on checkout ${stats.checkouts}: ${e.message || e.type || "worker load failed"}`);
+        Module["printErr"]?.(`Pthread ${role} error on checkout ${worker.__rpcs3Checkout} of ${stats.checkouts}: ${e.message || e.type || "worker load failed"}`);
       }, { capture: true });
     }
     return worker;
@@ -891,18 +899,18 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
     && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
   if (isSafari && typeof PThread.returnWorkerToPool === "function" && !PThread.__rpcs3TrimHook) {
     PThread.__rpcs3TrimHook = true;
-    // Preserve the explicitly prewarmed pool on paged cores. The first
+    // Preserve the explicitly prewarmed pool on both memory layouts. The first
     // short-lived helper used to discard every remaining prewarmed worker.
     // Above the initial budget retain only a small number of spares.
     const paged = !!Module["_rpcs3_web_is_paged_memory"]?.();
-    const warm = paged ? PThread.unusedWorkers.length + (Module["__rpcs3GpuWorker"] ? 1 : 0) : 0;
+    const warm = Module["__rpcs3InitialPoolSize"] ?? PThread.unusedWorkers.length;
     const originalReturnWorkerToPool = PThread.returnWorkerToPool.bind(PThread);
     PThread.returnWorkerToPool = (worker) => {
       originalReturnWorkerToPool(worker);
       const pool = PThread.unusedWorkers;
       if (!pool) return;
       const busy = PThread.runningWorkers?.length ?? Object.keys(PThread.pthreads ?? {}).length;
-      const maxIdleWorkers = paged ? Math.max(4, warm - busy) : 0;
+      const maxIdleWorkers = Math.max(paged ? 4 : 0, warm - busy);
       while (pool.length > maxIdleWorkers) {
         const idx = pool.findIndex((w) => w && !w.__rpcs3GpuDevice && w !== Module["__rpcs3GpuWorker"]);
         if (idx < 0) break;
@@ -969,11 +977,16 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       const bindGroupCache = data.rpcs3PrepareGpu.bindGroupCache !== false;
       self.__rpcs3BindGroupCache = bindGroupCache;
       const presentationYield = data.rpcs3PrepareGpu.presentationYield ?? "message";
-      if (!["timer", "message", "queue", "raf"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
-      self.__rpcs3DisplayClock = data.rpcs3PrepareGpu.displayClock;
-      if (presentationYield === "raf" && !(self.__rpcs3DisplayClock?.buffer instanceof SharedArrayBuffer)) {
+      if (!["timer", "message", "queue", "raf", "adaptive"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
+      const displayClock = data.rpcs3PrepareGpu.displayClock;
+      if (["raf", "adaptive"].includes(presentationYield) &&
+          (!(displayClock instanceof Int32Array) || !(displayClock.buffer instanceof SharedArrayBuffer) ||
+           displayClock.length < (presentationYield === "adaptive" ? 2 : 1))) {
         throw new Error("Frame-aligned presentation requires a shared page clock");
       }
+      self.__rpcs3AdaptiveClock = presentationYield === "adaptive" ? displayClock : undefined;
+      self.__rpcs3DisplayClock = presentationYield === "raf" ? displayClock : undefined;
+      self.__rpcs3DisplayWait = 0;
       self.__rpcs3PresentationYield = presentationYield;
       if (presentationYield !== "timer") {
         // A task boundary lets the transferred canvas publish. A resolved Promise

@@ -114,7 +114,7 @@ function parseArgs(argv) {
   for (const key of ["spursJobChainHle", "spursFirmwareAot"]) {
     if (!["", "0", "1"].includes(opts[key])) throw new Error(`Expected --${key} 0 or 1`);
   }
-  if (!["", "timer", "message", "queue", "raf"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+  if (!["", "timer", "message", "queue", "raf", "adaptive"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
   if (opts.spuMlaaMode && !spuMlaaModes.has(opts.spuMlaaMode)) throw new Error("Invalid --spuMlaaMode");
   opts.watchSpuFaultEas = parseSpuFaultAddresses(opts.watchSpuFaultEas || undefined, opts.spuFaultOut);
   opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish || undefined, opts.spuFaultOut, opts.watchSpuFaultEas);
@@ -123,7 +123,7 @@ function parseArgs(argv) {
   opts.watchPpuLoad = parsePpuLoadSample(opts.watchPpuLoad, opts.watchSpuAtomics);
   if (opts.watchSpuAtomics && !opts.spuFaultOut) throw new Error("Use --spuFaultOut to save reservation history");
   if (opts.attach && (opts.watchSpuFaultEas || opts.watchSpuAtomics)) throw new Error("Configure watches when starting playback");
-  if (opts.presentationYield === "raf" && opts.captureEvery) throw new Error("Frame alignment requires a displayed canvas");
+  if (["raf", "adaptive"].includes(opts.presentationYield) && opts.captureEvery) throw new Error("Frame alignment requires a displayed canvas");
   if (opts.spuProfileOut && opts.telemetry !== "timing") throw new Error("Use timing telemetry with --spuProfileOut");
   if (!["", "1", "waits", "readback"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
   if (opts.timingOut && !opts.attach && !opts.frameTiming && opts.telemetry !== "profile") {

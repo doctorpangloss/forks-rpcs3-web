@@ -618,6 +618,14 @@ EM_JS(void, rpcs3_web_direct_copy_color_snapshot, (u8* dst, u32 row_bytes, u32 r
 // The opt-in display clock is signaled by the page's animation callback.
 // Only the final blit waits. The renderer has already submitted the scene.
 EM_JS(int, rpcs3_web_has_display_clock, (), {
+	const clock = self.__rpcs3AdaptiveClock;
+	if (clock) {
+		// The page enables pacing only at a stable submultiple of its
+		// animation rate. Align every blit in that window. Inferring lateness
+		// from the previous submit tick can leave a steady stream out of phase.
+		self.__rpcs3DisplayClock = Atomics.load(clock, 1) > 1 ? clock : undefined;
+		self.__rpcs3DisplayWait = 0;
+	}
 	return self.__rpcs3DisplayClock ? 1 : 0;
 });
 

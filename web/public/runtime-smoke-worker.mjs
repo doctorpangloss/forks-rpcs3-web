@@ -1253,7 +1253,8 @@ scope.addEventListener("message", async (event) => {
       };
       if (!module.__rpcs3GpuWorker) {
         directGpu = await module.rpcs3PrepareGpu(event.data.gpuCanvas, flagAddress, event.data.capture,
-          event.data.presentationYield, event.data.bindGroupCache, event.data.preferGpuCompletion === true, event.data.displayClock);
+          event.data.presentationYield, event.data.bindGroupCache, event.data.preferGpuCompletion === true,
+          event.data.displayClock, event.data.adaptiveClock);
         module.__rpcs3GpuWorker?.addEventListener("message", (gpuEvent) => {
           const err = gpuEvent.data?.rpcs3WorkerError;
           if (typeof err === "string") module.rpcs3OnWorkerError?.(err);

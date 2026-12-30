@@ -14,6 +14,32 @@ class Worker extends EventTarget {
   terminate() { this.terminated = true; }
 }
 
+test("the loaded core chooses the Apple clock only when supplied and honors overrides", async () => {
+  const prepare = pre.indexOf('Module["rpcs3PrepareGpu"] =');
+  assert.ok(prepare > 0 && prepare < start);
+  const loadGpu = new Function("Module", "setInterval", pre.slice(prepare, start));
+  const adaptive = new Int32Array(new SharedArrayBuffer(8));
+  const raf = new Int32Array(new SharedArrayBuffer(4));
+  for (const [override, apple, clock, expected] of [
+    [undefined, true, adaptive, "adaptive"], [undefined, true, undefined, "queue"],
+    [undefined, false, undefined, "message"], ["message", true, adaptive, "message"],
+    ["raf", true, undefined, "raf"], ["adaptive", false, adaptive, "adaptive"],
+  ]) {
+    const gpu = new Worker();
+    const module = { PThread: { unusedWorkers: [new Worker(), gpu] } };
+    loadGpu(module, () => {});
+    gpu.postMessage = data => {
+      const reply = data.rpcs3GpuPing ? { rpcs3GpuPong: 1 } : { rpcs3GpuReady: data.rpcs3PrepareGpu };
+      gpu.dispatchEvent(new MessageEvent("message", { data: reply }));
+    };
+    const plan = await module.rpcs3PrepareGpu({}, 4, undefined, override, true, apple,
+      override === "raf" ? raf : undefined, clock);
+    assert.equal(plan.presentationYield, expected);
+    assert.equal(plan.displayClock, expected === "raf" ? raf : expected === "adaptive" ? adaptive : undefined);
+    assert.equal(module.__rpcs3InitialPoolSize, 2);
+  }
+});
+
 function fixture(size, { paged = true, safari = true } = {}) {
   const flags = new Uint32Array(new SharedArrayBuffer(16));
   const notices = [];
@@ -59,6 +85,33 @@ test("a helper can exit without discarding the paged Safari warm pool", () => {
   for (const worker of burst) pool.returnWorkerToPool(worker);
   assert.equal(pool.unusedWorkers.length, 9);
   assert.equal(module.rpcs3WorkerStats.retired, 7);
+});
+
+test("flat memory retains preloaded workers while retiring excess spares", () => {
+  const { pool, module, take, notices } = fixture(4, { paged: false });
+  const first = take();
+  pool.returnWorkerToPool(first);
+  assert.equal(pool.unusedWorkers.length, 4);
+  assert.equal(take(), first);
+  const burst = Array.from({ length: 5 }, () => take());
+  first.dispatchEvent(new Event("error"));
+  assert.match(notices[0], /checkout 2 of 7/);
+  for (const w of burst) pool.returnWorkerToPool(w);
+  assert.equal(pool.unusedWorkers.length, 3);
+  assert.equal(module.rpcs3WorkerStats.retired, 2);
+});
+
+test("a service cannot consume an idle PPU or SPU worker on exhaustion", () => {
+  const { pool, take } = fixture(2);
+  pool.__rpcs3RoleScoped = true;
+  const [ppu, spu] = pool.unusedWorkers;
+  ppu.__rpcs3Role = "ppu";
+  spu.__rpcs3Role = "spu";
+  assert.equal(take().__rpcs3Role, undefined);
+  assert.deepEqual(pool.unusedWorkers, [ppu, spu]);
+  pool.failAllocation = true;
+  assert.throws(() => take(), /no workers/);
+  assert.deepEqual(pool.unusedWorkers, [ppu, spu]);
 });
 
 test("when saturated, a PPU never borrows an idle GPU or SPU worker", () => {
