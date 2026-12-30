@@ -93,7 +93,31 @@ test("coalesced notifications and GPU completion latency are tracked separately"
   assert.ok(snap.droppedPresents >= 30, `expected >= 30 dropped presents, got ${snap.droppedPresents}`);
   assert.equal(snap.gpuFps, 30.0);
   assert.equal(snap.gpuLatencyP95Ms, 25.0);
-  assert.match(formatHudStatus("running", snap, 500), /60\.0 FPS · submit\/rAF 30\.0 Hz/);
+  assert.match(formatHudStatus("running", snap, 500), /page 30\.0 Hz · game 60\.0 FPS/);
+});
+
+test("a blocked page reports the missed updates even after five guest flips arrive together", () => {
+  const meter = createFpsMeter();
+  const step = i => {
+    const ts = i * (1000 / 30);
+    meter.onGuestFlip(i + 1, ts);
+    meter.onPresent();
+    if (i <= 120 || i >= 125) meter.onRaf(ts);
+  };
+  for (let i = 0; i <= 125; i++) step(i);
+  const snap = meter.snapshot();
+  assert.equal(snap.fps, 30);
+  assert.equal(snap.coalescedNotifications, 4);
+  assert.ok(snap.recentSurfaceHz < 23, String(snap.recentSurfaceHz));
+  assert.match(formatHudStatus("running", snap, 500), /^GAP 167ms · page 2\d\.\d Hz · game 30\.0 FPS/);
+  for (let i = 126; i <= 155; i++) step(i);
+  assert.equal(meter.snapshot().recentSurfaceHz, 30);
+  assert.match(formatHudStatus("running", meter.snapshot(), 500), /GAP 167ms/);
+  for (let i = 156; i <= 202; i++) step(i);
+  assert.doesNotMatch(formatHudStatus("running", meter.snapshot(), 500), /GAP/);
+  meter.reset();
+  assert.equal(meter.snapshot().recentSurfaceHz, 0);
+  assert.equal(meter.snapshot().recentGapMs, 0);
 });
 
 test("GPU completions expire on the page clock when the worker freezes", () => {

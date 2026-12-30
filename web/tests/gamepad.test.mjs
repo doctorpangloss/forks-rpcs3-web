@@ -46,6 +46,21 @@ describe("gamepad to RPCS3 web pad", () => {
     }
   });
 
+  it("only swaps the right stick click and Circle when selected on a standard pad", () => {
+    const press = (...pressed) => withGamepads([gamepad({ pressed })]);
+    press(11);
+    expect(readGamepad()).toMatchObject({ digital1: Digital1.r3, digital2: 0 });
+    expect(readGamepad(undefined, true)).toMatchObject({ digital1: 0, digital2: Digital2.circle });
+    press(1, 0);
+    expect(readGamepad(undefined, true)).toMatchObject({ digital1: Digital1.r3, digital2: Digital2.cross });
+    press(1, 11);
+    expect(readGamepad(undefined, true)).toMatchObject({ digital1: Digital1.r3, digital2: Digital2.circle });
+    press();
+    expect(readGamepad(undefined, true)).toMatchObject({ digital1: 0, digital2: 0 });
+    withGamepads([{ ...gamepad({ pressed: [1] }), mapping: "" }]);
+    expect(readGamepad(undefined, true)).toMatchObject({ digital1: 0, digital2: Digital2.circle });
+  });
+
   it("combines buttons held together", () => {
     withGamepads([gamepad({ pressed: [0, 9, 12] })]);
     const state = readGamepad();

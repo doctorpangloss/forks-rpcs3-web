@@ -57,6 +57,9 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
   let lastRafObservedPresented = 0;
   let lastPresentedRafTs = null;
   let lastRafTs = null;
+  // Keep page gaps visible through recovery. There is no opportunity to
+  // redraw a "currently stalled" indication while the page itself is blocked.
+  const gaps = [];
   let sessionMaxMs = 0;
   let sessionStalls100ms = 0;
   let sessionStalls250ms = 0;
@@ -84,6 +87,7 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
       lastRafObservedPresented = 0;
       lastPresentedRafTs = null;
       lastRafTs = null;
+      gaps.length = 0;
       sessionMaxMs = 0;
       sessionStalls100ms = 0;
       sessionStalls250ms = 0;
@@ -115,6 +119,10 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
         const dt = rafTs - lastPresentedRafTs;
         if (dt > 0) {
           pushCapped(presentIntervals, dt);
+          if (dt >= 80) {
+            while (gaps.length && gaps.at(-1).dt <= dt) gaps.pop();
+            gaps.push({ at: rafTs, dt });
+          }
           if (dt > sessionMaxMs) sessionMaxMs = dt;
           if (dt >= 100) sessionStalls100ms += 1;
           if (dt >= 250) sessionStalls250ms += 1;
@@ -162,6 +170,16 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
         ? Math.max(0, nowTs - lastPresentedRafTs)
         : 0;
       const effectiveFps = currentStallMs >= 1000 ? 0 : present.fps;
+      // The longer diagnostic window smooths a single frozen input over
+      // several seconds. For the HUD count distinct page updates in the
+      // last half second, with a partially elapsed long gap in the denominator.
+      while (gaps.length && nowTs - gaps[0].at >= 2500) gaps.shift();
+      let duration = currentStallMs >= 80 ? currentStallMs : 0;
+      let updates = 0;
+      for (let i = presentIntervals.length - 1; i >= 0 && duration < 500; i--) {
+        duration += presentIntervals[i];
+        updates++;
+      }
       return {
         source: "rsx-emu-flip",
         coalescedNotifications: droppedPresents,
@@ -169,6 +187,8 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
         droppedPresents,
         fps: guestFps,
         surfaceHz: round1(effectiveFps),
+        recentSurfaceHz: duration > 0 ? round1(1000 * updates / duration) : 0,
+        recentGapMs: round1(Math.max(gaps[0]?.dt ?? 0, currentStallMs)),
         onePercentLowFps: round1(currentStallMs >= 1000 ? 0 : present.onePercentLowFps),
         meanMs: round1(present.meanMs),
         p50Ms: round1(present.p50Ms),
@@ -194,7 +214,9 @@ export function createFpsMeter({ windowSize = 120 } = {}) {
 
 export function formatHudStatus(state, snap, dpf, mode = "direct") {
   if (state === "stopping" || state === "stopped" || state === "failed") return state;
-  const stallTag = snap.currentStallMs >= 250 ? ` · STALL ${Math.round(snap.currentStallMs)}ms` : "";
-  const source = mode === "direct" ? "submit/rAF" : "bitmap/rAF";
-  return `${state} · ${snap.fps.toFixed(1)} FPS · ${source} ${snap.surfaceHz.toFixed(1)} Hz · ${snap.p50Ms.toFixed(1)}ms (p95 ${snap.p95Ms.toFixed(1)}ms, max ${Math.round(snap.maxMs)}ms) · ${dpf} dpf${stallTag}`;
+  const stall = snap.currentStallMs >= 80 ? `STALL ${Math.round(snap.currentStallMs)}ms · `
+    : snap.recentGapMs >= 80 ? `GAP ${Math.round(snap.recentGapMs)}ms · ` : "";
+  const source = mode === "direct" ? "page" : "bitmap";
+  const hz = snap.recentSurfaceHz ?? snap.surfaceHz;
+  return `${stall}${source} ${hz.toFixed(1)} Hz · game ${snap.fps.toFixed(1)} FPS · ${snap.p50Ms.toFixed(1)}ms (p95 ${snap.p95Ms.toFixed(1)}ms) · ${dpf} dpf`;
 }

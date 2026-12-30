@@ -42,15 +42,18 @@ function stickBytes(x, y, deadzone) {
 
 // The first connected gamepad, or undefined when none is. Safari only exposes a gamepad after it
 // has been used once, and getGamepads() returns a fresh snapshot per call, so this reads live.
-export function readGamepad(deadzone = 0.08) {
+export function readGamepad(deadzone = 0.08, swapCircleR3 = false) {
   const pads = navigator.getGamepads?.() ?? [];
   const gamepad = [...pads].find((pad) => pad && pad.connected);
   if (!gamepad) return undefined;
 
   let digital1 = 0;
   let digital2 = 0;
+  const swap = swapCircleR3 && gamepad.mapping === "standard";
   standardButtons.forEach((control, index) => {
     if (!gamepad.buttons[index]?.pressed) return;
+    if (swap && index === 1) control = "r3";
+    if (swap && index === 11) control = "circle";
     digital1 |= Digital1[control] ?? 0;
     digital2 |= Digital2[control] ?? 0;
   });

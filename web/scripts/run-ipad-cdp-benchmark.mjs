@@ -29,6 +29,7 @@ import { importCheckpoint } from "./ipad-checkpoint.mjs";
 import { parseSpuFaultAddresses, parseDescriptorWatchStartFlip, parsePpuDescriptorPublish } from "./spu-capture-options.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
 import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
+import { padFrameGaps, probeGamepad } from "./pad-frame-gaps.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -67,6 +68,8 @@ function parseArgs(argv) {
     listOpfs: false,
     importState: "",
     inspect: false,
+    padTimingOut: "",
+    gamepadProbeSeconds: 0,
     stop: false,
     detachStop: false,
     saveState: false,
@@ -147,6 +150,10 @@ function parseArgs(argv) {
     throw new Error("Use --frameTiming 1 or --frameTiming waits to capture RSX timings");
   }
   if (!Number.isFinite(opts.stallSeconds) || opts.stallSeconds < 0) throw new Error("Invalid --stallSeconds");
+  if (opts.padTimingOut && !opts.inspect) throw new Error("--padTimingOut requires --inspect");
+  if (!Number.isFinite(opts.gamepadProbeSeconds) || opts.gamepadProbeSeconds < 0 || opts.gamepadProbeSeconds > 120) {
+    throw new Error("--gamepadProbeSeconds must be between 0 and 120");
+  }
   if (!Number.isFinite(opts.duration) || opts.duration <= 0 || !Number.isSafeInteger(opts.captureEvery) ||
       opts.captureEvery < 0 || !Number.isFinite(opts.probeSeconds) || opts.probeSeconds < 0 || opts.probeSeconds > 120) {
     throw new Error("Invalid duration, capture interval or probe length");
@@ -377,8 +384,8 @@ async function main() {
     return;
   }
   async function runProbe() {
-    const probe = opts.clockProbe ? probeWorkerClock : opts.touchProbeSeconds ? sampleTouch : opts.threadProbeSeconds ? probeGuestThreads : probeCanvas;
-    const seconds = opts.touchProbeSeconds || opts.probeSeconds || opts.threadProbeSeconds;
+    const probe = opts.gamepadProbeSeconds ? probeGamepad : opts.clockProbe ? probeWorkerClock : opts.touchProbeSeconds ? sampleTouch : opts.threadProbeSeconds ? probeGuestThreads : probeCanvas;
+    const seconds = opts.gamepadProbeSeconds || opts.touchProbeSeconds || opts.probeSeconds || opts.threadProbeSeconds;
     try {
       const result = await cdp.evalJson(`(${probe})(${opts.clockProbe || seconds})`, true, 15000 + seconds * 1000);
       const summary = JSON.stringify(result, null, 2);
@@ -388,8 +395,16 @@ async function main() {
       cdp.close();
     }
   }
-  if (opts.clockProbe || opts.touchProbeSeconds || ((opts.probeSeconds || opts.threadProbeSeconds) && !opts.livePad)) return runProbe();
+  if (opts.gamepadProbeSeconds || opts.clockProbe || opts.touchProbeSeconds || ((opts.probeSeconds || opts.threadProbeSeconds) && !opts.livePad)) return runProbe();
   if (opts.inspect) {
+    if (opts.padTimingOut) {
+      const result = await cdp.evalJson(`(async () => {
+        const p = window.__rpcs3Playable;
+        const trace = await p.exportInputTrace();
+        return (${padFrameGaps})(trace, p.benchmark(), ${opts.fromFlip}, ${opts.toFlip});
+      })()`, true);
+      await writeFile(opts.padTimingOut, JSON.stringify(result, null, 2) + "\n");
+    }
     if (opts.traceOut) {
       const trace = await cdp.evalJson("window.__rpcs3Playable.exportInputTrace()");
       await writeFile(opts.traceOut, JSON.stringify(trace, null, 2) + "\n");

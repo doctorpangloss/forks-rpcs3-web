@@ -201,8 +201,8 @@ test("one percent low uses the slowest intervals, independent of p99", () => {
   const snap = meter.snapshot();
   assert.equal(snap.p99Ms, 10);
   assert.equal(snap.onePercentLowFps, 1);
-  assert.match(formatHudStatus("running", snap, 10), /submit\/rAF/);
-  assert.match(formatHudStatus("running", snap, 10, "capture"), /bitmap\/rAF/);
+  assert.match(formatHudStatus("running", snap, 10), /GAP 1000ms · page 1\.0 Hz/);
+  assert.match(formatHudStatus("running", snap, 10, "capture"), /GAP 1000ms · bitmap 1\.0 Hz/);
 });
 
 test("a 60 Hz probe sees a 1.5 Hz game behind a 30 Hz submission stream", async () => {

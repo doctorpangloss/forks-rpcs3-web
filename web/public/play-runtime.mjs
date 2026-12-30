@@ -78,7 +78,16 @@ let introSkipDraws = 0;
 let introSkipHighCount = 0;
 let gameplayAnchor = 0;
 
-function controlState(gamepad = readGamepad()) {
+let swapCircleR3 = false;
+const swapButton = document.querySelector("#swap-circle");
+swapButton?.addEventListener("click", () => {
+  swapCircleR3 = !swapCircleR3;
+  swapButton.setAttribute("aria-pressed", String(swapCircleR3));
+  swapButton.textContent = swapCircleR3 ? "Circle on R3 · undo" : "Swap Circle / R3";
+  sendPad();
+});
+
+function controlState(gamepad = readGamepad(undefined, swapCircleR3)) {
   const controls = new Set([...keys].map((code) => keyControls.get(code)).filter(Boolean));
   touches.forEach((control) => controls.add(control));
   let digital1 = 0;
@@ -128,6 +137,7 @@ function renderHud(nowTs = performance.now()) {
   currentStatus.p99Ms = snap.p99Ms;
   currentStatus.maxMs = snap.maxMs;
   currentStatus.frameMetrics = snap;
+  statusElement.toggleAttribute("data-gap", snap.recentGapMs >= 80);
   statusElement.textContent = formatHudStatus(currentStatus.state, snap, currentStatus.dpf ?? 0, presentationMode);
   lastHudUpdate = nowTs;
 }
@@ -653,7 +663,11 @@ let padPoll;
 function startGamepadPolling() {
   if (padPoll || replayOwnsPad || stopped) return;
   padPoll = setInterval(() => {
-    const gamepad = readGamepad();
+    const gamepad = readGamepad(undefined, swapCircleR3);
+    if (swapButton) {
+      const hidden = gamepad?.mapping !== "standard";
+      if (swapButton.hidden !== hidden) swapButton.hidden = hidden;
+    }
     // A real controller is the better input, so the on-screen pad gets out of the picture. A pad that
     // has gone to sleep brings it back, and waking the pad takes it away again.
     document.body.classList.toggle("has-gamepad", Boolean(gamepad));

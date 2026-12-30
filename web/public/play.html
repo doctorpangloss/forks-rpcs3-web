@@ -28,11 +28,14 @@
       }
       #status { color: #92f3b4; font-weight: 600; font-variant-numeric: tabular-nums; }
       #detail { color: #9da8bb; font-size: 10px; max-width: min(62vw, 620px); text-align: right; }
-      #export-trace {
+      #export-trace, #swap-circle {
         position: fixed; top: max(6px, env(safe-area-inset-top)); left: max(8px, env(safe-area-inset-left));
         z-index: 3; padding: 6px 10px; border-radius: 999px; opacity: .5;
         border: 1px solid #526078; background: rgba(6, 9, 14, .58); color: #fff; font: 600 11px inherit;
       }
+      #swap-circle { top: calc(max(6px, env(safe-area-inset-top)) + 36px); min-height: 36px; opacity: .85; }
+      #swap-circle[aria-pressed="true"] { color: #92f3b4; border-color: #92f3b4; }
+      #status[data-gap] { color: #ffb568; }
 
       .controls {
         position: fixed; inset: auto 0 max(10px, env(safe-area-inset-bottom)) 0;
@@ -64,6 +67,8 @@
     <canvas id="gpu-output" width="768" height="432" aria-label="Live RPCS3 WebGPU output"></canvas>
     <div id="hud"><span id="status">booting</span><span id="detail">Loading software into the full RPCS3 runtime…</span></div>
     <button id="export-trace" type="button" title="Copy the recorded input trace as JSON">trace</button>
+    <button id="swap-circle" type="button" hidden aria-pressed="false"
+      title="Swap the right face button (Xbox B) with the right stick click for this session">Swap Circle / R3</button>
     <section class="controls" aria-label="Touch controls">
       <div class="dpad">
         <button data-control="up" aria-label="Up">▲</button>
