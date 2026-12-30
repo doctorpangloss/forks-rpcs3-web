@@ -147,7 +147,7 @@ function startRafMeter() {
   const tick = (rafTs) => {
     if (stopped) { rafLoopId = 0; return; }
     if (displayClock) {
-      if (displayPacer) Atomics.store(displayClock, 1, displayPacer(rafTs, presentedFrames));
+      if (displayPacer) Atomics.store(displayClock, 1, displayPacer(rafTs, presentedFrames, displayClock));
       Atomics.add(displayClock, 0, 1);
       Atomics.notify(displayClock, 0, 1);
     }
@@ -439,7 +439,7 @@ async function start() {
   const adaptive = presentationYield === "adaptive" || (!presentationYield && preferCompletion);
   displayPacer = adaptive ? createDisplayPacer() : undefined;
   displayClock = (adaptive || presentationYield === "raf") && typeof SharedArrayBuffer === "function"
-    ? new Int32Array(new SharedArrayBuffer(adaptive ? 8 : 4)) : undefined;
+    ? new Int32Array(new SharedArrayBuffer(adaptive ? 16 : 4)) : undefined;
   const presentation = presentationCanvas(canvas, plan.transfer);
   presentationMode = plan.transfer ? "direct" : plan.capture ? "capture" : "bitmap";
   const directCanvas = presentation.gpuCanvas;

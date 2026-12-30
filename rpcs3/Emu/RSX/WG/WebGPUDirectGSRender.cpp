@@ -622,7 +622,10 @@ EM_JS(int, rpcs3_web_has_display_clock, (), {
 	if (clock) {
 		// The page enables pacing only at a stable submultiple of its
 		// animation rate. Forget the old phase when leaving that window.
-		self.__rpcs3DisplayClock = Atomics.load(clock, 1) > 1 ? clock : undefined;
+		// A suspended page can miss many frames. After one missed deadline
+		// leave the RSX independent until the page advances its clock again.
+		if (self.__rpcs3MissedTicket !== Atomics.load(clock, 0)) self.__rpcs3MissedTicket = undefined;
+		self.__rpcs3DisplayClock = Atomics.load(clock, 1) > 1 && self.__rpcs3MissedTicket === undefined ? clock : undefined;
 		if (!self.__rpcs3DisplayClock) self.__rpcs3DisplayDue = undefined;
 		self.__rpcs3DisplayWait = 0;
 	}
@@ -639,7 +642,17 @@ EM_JS(void, rpcs3_web_wait_display_clock, (), {
 	// into a 50 ms gap followed by a 16.7 ms gap. Keep the scheduled tick.
 	const due = period > 1 && period === self.__rpcs3DisplayPeriod && self.__rpcs3DisplayDue !== undefined
 		? self.__rpcs3DisplayDue : (ticket + 1) | 0;
-	const timeout = period > 1 ? 1000 / 24 : 1000 / 60;
+	let timeout = period > 1 ? 1000 / 24 : 1000 / 60;
+	const remaining = (due - ticket) | 0;
+	if (remaining > 0 && period > 1 && clock.length >= 4) {
+		// Wait only for the remainder of the expected refresh interval,
+		// plus 1 ms of scheduling tolerance. Subtract modulo 2^32 so the
+		// shared timestamp can wrap during a frame.
+		const now = Math.round((performance.timeOrigin + start) * 10);
+		const age = ((now - Atomics.load(clock, 2)) | 0) / 10;
+		const tick = Atomics.load(clock, 3) / 1000;
+		if (tick > 0 && age >= 0) timeout = Math.min(timeout, remaining * tick - age + 1);
+	}
 	while (((due - ticket) | 0) > 0) {
 		const left = timeout - (performance.now() - start);
 		if (left <= 0 || Atomics.wait(clock, 0, ticket, left) === "timed-out") break;
@@ -647,6 +660,7 @@ EM_JS(void, rpcs3_web_wait_display_clock, (), {
 		if (period > 1 && Atomics.load(clock, 1) !== period) break;
 	}
 	self.__rpcs3DisplayPeriod = period;
+	if (period > 1 && ((ticket - due) | 0) < 0) self.__rpcs3MissedTicket = ticket;
 	self.__rpcs3DisplayDue = period > 1 && ((ticket - due) | 0) >= 0 ? (ticket + period) | 0 : undefined;
 	self.__rpcs3DisplayWait = performance.now() - start;
 });
@@ -699,10 +713,11 @@ EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUT
 	}
 	const gpuForDone = WebGPU.getJsObject(device);
 	const submitMs = performance.now();
+	const waitMs = self.__rpcs3DisplayWait;
 	let completion;
 	if (gpuForDone?.queue?.onSubmittedWorkDone) {
 		completion = gpuForDone.queue.onSubmittedWorkDone().then(() => {
-			self.postMessage({ rpcs3GpuDone: { frame, submitMs, doneMs: performance.now(), origin: performance.timeOrigin, waitMs: self.__rpcs3DisplayWait } });
+			self.postMessage({ rpcs3GpuDone: { frame, submitMs, doneMs: performance.now(), origin: performance.timeOrigin, waitMs } });
 		}, () => {});
 	}
 	self.postMessage({ rpcs3Presented: frame });

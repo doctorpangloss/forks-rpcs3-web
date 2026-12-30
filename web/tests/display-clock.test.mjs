@@ -13,6 +13,26 @@ function hook(name) {
 const armed = hook("rpcs3_web_has_display_clock");
 const wait = hook("rpcs3_web_wait_display_clock");
 
+test("a delayed completion carries its own frame's wait time", async () => {
+  const start = src.indexOf("EM_ASYNC_JS(void, rpcs3_web_direct_present,");
+  const end = src.indexOf("\n});", start);
+  assert.ok(start > 0 && end > start);
+  const AsyncFunction = (async () => {}).constructor;
+  const present = new AsyncFunction("self", "WebGPU", "frame", "device", "target",
+    src.slice(src.indexOf("{", start) + 1, end));
+  const events = [];
+  const self = { __rpcs3GpuCanvas: {}, __rpcs3DisplayWait: 12, __rpcs3YieldPresentation: async () => {},
+    postMessage: event => events.push(event) };
+  let done;
+  const gpu = { queue: { onSubmittedWorkDone: () => new Promise(resolve => { done = resolve; }) } };
+  await present(self, { getJsObject: () => gpu }, 7, {}, {});
+  self.__rpcs3DisplayWait = 0;
+  done();
+  await Promise.resolve();
+  assert.equal(events[1].rpcs3GpuDone.frame, 7);
+  assert.equal(events[1].rpcs3GpuDone.waitMs, 12);
+});
+
 function renderer(period = 2) {
   const clock = new Int32Array([0, period]);
   const self = period ? { __rpcs3AdaptiveClock: clock } : { __rpcs3DisplayClock: clock };
@@ -76,4 +96,38 @@ test("the signed shared counter can roll over during a paced frame", () => {
   assert.equal(frame(0x7ffffffe).tick, 0x7fffffff);
   assert.equal(frame(-2147483648).tick, -2147483647);
   assert.equal(frame(-2147483645).waits, 0);
+});
+
+test("a missed page tick cannot charge the worker a new timeout on every frame", () => {
+  const frame = renderer(2);
+  assert.equal(frame(8, { suspended: true }).waits, 1);
+  for (let i = 0; i < 18; i++) {
+    assert.deepEqual(frame(8, { suspended: true }), { tick: 8, waits: 0, waitMs: 0 });
+  }
+  assert.equal(frame(9).tick, 10);
+});
+
+test("the GPU deadline uses the measured interval and the age of the last rAF across clock wrap", () => {
+  for (const [period, tickUs, age] of [[2, 16667, 14], [4, 8333, 6], [2, 16667, 100]]) {
+    const now = 2 ** 32 / 10 + 1;
+    const clock = new Int32Array([38, period, Math.round((now - age) * 10), tickUs]);
+    const self = { __rpcs3AdaptiveClock: clock };
+    let elapsed = 0;
+    const time = { now: () => 5000 + elapsed, timeOrigin: now - 5000 };
+    const atomics = {
+      load: (array, index) => array[index],
+      wait(array, index, ticket, timeout) {
+        assert.equal(array[index], ticket);
+        assert.ok(timeout > 0);
+        elapsed += timeout;
+        return "timed-out";
+      },
+    };
+    assert.equal(armed(self, atomics, time), 1);
+    wait(self, atomics, time);
+    assert.ok(Math.abs(elapsed - Math.max(0, tickUs / 1000 - age + 1)) < 0.01);
+    assert.equal(armed(self, atomics, time), 0);
+    clock[0]++;
+    assert.equal(armed(self, atomics, time), 1);
+  }
 });

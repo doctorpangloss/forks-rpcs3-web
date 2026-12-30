@@ -85,6 +85,20 @@ it("finds a stable presentation period despite alternating early and late frames
   }
 });
 
+it("publishes the measured refresh interval only after pacing stabilizes", () => {
+  for (const hz of [60, 120]) {
+    const tick = createDisplayPacer();
+    const clock = new Int32Array(new SharedArrayBuffer(16));
+    tick(0, 0, clock);
+    for (let i = 1; i <= hz / 2; i++) {
+      tick(i * 1000 / hz, Math.floor(i * 30 / hz), clock);
+    }
+    expect(clock[3]).toBe(Math.round(1e6 / hz));
+    const now = Math.round((performance.timeOrigin + performance.now()) * 10);
+    expect(Math.abs((now - clock[2]) | 0)).toBeLessThan(1000);
+  }
+});
+
 it("releases overloaded, full-rate and backgrounded renderers, then re-locks", () => {
   const tick = createDisplayPacer();
   let time = 0, total = 0;

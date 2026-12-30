@@ -291,8 +291,8 @@ export function preferGpuCompletion({ userAgent = "", maxTouchPoints = 0 }, tran
 // immediately. Observe the existing rate, never impose a target game rate.
 // Count over a window so a 1/3/1/3 pattern is recognized as two ticks.
 export function createDisplayPacer() {
-  let start, last, base, ticks = 0, period = 0;
-  return (timestamp, presented) => {
+  let start, last, base, ticks = 0, period = 0, tickUs = 0;
+  return (timestamp, presented, clock) => {
     if (last === undefined || timestamp <= last || timestamp - last > 100 || presented < base) {
       start = last = timestamp;
       base = presented;
@@ -309,9 +309,16 @@ export function createDisplayPacer() {
       // throughput even one extra wait materially lengthens the critical path.
       period = divisor >= 2 && divisor * elapsed / ticks <= 1000 / 24 &&
         Math.abs(ticks - divisor * frames) <= divisor ? divisor : 0;
+      tickUs = Math.round(1000 * elapsed / ticks);
       start = timestamp;
       base = presented;
       ticks = 0;
+    }
+    if (period && clock?.length >= 4) {
+      // The GPU thread and page have different time origins. Publish the
+      // current tick in tenths of a millisecond before notifying the worker.
+      Atomics.store(clock, 2, Math.round((performance.timeOrigin + performance.now()) * 10));
+      Atomics.store(clock, 3, tickUs);
     }
     return period;
   };

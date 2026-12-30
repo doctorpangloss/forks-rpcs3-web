@@ -1,4 +1,6 @@
 // Headful playback benchmark. Usage: node scripts/run-performance.mjs <target> <output-directory>
+// RPCS3_TEST_PAGE_GAP=flip:ms deliberately blocks only the page, once.
+// Use this diagnostic to test the renderer's independence from window rAF.
 import { sampleThreads } from "./linux-thread-sampler.mjs";
 import { emulationRate, playbackCadence } from "./playback-cadence.mjs";
 import { hardwareChromeArgs } from "./chrome-gpu.mjs";
@@ -67,6 +69,7 @@ const threadTicks = process.env.RPCS3_THREAD_CPU === "1"
 if (threadTicks) { report.threadTicksPerSecond = threadTicks; report.threadSamples = []; }
 const durationMs = Number(process.env.RPCS3_DURATION_MS || 0);
 const frameBudget = Number(process.env.RPCS3_FRAMES || (durationMs ? Number.MAX_SAFE_INTEGER : 6000));
+const gapProbe = process.env.RPCS3_TEST_PAGE_GAP?.split(":").map(Number);
 const edgeFrom = Number(process.env.RPCS3_EDGE_FROM_FRAME || 4500);
 const edgeTo = Number(process.env.RPCS3_EDGE_TO_FRAME || 5200);
 const timeoutMs = Number(process.env.RPCS3_TIMEOUT_MS || 1_200_000);
@@ -217,6 +220,14 @@ try {
     ["1", "waits", "readback"].includes(process.env.RPCS3_FRAME_TIMING);
   report.telemetry = process.env.RPCS3_TELEMETRY ?? (profiling ? "profile" : "timing");
   report.diagnostic = profiling || report.telemetry === "profile";
+  if (gapProbe) {
+    if (gapProbe.length !== 2 || !gapProbe.every(Number.isSafeInteger) || gapProbe[0] < 1 ||
+        gapProbe[0] >= frameBudget || gapProbe[1] < 50 || gapProbe[1] > 1000) {
+      throw new Error("Use RPCS3_TEST_PAGE_GAP=flip:ms with 50..1000 ms inside the playback budget");
+    }
+    report.diagnostic = true;
+    query.set("surfaceTiming", "1");
+  }
   if (!["profile", "timing"].includes(report.telemetry)) throw new Error("Unknown RPCS3_TELEMETRY");
   query.set("telemetry", report.telemetry);
   if (process.env.RPCS3_FRAME_TIMING !== undefined) query.set("frameTiming", process.env.RPCS3_FRAME_TIMING);
@@ -274,6 +285,29 @@ try {
       threads: await sampleThreads(processes.processInfo.map((process) => process.id), threadTicks) });
     if (state) {
       report.status = state;
+      if (gapProbe && !report.pageGap && state.state === "running" && state.frames >= gapProbe[0]) {
+        report.pageGap = await page.evaluate(async duration => {
+          const api = window.__rpcs3Playable;
+          const before = api.status();
+          if (document.hidden || !api.surfaceSamples || !before.dpf) throw new Error("Foreground drawing required");
+          const start = performance.now();
+          // Deliberately simulate a long task without blocking the other workers.
+          while (performance.now() - start < duration) { /* diagnostic only */ }
+          const end = performance.now();
+          await new Promise(resolve => setTimeout(resolve, 650));
+          const all = api.surfaceSamples();
+          if (!all.length || all[0].submit > start || all.at(-1).submit < end) throw new Error("Incomplete GPU interval");
+          const during = all.filter(s => s.submit >= start && s.submit <= end);
+          const maxWait = rows => Math.max(0, ...rows.map(s => s.waitMs ?? 0));
+          const previous = all.filter(s => s.submit < start).slice(-30);
+          return { simulated: true, flip: before.frames, dpf: before.dpf, elapsedMs: end - start,
+            submissions: during.length, completions: all.filter(s => s.done >= start && s.done <= end).length,
+            priorWaitMs: maxWait(previous), maxWaitMs: maxWait(during),
+            waits: during.map(s => s.waitMs), resumedAt: api.status().frames };
+        }, gapProbe[1]);
+        await writeFile(path.join(output, "page-gap.summary.json"), JSON.stringify(report.pageGap, null, 2) + "\n");
+        console.log("simulated page gap", JSON.stringify(report.pageGap));
+      }
       if (streaming && !traceSession && state.frames >= profileFrom && state.frames < profileTo) {
         await startTrace(state.frames);
       }
@@ -350,6 +384,7 @@ try {
     const nearProfileWindow = profileFrom > 0 && report.status?.frames >= Math.max(0, profileFrom - 300) && report.status?.frames <= profileTo + 100;
     await page.waitForTimeout(nearProfileWindow ? 200 : 1000);
   }
+  if (gapProbe && !report.pageGap) throw new Error("Page gap diagnostic did not run");
   report.completed = durationMs ? report.status?.frames > 0 : report.status?.frames >= frameBudget;
   if (profiler) {
     const stoppedAt = Date.now();
