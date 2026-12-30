@@ -59,6 +59,8 @@ function parseArgs(argv) {
     inspect: false,
     stop: false,
     detachStop: false,
+    detachStartupMs: 0,
+    pthreadPoolSize: "",
     attach: false,
     snapshotDir: "",
     touchProbeSeconds: 0,
@@ -97,7 +99,14 @@ function parseArgs(argv) {
   }
   if (!Number.isSafeInteger(opts.fromFlip) || opts.fromFlip < 0 || opts.toFlip <= opts.fromFlip ||
       !(opts.toFlip === Infinity || Number.isSafeInteger(opts.toFlip))) throw new Error("Invalid flip window");
+  if (!Number.isSafeInteger(opts.detachStartupMs) || opts.detachStartupMs < 0 || opts.detachStartupMs > 120000 ||
+      (opts.detachStartupMs && (opts.attach || opts.stop || opts.inspect || opts.listOpfs))) {
+    throw new Error("--detachStartupMs requires a fresh playback and 0..120000 ms");
+  }
   if (!["timing", "profile"].includes(opts.telemetry)) throw new Error("Expected --telemetry timing or profile");
+  if (opts.pthreadPoolSize && (!Number.isSafeInteger(+opts.pthreadPoolSize) || +opts.pthreadPoolSize < 2 || +opts.pthreadPoolSize > 96)) {
+    throw new Error("Expected --pthreadPoolSize between 2 and 96");
+  }
   if (!["display", "720p"].includes(opts.surface)) throw new Error("Expected --surface display or 720p");
   if (opts.ppuLinkReserve && (!Number.isInteger(+opts.ppuLinkReserve) || +opts.ppuLinkReserve < 0 || +opts.ppuLinkReserve > 585000)) {
     throw new Error("Invalid --ppuLinkReserve");
@@ -379,7 +388,7 @@ async function main() {
     opts.spuMlaaMode = params.get("spuMlaaMode") ?? "";
     opts.captureEvery = params.has("capture") ? Number(params.get("captureEvery") ?? 1) : 0;
     if (!opts.fromFlip) opts.fromFlip = await cdp.evalJson("window.__rpcs3Playable.status().frames", false);
-    for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "spuDecoder", "spuInterpFallback", "strictAot", "trace", "spursJobChainHle", "spursFirmwareAot"]) {
+    for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "pthreadPoolSize", "spuDecoder", "spuInterpFallback", "strictAot", "trace", "spursJobChainHle", "spursFirmwareAot"]) {
       opts[key] = params.get(key) ?? "";
     }
   }
@@ -402,7 +411,7 @@ async function main() {
     surface: opts.surface,
   });
   if (opts.frameTiming) query.set("frameTiming", opts.frameTiming);
-  for (const key of ["ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "spursJobChainHle", "spursFirmwareAot"]) {
+  for (const key of ["ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "pthreadPoolSize", "spursJobChainHle", "spursFirmwareAot"]) {
     if (opts[key]) query.set(key, opts[key]);
   }
   if (opts.presentationYield) query.set("presentationYield", opts.presentationYield);
@@ -453,7 +462,25 @@ async function main() {
     priorStop = await stopPlayback();
     await delay(1200);
     console.error(`[ipad-cdp] Navigating to ${playUrl}`);
-    try {
+    if (opts.detachStartupMs) {
+      // Let Safari initialize its WebGPU and pthread workers without an
+      // inspector. Reconnect only to the same tab with the same run options.
+      await cdp.evalJson(`(() => {
+        setTimeout(() => location.assign(${JSON.stringify(playUrl)}), 500);
+        return true;
+      })()`, false);
+      cdp.close();
+      await delay(500 + opts.detachStartupMs);
+      const page = await discoverTarget(opts.cdpUrl, opts.origin);
+      if (page.id !== target.id || new URL(page.url).href !== new URL(playUrl).href) {
+        throw new Error("Safari changed the tab or URL during detached startup");
+      }
+      cdp = new CdpClient(page.webSocketDebuggerUrl);
+      await cdp.connect();
+      await cdp.send("Runtime.enable");
+      await cdp.send("Page.enable");
+      startupReload = await cdp.evalJson("performance.getEntriesByType('navigation')[0]?.type === 'reload'", false);
+    } else try {
       await cdp.send("Page.navigate", { url: playUrl });
     } catch (navErr) {
       console.error(`[ipad-cdp] Page.navigate warning: ${navErr.message}`);
@@ -537,7 +564,8 @@ async function main() {
       st = await cdp.evalJson(`(() => {
         if (!window.__rpcs3Playable) return null;
         const origin = window.__rpcs3BenchmarkSession ??= crypto.randomUUID();
-        return { ...window.__rpcs3Playable.status(), origin, hidden: document.hidden, run: new URLSearchParams(location.search).get("benchmark") };
+        return { ...window.__rpcs3Playable.status(), origin, deviceEpochMs: Date.now(),
+          hidden: document.hidden, run: new URLSearchParams(location.search).get("benchmark") };
       })()`, false, 15_000);
     } catch (err) {
       console.error(`[ipad-cdp] status poll error: ${err.message}`);
@@ -597,7 +625,7 @@ async function main() {
       await writeFile(path.join(opts.snapshotDir, String(st.frames).padStart(6, "0") + ".jpg"), Buffer.from(jpeg, "base64"));
     }
     const fm = st.frameMetrics || {};
-    console.error(`[ipad-cdp] t+${((Date.now() - startMs) / 1000).toFixed(0)}s state=${st.state} frames=${st.frames} dpf=${st.dpf} fps=${st.fps} surfaceHz=${fm.surfaceHz ?? 0} 1%low=${fm.onePercentLowFps ?? 0} p50=${fm.p50Ms ?? 0}ms p95=${fm.p95Ms ?? 0}ms max=${fm.maxMs ?? 0}ms gpuFps=${fm.gpuFps ?? 0} spuHot=${st.spuHot?.compiled ?? 0} spuInterp=${st.spuInstructions ?? 0}`);
+    console.error(`[ipad-cdp] t+${((Date.now() - startMs) / 1000).toFixed(0)}s state=${st.state} frames=${st.frames} dpf=${st.dpf} fps=${st.fps} surfaceHz=${fm.surfaceHz ?? 0} 1%low=${fm.onePercentLowFps ?? 0} p50=${fm.p50Ms ?? 0}ms p95=${fm.p95Ms ?? 0}ms max=${fm.maxMs ?? 0}ms gpuFps=${fm.gpuFps ?? 0} spuHot=${st.spuHot?.compiled ?? 0} spuInterp=${st.spuInstructions ?? 0} deviceEpochMs=${st.deviceEpochMs}`);
     if (st.state === "failed") {
       const detail = await cdp.evalJson(`document.querySelector("#detail")?.textContent || ""`, false, 5000).catch(() => "");
       console.error(`[ipad-cdp] FAILED detail: ${detail}`);
@@ -860,12 +888,13 @@ async function main() {
     spursFirmwareAot: opts.spursFirmwareAot === "1",
     spursJobChainHle: opts.spursJobChainHle !== "0",
     spuAot: opts.spuAot,
+    pthreadPoolSize: opts.pthreadPoolSize,
     spuMlaaMode: opts.spuMlaaMode || "off",
     spuFault,
     trace: opts.trace,
     diagnostics,
     failure: lastStatus?.state === "failed" ? await cdp.evalJson(`(${inspectPlayback})()`, false).catch(() => null) : null,
-    sessionInterrupted, startupReload, priorStop, stall,
+    sessionInterrupted, startupReload, detachStartupMs: opts.detachStartupMs, priorStop, stall,
     completed, emulation, cadence, staticOnly, zeroFallback,
     surface: { mode: opts.surface, width: lastStatus?.surfaceWidth, height: lastStatus?.surfaceHeight },
     telemetry: opts.telemetry,

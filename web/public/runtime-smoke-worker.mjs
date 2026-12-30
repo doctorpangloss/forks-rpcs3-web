@@ -402,6 +402,7 @@ function workingSet({ arena = false } = {}) {
     poolIdle,
     poolBusy: pthreads,
     poolTotal: poolIdle + pthreads,
+    workerStats: module.rpcs3WorkerStats && { ...module.rpcs3WorkerStats },
     queuedPacketBytes: u64("rpcs3_webgpu_queued_bytes"),
     peakQueuedPacketBytes: u64("rpcs3_webgpu_peak_queued_bytes"),
     droppedPackets: u64("rpcs3_webgpu_dropped_packets"),
@@ -1172,10 +1173,8 @@ scope.addEventListener("message", async (event) => {
       // Emscripten workers started up front; RPCS3's homebrew boot uses 7-8
       // threads and commercial titles like LBP2 reach ~69 threads. Pre-warming
       // 72 workers avoids cold Worker creation + Wasm/AOT cloning mid-gameplay.
-      // Safari/WebKit enforces a 5,120 MiB ActiveHard Jetsam limit per WebContent
-      // process and allocates ~90-100 MiB per instantiated static-title Wasm worker,
-      // so keep the pre-warmed Safari pool compact (16; extra threads spawn on demand
-      // and idle workers above 4 are trimmed in PThread.returnWorkerToPool).
+      // Keep the default Safari pool compact. Paged cores retain the warm
+      // pool plus up to four idle workers during a burst of thread creation.
       pthreadPoolSize: Math.max(2, Math.min(96, Number(event.data.pthreadPoolSize) || (
         typeof navigator !== "undefined" && /Safari/i.test(navigator.userAgent) && !/Chrome|Chromium|Edg/i.test(navigator.userAgent) ? 16 : 72
       ))),

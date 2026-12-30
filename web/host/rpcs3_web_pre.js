@@ -770,6 +770,18 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
   for (const w of PThread.runningWorkers ?? []) attachSpuHotRelay(w);
   for (const w of Object.values(PThread.pthreads ?? {})) attachSpuHotRelay(w);
   const originalGetNewWorker = PThread.getNewWorker.bind(PThread);
+  // PThread.getNewWorker pops the last idle worker without checking which
+  // device or AOT layout it owns. Protect pinned workers on the slow path
+  // too, including while another worker is being created.
+  const growRolePool = () => {
+    const idle = PThread.unusedWorkers;
+    const reserved = idle.splice(0);
+    try {
+      return originalGetNewWorker();
+    } finally {
+      idle.push(...reserved);
+    }
+  };
   const takeRoleWorker = (role, aotKey) => {
     const unused = PThread.unusedWorkers;
     for (let i = 0; i < unused.length; i++) {
@@ -790,7 +802,7 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
         return worker;
       }
     }
-    const worker = originalGetNewWorker();
+    const worker = growRolePool();
     if (worker) {
       worker.__rpcs3Role = role;
       attachSpuHotRelay(worker);
@@ -799,7 +811,7 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
     }
     return worker;
   };
-  PThread.getNewWorker = () => {
+  const takeWorker = () => {
     const flag = Module["__rpcs3RsxSpawnFlag"];
     if (flag && Module["HEAPU8"]) {
       const words = new Uint32Array(Module["HEAPU8"].buffer);
@@ -856,28 +868,48 @@ Module["rpcs3PinWorkerPools"] = (flagAddress) => {
       if (held) unused.push(held);
     }
   };
+  const stats = Module["rpcs3WorkerStats"] = { checkouts: 0, reused: 0, retired: 0, failures: 0 };
+  const used = new WeakSet();
+  PThread.getNewWorker = () => {
+    const worker = takeWorker();
+    if (!worker) return worker;
+    stats.checkouts++;
+    if (used.has(worker)) {
+      stats.reused++;
+    } else {
+      used.add(worker);
+      worker.addEventListener?.("error", (e) => {
+        stats.failures++;
+        const role = worker.__rpcs3GpuDevice ? "rsx" : worker.__rpcs3Role ?? "general";
+        Module["printErr"]?.(`Pthread ${role} error on checkout ${stats.checkouts}: ${e.message || e.type || "worker load failed"}`);
+      }, { capture: true });
+    }
+    return worker;
+  };
   const isSafari = typeof navigator !== "undefined"
     && /Safari/i.test(navigator.userAgent)
     && !/Chrome|Chromium|Edg/i.test(navigator.userAgent);
   if (isSafari && typeof PThread.returnWorkerToPool === "function" && !PThread.__rpcs3TrimHook) {
     PThread.__rpcs3TrimHook = true;
-    const maxIdleWorkers = 0;
+    // Preserve the explicitly prewarmed pool on paged cores. The first
+    // short-lived helper used to discard every remaining prewarmed worker.
+    // Above the initial budget retain only a small number of spares.
+    const paged = !!Module["_rpcs3_web_is_paged_memory"]?.();
+    const warm = paged ? PThread.unusedWorkers.length + (Module["__rpcs3GpuWorker"] ? 1 : 0) : 0;
     const originalReturnWorkerToPool = PThread.returnWorkerToPool.bind(PThread);
     PThread.returnWorkerToPool = (worker) => {
       originalReturnWorkerToPool(worker);
-      // Mobile Safari / WebKit retains ~90-100 MiB of physical footprint per
-      // instantiated static-title Wasm worker and Jetsam-kills WebContent at
-      // 5,120 MiB. Trim excess idle workers after bursty short-lived guest
-      // threads (e.g. Tekken 6's 21 hddfile_load threads) exit so physical
-      // RAM stays well below the Jetsam ceiling. Never terminate the GPU worker.
       const pool = PThread.unusedWorkers;
       if (!pool) return;
+      const busy = PThread.runningWorkers?.length ?? Object.keys(PThread.pthreads ?? {}).length;
+      const maxIdleWorkers = paged ? Math.max(4, warm - busy) : 0;
       while (pool.length > maxIdleWorkers) {
         const idx = pool.findIndex((w) => w && !w.__rpcs3GpuDevice && w !== Module["__rpcs3GpuWorker"]);
         if (idx < 0) break;
         const [victim] = pool.splice(idx, 1);
         try {
           victim.terminate();
+          stats.retired++;
           victim.onmessage = () => {};
         } catch (_) {}
       }
