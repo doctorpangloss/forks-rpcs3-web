@@ -423,7 +423,7 @@ async function main() {
       const result = await cdp.evalJson(`(async () => {
         const p = window.__rpcs3Playable;
         const trace = await p.exportInputTrace();
-        return (${padFrameGaps})(trace, p.benchmark(), ${opts.fromFlip}, ${opts.toFlip});
+        return (${padFrameGaps})(trace, p.benchmark(), ${opts.fromFlip}, ${opts.toFlip}, p.surfaceSamples?.());
       })()`, true);
       await writeFile(opts.padTimingOut, JSON.stringify(result, null, 2) + "\n");
     }
