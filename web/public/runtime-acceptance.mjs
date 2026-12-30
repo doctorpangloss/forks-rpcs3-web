@@ -109,10 +109,8 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (latestFrame) frames[frames.length - 1] = latestFrame;
     };
     const flipTimings = [];
-    // Chrome's own frame clock: one rAF timestamp per presented animation
-    // frame, paired with how many engine frames had been presented by then.
-    // This is the browser's frame model (what DevTools Performance shows);
-    // no custom timing drain is involved.
+    // A callback observes worker notifications, not distinct images.
+    // Use the worker's epoch time base to line up with the flip window.
     const chromeFrames = [];
     let chromeFrameRaf = 0;
     if (options.frameTiming) {
@@ -120,7 +118,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       const tick = (timestamp) => {
         if (presentedFrames !== lastPresented) {
           lastPresented = presentedFrames;
-          chromeFrames.push({ t: Math.round(timestamp * 1000) / 1000, presented: presentedFrames });
+          chromeFrames.push({ t: Math.round(timestamp * 1000) / 1000, hostTimeMs: performance.timeOrigin + timestamp, presented: presentedFrames });
         }
         chromeFrameRaf = requestAnimationFrame(tick);
       };

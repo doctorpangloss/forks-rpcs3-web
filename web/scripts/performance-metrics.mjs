@@ -4,6 +4,69 @@ export function percentile(values, fraction) {
   return sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * fraction) - 1)];
 }
 
+function gaps(values) {
+  return {
+    samples: values.length, p50: percentile(values, 0.5), p95: percentile(values, 0.95), p99: percentile(values, 0.99),
+    max: values.length ? values.reduce((max, v) => Math.max(max, v), 0) : null,
+    gapsOver100Ms: values.filter(v => v > 100).length,
+  };
+}
+
+export function replayTiming(first, last, frames, timings = [], callbacks = []) {
+  if (!first || !last || last.emuFlipId <= first.emuFlipId) return {};
+  const flips = last.emuFlipId - first.emuFlipId;
+  // The opening counter sample is the start of the first measured interval.
+  // A missing sample leaves a hole. Dividing a long gap between notifications
+  // across their batched flips would erase exactly the stalls we need to see.
+  const intervals = records => {
+    const byId = new Map();
+    for (const { emuFlipId: id, hostTimeMs: time } of records) {
+      if (Number.isSafeInteger(id) && id >= first.emuFlipId && id <= last.emuFlipId &&
+          Number.isFinite(time) && !byId.has(id)) byId.set(id, time);
+    }
+    const result = [];
+    for (const [id, time] of byId) {
+      const dt = time - byId.get(id - 1);
+      if (dt > 0) result.push(dt);
+    }
+    return result;
+  };
+  const timed = intervals(timings);
+  const observed = intervals(frames);
+  const useTimed = timed.length > 0 && timed.length >= observed.length;
+  const frameTimes = gaps(useTimed ? timed : observed);
+  const msPerFrame = {
+    ...frameTimes, unobserved: flips - frameTimes.samples,
+    timingSource: useTimed ? "per-flip engine timings" : "presented-frame records",
+    mean: (last.hostTimeMs - first.hostTimeMs) / flips,
+  };
+  // A page notification counter does not have to equal an emulated flip ID.
+  // Older reports lack the shared clock and cannot establish this window.
+  let previous;
+  let coalesced = 0;
+  const callbackGaps = [];
+  for (const { hostTimeMs, presented } of callbacks) {
+    if (!(hostTimeMs >= first.hostTimeMs && hostTimeMs <= last.hostTimeMs) || !Number.isSafeInteger(presented)) continue;
+    if (previous && hostTimeMs > previous.hostTimeMs && presented > previous.presented) {
+      callbackGaps.push(hostTimeMs - previous.hostTimeMs);
+      coalesced += presented - previous.presented - 1;
+    }
+    previous = { hostTimeMs, presented };
+  }
+  return { msPerFrame, ...(callbackGaps.length && { notificationGapsMs: { ...gaps(callbackGaps), coalesced } }) };
+}
+
+export function mlaaWindow(first, last) {
+  const delta = key => {
+    const before = first?.spuAotTable?.[key], after = last?.spuAotTable?.[key];
+    return Number.isSafeInteger(before) && Number.isSafeInteger(after) && after >= before ? after - before : null;
+  };
+  return {
+    spuMlaaDispatches: delta("mlaaDispatches"), gpuMlaaDispatches: delta("gpuMlaaDispatches"),
+    gpuMlaaSkippedReadbacks: delta("gpuMlaaSkippedReadbacks"), gpuMlaaSkippedUploads: delta("gpuMlaaSkippedUploads"),
+  };
+}
+
 export function processCpuBetween(samples, startMs, endMs) {
   const totals = new Map();
   for (let i = 1; i < samples.length; ++i) {

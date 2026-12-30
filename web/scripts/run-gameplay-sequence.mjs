@@ -15,7 +15,7 @@ import { spawn } from "node:child_process";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
-import { percentile } from "./performance-metrics.mjs";
+import { mlaaWindow, replayTiming } from "./performance-metrics.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { lbp2Inputs } from "./write-lbp2-trace.mjs";
 import { fileURLToPath } from "node:url";
@@ -213,7 +213,7 @@ for (let i = 1; i < list.length; i++) {
   if (gameplay.length || (b.emuFlipId >= gameplayStartFlip && dpf >= gameplayAnchor)) {
     beforeGameplay ??= a;
     gameplayDraws += dpf * de;
-    gameplay.push({ emuFlipId: b.emuFlipId, hostTimeMs: b.hostTimeMs, dpf });
+    gameplay.push({ emuFlipId: b.emuFlipId, hostTimeMs: b.hostTimeMs, spuAotTable: b.spuAotTable, dpf });
     if (de === 1) {
       intervals.push(dt);
       if (dpf >= gameplayAnchor) drawActiveIntervals++;
@@ -224,46 +224,8 @@ for (let i = 1; i < list.length; i++) {
 const lastGameplay = gameplay.at(-1);
 const gameplayFlips = lastGameplay ? lastGameplay.emuFlipId - beforeGameplay.emuFlipId : 0;
 const gameplayElapsedMs = lastGameplay ? lastGameplay.hostTimeMs - beforeGameplay.hostTimeMs : 0;
-// Chrome's presented-frame clock (rAF timestamps paired with presented counts,
-// recorded by the page) is the browser's own frame model: prefer it when it
-// covers the window. Each interval is spread over the frames presented in it.
-const chromeFrames = [...(report?.result?.chromeFrames ?? report?.chromeFrames ?? [])]
-  .filter((f) => Number.isFinite(f?.t) && Number.isSafeInteger(f?.presented))
-  .sort((a, b) => a.t - b.t);
-let chromeIntervals = [];
-if (lastGameplay && chromeFrames.length) {
-  const inWindow = chromeFrames.filter((f) => f.presented > beforeGameplay.emuFlipId && f.presented <= lastGameplay.emuFlipId);
-  for (let i = 1; i < inWindow.length; i++) {
-    const presented = inWindow[i].presented - inWindow[i - 1].presented;
-    const dt = inWindow[i].t - inWindow[i - 1].t;
-    if (presented > 0 && dt > 0) {
-      const perFrame = dt / presented;
-      for (let k = 0; k < presented; k++) chromeIntervals.push(perFrame);
-    }
-  }
-  if (chromeIntervals.length < gameplayFlips * 0.95) chromeIntervals = [];
-}
-// Per-flip engine timings (RPCS3_FRAME_TIMING) cover every flip; the retained
-// presented-frame records above only yield intervals where two records happen
-// to be one flip apart, which biases percentiles away from stalled flips.
-// When the timed flips cover the gameplay window, percentiles come from them.
-const timedFlips = [...(report?.result?.flipTimings ?? report?.flipTimings ?? [])]
-  .filter((f) => Number.isFinite(f?.emuFlipId) && Number.isFinite(f?.hostTimeMs))
-  .sort((a, b) => a.emuFlipId - b.emuFlipId);
-let timedIntervals = [];
-if (lastGameplay && timedFlips.length) {
-  const inWindow = timedFlips.filter((f) => f.emuFlipId > beforeGameplay.emuFlipId && f.emuFlipId <= lastGameplay.emuFlipId);
-  for (let i = 1; i < inWindow.length; i++) {
-    if (inWindow[i].emuFlipId === inWindow[i - 1].emuFlipId + 1) {
-      const dt = inWindow[i].hostTimeMs - inWindow[i - 1].hostTimeMs;
-      if (dt > 0) timedIntervals.push(dt);
-    }
-  }
-  // Require near-complete coverage; a partial timed set is the same bias.
-  if (timedIntervals.length < gameplayFlips * 0.95) timedIntervals = [];
-}
-const percentileIntervals = chromeIntervals.length ? chromeIntervals : timedIntervals.length ? timedIntervals : intervals;
-const pct = q => percentile(percentileIntervals, q);
+const timing = replayTiming(beforeGameplay, lastGameplay, list,
+  report?.result?.flipTimings ?? report?.flipTimings, report?.result?.chromeFrames ?? report?.chromeFrames);
 const mean = gameplayFlips ? gameplayElapsedMs / gameplayFlips : null;
 const fps = probe || mean === null ? null : 1000 / mean;
 const drawCoverage = gameplayFlips ? drawActiveIntervals / gameplayFlips : 0;
@@ -405,11 +367,8 @@ const summary = {
   savestateBytes: report.result?.shutdown?.savestateBytes,
   savestateFlip: report.result?.shutdown?.savestateFlip,
   replayOptions: Object.fromEntries(replayKeys.map((key) => [key, env[key]])),
-  msPerFrame: probe ? undefined : {
-    samples: percentileIntervals.length, unobserved: gameplayFlips - percentileIntervals.length,
-    timingSource: chromeIntervals.length ? "chrome rAF presented frames" : timedIntervals.length ? "per-flip engine timings" : "presented-frame records",
-    p50: pct(0.5), p95: pct(0.95), p99: pct(0.99), mean,
-  },
+  mlaaWindow: mlaaWindow(beforeGameplay, lastGameplay),
+  ...(!probe && timing),
   fps,
   target: { minimumFps: probe ? undefined : minimumFps, minimumGameplayFlips,
     minimumDrawCoverage,

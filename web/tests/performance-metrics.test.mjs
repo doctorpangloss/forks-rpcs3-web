@@ -1,5 +1,30 @@
 import { expect, it } from "vitest";
-import { processCpuBetween, measureWindow, hostPressureBetween } from "../scripts/performance-metrics.mjs";
+import { processCpuBetween, measureWindow, hostPressureBetween, mlaaWindow, replayTiming } from "../scripts/performance-metrics.mjs";
+
+it("keeps grouped callback gaps separate from actual flip timing, including the opening sample", () => {
+  const samples = [1000, 1016, 1032, 1140].map((hostTimeMs, i) => ({ emuFlipId: 830 + i, hostTimeMs }));
+  const callbacks = [{ hostTimeMs: 996, presented: 4 }, { hostTimeMs: 1001, presented: 5 },
+    { hostTimeMs: 1139, presented: 8 }, { hostTimeMs: 1160, presented: 9 }];
+  const result = replayTiming(samples[0], samples.at(-1), [samples[0], samples.at(-1)], samples, callbacks);
+  expect(result.msPerFrame).toMatchObject({ samples: 3, unobserved: 0, p50: 16, p99: 108, max: 108, gapsOver100Ms: 1 });
+  expect(result.notificationGapsMs).toMatchObject({ samples: 1, max: 138, coalesced: 2 });
+});
+
+it("never fills missing timings with averages or reuses a notification count as a flip ID", () => {
+  const a = { emuFlipId: 10, hostTimeMs: 1200 }, b = { emuFlipId: 15, hostTimeMs: 1400 };
+  const result = replayTiming(a, b, [a, b], [a, a, b], [{ t: 45, presented: 10 }, { t: 245, presented: 15 }]);
+  expect(result.msPerFrame).toMatchObject({ samples: 0, unobserved: 5, mean: 40, p99: null, max: null });
+  expect(result.notificationGapsMs).toBeUndefined();
+  expect(replayTiming(undefined, undefined, [])).toEqual({});
+});
+
+it("measures framebuffer skips within the window and distinguishes missing or reset counters from zero", () => {
+  const frame = (uploads, reads) => ({ spuAotTable: { gpuMlaaSkippedUploads: uploads, gpuMlaaSkippedReadbacks: reads } });
+  expect(mlaaWindow(frame(30, 30), frame(32, 30))).toEqual({
+    spuMlaaDispatches: null, gpuMlaaDispatches: null, gpuMlaaSkippedUploads: 2, gpuMlaaSkippedReadbacks: 0,
+  });
+  expect(mlaaWindow(frame(30, 30), frame(0, 1)).gpuMlaaSkippedUploads).toBeNull();
+});
 
 it("sums CPU counters across stable processes without counting process birth history", () => {
   const samples = [

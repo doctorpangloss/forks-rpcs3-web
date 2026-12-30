@@ -48,7 +48,7 @@ import { decodeMfcTrace, summarizeQueueProgress, summarizeReservationGaps } from
 import { summarizeDmaSites } from "./dma-sites.mjs";
 import { mfcOrder } from "./mfc-order.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
-import { percentile } from "./performance-metrics.mjs";
+import { mlaaWindow, percentile, replayTiming } from "./performance-metrics.mjs";
 import { summarizeRsxTimings } from "./rsx-frame-budget.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
@@ -428,6 +428,8 @@ function summarizeReportJson(data, opts) {
       ppuAotDispatches, ppuAotDispatchesPerFlip: perFlip(ppuAotDispatches),
       ppuUnregisteredHleCalls: counterDelta(frame => frame.ppuUnregisteredHleCalls),
       spuAotDispatches, spuAotDispatchesPerFlip: perFlip(spuAotDispatches),
+      ...mlaaWindow(open, close),
+      ...(!probe && replayTiming(open, close, frames, result.flipTimings ?? data.flipTimings, result.chromeFrames ?? data.chromeFrames)),
       spuWgslDispatches: counterDelta(frame => frame.spuAotTable?.wgslDispatches),
       spuWgslRegions: counterDelta(frame => frame.spuAotTable?.wgslRegions),
       spuWgslInstructions: counterDelta(frame => frame.spuAotTable?.wgslInstructions),
