@@ -66,7 +66,7 @@ function findRuntimeArchives() {
     join(homedir(), ".cache/emsdk-6.0.8/upstream/emscripten/cache/sysroot"),
   ].filter(Boolean));
   for (const sysroot of sysroots) {
-    const libraryDirectory = join(sysroot, "lib/wasm32-emscripten");
+    const libraryDirectory = join(sysroot, memory64 ? "lib/wasm64-emscripten" : "lib/wasm32-emscripten");
     const archives = existing([
       join(libraryDirectory, "libclang_rt.builtins-wasmsjlj.a"),
       join(libraryDirectory, "libc.a"),
@@ -85,6 +85,7 @@ const exports = options.filter((option) => option.startsWith("--export="));
 // block exports are only for the JS dispatcher fixtures (--export-all).
 const exportAll = options.includes("--export-all") || (!options.includes("--pic") && exports.length === 0);
 const staticLib = options.includes("--static-lib");
+const memory64 = options.includes("--memory64") || process.env.RPCS3_WASM64 === "1";
 const pic = !staticLib && options.includes("--pic");
 const wasmLd = staticLib ? null : findTool("RPCS3_WASM_LD", "wasm-ld");
 const llvmAr = staticLib ? findTool("RPCS3_LLVM_AR", "llvm-ar") : null;
@@ -142,12 +143,13 @@ try {
     })}\n`);
   } else {
     const linkOptions = [
+      memory64 ? "-mwasm64" : undefined,
       pic ? "--shared" : "--no-entry",
       `--threads=${jobs}`,
       "--import-memory",
       "--shared-memory",
       pic ? undefined : "--initial-memory=16777216",
-      `--max-memory=${wasmMaximumMemoryBytes(false)}`,
+      `--max-memory=${wasmMaximumMemoryBytes(memory64)}`,
       pic ? undefined : "--global-base=12582912",
       "--allow-undefined",
       exportAll ? "--export-all" : undefined,

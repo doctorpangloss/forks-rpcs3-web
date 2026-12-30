@@ -1,5 +1,5 @@
 import { dylinkInfo } from "./wasm-dylink.mjs";
-import { broadcastAotLoad, openAotBundle } from "./rpcs3-aot-workers.mjs";
+import { aotMemory, broadcastAotLoad, openAotBundle } from "./rpcs3-aot-workers.mjs";
 // Loads a title's compiled PPU blocks into RPCS3's function tables so the PPU
 // pthreads call them directly (see web/host/rpcs3_web_pre.js for the per-worker
 // side). One layout is computed here: each part gets a contiguous range of table
@@ -85,13 +85,7 @@ export async function loadPpuAotBundle({
   const table = mainInstance.exports.__indirect_function_table;
   if (!(table instanceof WebAssembly.Table)) throw new Error("the runtime did not export its function table");
   const tableBase = Number(table.length);
-  const memory64 = !!module._rpcs3_web_is_memory64?.();
-  const pointer = (n) => memory64 ? BigInt(n) : n;
-  const allocate = (bytes) => {
-    const address = Number(module._malloc(pointer(bytes)));
-    if (!Number.isSafeInteger(address) || address <= 0) throw new Error(`Cannot allocate ${bytes} bytes for PPU AOT`);
-    return address;
-  };
+  const { pointer, allocate } = aotMemory(module, "PPU");
   function registerPairs(words, fill) {
     const address = allocate(words * 4);
     try {

@@ -1,3 +1,17 @@
+// JS buffers use byte offsets as numbers. Only convert to the module's
+// pointer type at the Wasm ABI boundary.
+export function aotMemory(module, kind) {
+  const memory64 = !!module._rpcs3_web_is_memory64?.();
+  const pointer = (n) => memory64 ? BigInt(n) : n;
+  function allocate(bytes) {
+    const raw = module._malloc(pointer(bytes));
+    const address = memory64 ? Number(raw) : raw >>> 0;
+    if (!Number.isSafeInteger(address) || address <= 0) throw new Error(`Cannot allocate ${bytes} bytes for ${kind} AOT`);
+    return address;
+  }
+  return { pointer, allocate };
+}
+
 // Only immutable Wasm modules can be prepared concurrently. The runtime still
 // validates its policy and HLE catalog and places SPU, then PPU, in one table.
 export function openAotBundle(kind, manifestUrl, { eager = false } = {}) {

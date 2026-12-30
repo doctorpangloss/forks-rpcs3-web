@@ -28,7 +28,7 @@ const runId = `gameplay-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 const out = path.resolve(process.env.RPCS3_OUT || path.join(root, "test-results", "gameplay-sequence", runId));
 const replayKeys = [
   "WEB_URL", "CHROME_PROFILE", "CORE", "STRICT_AOT", "PPU_AOT_BUNDLE", "PRX_AOT_INDEX", "PPU_EXEC_INVENTORY",
-  "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES",
+  "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES", "PPU_LINK_RESERVE",
   "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
   "SPU_SINGLE_BLOCK",
   "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "SPURS_JOB_CHAIN_HLE", "SPURS_HANDLER_HLE", "SPURS_FIRMWARE_AOT", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",

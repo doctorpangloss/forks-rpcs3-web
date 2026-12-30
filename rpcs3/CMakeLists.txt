@@ -211,8 +211,9 @@ if(RPCS3_WEB)
 	else()
 		target_link_options(rpcs3_web_runtime PRIVATE "-sALLOW_MEMORY_GROWTH=0")
 	endif()
-	if(RPCS3_WEB_JSPI AND (RPCS3_STATIC_TITLE_LIB OR RPCS3_STATIC_SPU_LIB))
-		# Keep each monolithic title in its own directory. Stage the pair from
+	if(RPCS3_WEB_JSPI AND (RPCS3_STATIC_TITLE_LIB OR RPCS3_STATIC_SPU_LIB OR NOT RPCS3_STATIC_OUTPUT_NAME STREQUAL "rpcs3-web"))
+		# Keep custom JSPI cores (including ones that load both offline
+		# bundles separately) in their own directories. Stage the pair from
 		# this link, including after a C++ or pre-js change without a relift.
 		string(REGEX REPLACE "^rpcs3-" "" _static_title "${RPCS3_STATIC_OUTPUT_NAME}")
 		set(_static_stage "${CMAKE_SOURCE_DIR}/web/public/core/static-${_static_title}")

@@ -51,8 +51,14 @@ function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks =
   const memory = new WebAssembly.Memory({ initial: 16, maximum: 32768, shared: true });
   const env = { memory, __memory_base: 0, __table_base: 0 };
   const module = new WebAssembly.Module(readFileSync(output));
+  // A constant single transfer enters the device with the command already
+  // stored in ch_mfc_cmd. Dynamic and list commands use WRCH. Observe both
+  // at the same boundary, including the command byte emitted by the lifter.
+  const directMfc = hooks.spu_write_channel && (thread =>
+    hooks.spu_write_channel(thread, 21, view.getUint8(thread + 2112)));
   for (const imported of WebAssembly.Module.imports(module)) {
-    if (imported.kind === "function") env[imported.name] = hooks[imported.name] ?? (() => 0);
+    if (imported.kind === "function") env[imported.name] = hooks[imported.name]
+      ?? (imported.name === "spu_exec_mfc_cmd" ? directMfc : undefined) ?? (() => 0);
   }
   const instance = new WebAssembly.Instance(module, { env });
   const prefix = `__spu-0x${entry.toString(16).padStart(5, "0")}-`;

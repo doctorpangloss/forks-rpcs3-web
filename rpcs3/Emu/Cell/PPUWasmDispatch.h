@@ -1,6 +1,27 @@
 #pragma once
 #include <cstdint>
 
+// Shared second-tier dispatch word. A generated tail call may only use a
+// positive index below bit 31. Entries past the preallocated prefix must
+// first return to the worker's dispatcher to grow and populate its own table.
+// The exact queued marker has no payload and is never a table entry.
+namespace ppu_wasm_slot
+{
+	inline constexpr std::uint32_t counter = 0x8000'0000;
+	inline constexpr std::uint32_t queued = 0xc000'0000;
+	inline constexpr std::uint32_t payload = ~queued;
+
+	constexpr std::uint32_t publish(std::uint32_t index, std::uint32_t direct_limit)
+	{
+		return index && index >= direct_limit ? queued | index : index;
+	}
+
+	constexpr std::uint32_t resolve(std::uint32_t word)
+	{
+		return word > queued ? word & payload : word;
+	}
+}
+
 // Optional fourth argument of a Wasm PPU block. Native translation keeps its memory-base ABI.
 // The dispatcher owns this context for the entire compiled chain. A zero/absent span means
 // return to the dispatcher; a target within the span belongs to this same Wasm instance.

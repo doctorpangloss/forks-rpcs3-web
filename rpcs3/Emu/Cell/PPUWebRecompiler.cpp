@@ -3,6 +3,7 @@
 #ifdef RPCS3_WEB
 
 #include "PPUThread.h"
+#include "PPUWasmDispatch.h"
 #include "PPUAnalyser.h"
 #include "Emu/Memory/vm.h"
 #include "Emu/System.h"
@@ -58,12 +59,24 @@ extern u32 ppu_web_codegen_semantics_version()
 	return ppu_codegen_policy::semantics_version;
 }
 
-// A PPU block reaches another through the function table, so an index a worker's table does not
-// hold yet would trap inside compiled code. Every worker that runs a PPU thread therefore reserves
-// this whole span up front and fills it with a stub that returns to the interpreter, and the tier
-// registers nothing outside it. The span is a per-worker cost, so how many entries it is worth is a
-// property of the run rather than of the port; a run that fills it leaves the rest interpreted.
+// The registry limit is global. Only a prefix has to exist up front in every
+// worker's function table. See ppu_wasm_slot for the tail-call invariant.
 atomic_t<u32> g_web_hot_table_capacity{585000};
+static atomic_t<u32> g_web_hot_table_reserve{umax};
+
+extern bool web_hot_table_set_reserve(u32 entries)
+{
+	std::lock_guard lock(g_web_hot_table_mutex);
+	if (g_web_hot_table_base.load()) return false;
+	g_web_hot_table_reserve = entries;
+	return true;
+}
+
+extern u32 web_hot_table_direct_limit()
+{
+	const u32 base = g_web_hot_table_base.load();
+	return base ? base + std::min(g_web_hot_table_capacity.load(), g_web_hot_table_reserve.load()) : 0;
+}
 
 extern void web_hot_table_set_capacity(u32 entries)
 {
@@ -421,7 +434,7 @@ static u32 ppu_web_jit_register(const ppu_web_jit_request& slot)
 	g_ppu_web_jit_compiled++;
 	g_ppu_web_jit_bytes += slot.result_size;
 
-	ppu_web_jit_publish(slot.addr, index);
+	ppu_web_jit_publish(slot.addr, ppu_wasm_slot::publish(index, web_hot_table_direct_limit()));
 	return index;
 }
 
@@ -1177,9 +1190,17 @@ extern u32 ppu_web_recomp_register_shard(
 	u32 pair_count,
 	u32 shard_seg0)
 {
-	if (!wasm_bytes || !wasm_size || !table_size || !web_hot_table_limit())
+	const u32 limit = web_hot_table_limit();
+	if (!wasm_bytes || !wasm_size || !table_size || !limit || table_size > limit ||
+		limit > ppu_wasm_slot::payload || (pair_count && !guest_rel_pairs))
 	{
 		return 0;
+	}
+	// A bad relative index must never become a callable entry in a different
+	// shard or alias one of the dispatch word's counter or placement tags.
+	for (u32 i = 0; i < pair_count; ++i)
+	{
+		if (guest_rel_pairs[usz{i} * 2 + 1] >= table_size) return 0;
 	}
 
 	std::vector<u8> mod_vec(wasm_bytes, wasm_bytes + wasm_size);
@@ -1188,7 +1209,9 @@ extern u32 ppu_web_recomp_register_shard(
 	if (memory_size)
 	{
 		const u32 align = std::max<u32>(16, 1u << std::min<u32>(memory_align, 16));
+		if (memory_size > u32{umax} - align) return 0;
 		allocation = reinterpret_cast<uptr>(std::malloc(memory_size + align));
+		if (!allocation) return 0;
 		memory_base = static_cast<u64>((allocation + align - 1) & ~uptr{align - 1});
 		std::memset(reinterpret_cast<void*>(static_cast<uptr>(memory_base)), 0, memory_size);
 	}
@@ -1211,18 +1234,19 @@ extern u32 ppu_web_recomp_register_shard(
 	extern void ppu_web_register_instance_span(u32 begin, u32 end);
 	ppu_web_register_instance_span(elem_base, elem_base + table_size);
 
+	const u32 direct_limit = web_hot_table_direct_limit();
 	u32 last_seg0_page = 0xffff'ffffu;
 	for (u32 i = 0; i < pair_count; ++i)
 	{
-		const u32 guest_pc = guest_rel_pairs[i * 2];
-		const u32 rel_idx = guest_rel_pairs[i * 2 + 1];
+		const u32 guest_pc = guest_rel_pairs[usz{i} * 2];
+		const u32 rel_idx = guest_rel_pairs[usz{i} * 2 + 1];
 		const u32 page_idx = guest_pc >> 16;
 		if (page_idx != last_seg0_page)
 		{
 			ppu_web_set_page_seg0(page_idx, shard_seg0);
 			last_seg0_page = page_idx;
 		}
-		ppu_web_jit_publish(guest_pc, elem_base + rel_idx);
+		ppu_web_jit_publish(guest_pc, ppu_wasm_slot::publish(elem_base + rel_idx, direct_limit));
 	}
 
 	g_ppu_web_jit_compiled += pair_count;

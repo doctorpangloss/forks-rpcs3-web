@@ -296,6 +296,7 @@ for (let start = 0, index = 0; start < sources.length; start += perPart, index +
   const inputs = [...members.filter(member => !grouped.has(member)).map(member => join(inputDirectory, member)), ...groupInputs, ...companion];
   const lowering = JSON.parse(execFileSync(process.execPath, [
     compiler, "--inputs-from-stdin", wasmPath, "--pic", "--export-all", `--jobs=${jobs}`,
+    ...(memory64 ? ["--memory64"] : []),
     ...(regions ? ["--regions"] : []), ...(directExits ? ["--direct-exits"] : []),
     ...(unarySwizzles ? ["--unary-swizzles"] : []),
   ], { encoding: "utf8", input: JSON.stringify(inputs), maxBuffer: 1 << 26, stdio: ["pipe", "pipe", "inherit"] }));

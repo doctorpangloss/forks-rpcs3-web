@@ -194,6 +194,8 @@ extern bool spu_web_register_chain_span_wgsl(u32 begin, u32 end, u32 runner, u32
 // PPU runtime tier (rpcs3/Emu/Cell/PPUWebRecompiler.cpp)
 extern void web_hot_table_set_base(u32 base);
 extern u32 web_hot_table_limit();
+extern u32 web_hot_table_direct_limit();
+extern bool web_hot_table_set_reserve(u32 entries);
 extern u32 web_hot_table_base();
 extern void ppu_web_jit_set_enabled(bool enabled);
 extern void ppu_web_codegen_configure(bool aot, bool fail_closed);
@@ -1767,9 +1769,19 @@ extern "C"
 		spu_web_aot_register(reinterpret_cast<const u32*>(static_cast<uptr>(pairs)), count);
 	}
 
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_aot_register_many_native(const u32* pairs, u32 count)
+	{
+		spu_web_aot_register(pairs, count);
+	}
+
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_aot_register_overlay(u32 words, u32 count)
 	{
 		return spu_web_aot_register_overlay(reinterpret_cast<const u32*>(static_cast<uptr>(words)), count);
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_aot_register_overlay_native(const u32* words, u32 count)
+	{
+		return spu_web_aot_register_overlay(words, count);
 	}
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_aot_overlays_linked()
@@ -1781,6 +1793,11 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_wgsl_register(u32 pairs, u32 count)
 	{
 		spu_web_wgsl_register(reinterpret_cast<const u32*>(static_cast<uptr>(pairs)), count);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_spu_wgsl_register_native(const u32* pairs, u32 count)
+	{
+		spu_web_wgsl_register(pairs, count);
 	}
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_wgsl_dispatches()
@@ -1952,6 +1969,16 @@ extern "C"
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_hot_table_limit()
 	{
 		return web_hot_table_limit();
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_hot_table_direct_limit()
+	{
+		return web_hot_table_direct_limit();
+	}
+
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_ppu_set_link_reserve(u32 entries)
+	{
+		return web_hot_table_set_reserve(entries);
 	}
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_hot_table_base()

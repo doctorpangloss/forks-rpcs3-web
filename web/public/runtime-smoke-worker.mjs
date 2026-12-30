@@ -1566,6 +1566,16 @@ scope.addEventListener("message", async (event) => {
       }
       persistentStrictAot = strictAot;
       strictAotFailure = false;
+      // The registry still admits the entire firmware bundle. A smaller prefix
+      // limits only the slots populated on workers that never run those shards.
+      const canReserve = strictAot && linkPrebuiltPrx && !!module._rpcs3_web_ppu_set_link_reserve;
+      const reserve = event.data.ppuLinkReserve ?? (canReserve ? 16384 : undefined);
+      if (reserve !== undefined) {
+        if (!canReserve || !Number.isSafeInteger(reserve) || reserve < 0 || reserve > 585000) {
+          throw new Error("PPU link reserve requires a compatible strict offline firmware core and 0 to 585000 entries");
+        }
+        if (!module._rpcs3_web_ppu_set_link_reserve(reserve)) throw new Error("PPU function table already installed");
+      }
       if (!strictAot || linkPrebuiltPrx || spuDecoder === "asmjit" || spuDecoder === "llvm" || spuInterpFallback) module.rpcs3InstallHotTable(ppuAotTable, spuAotTable);
       // The binding map (one entry per patchpoint import) is not report material
       if (spuAotTable) spuAotTable = { ...spuAotTable, bindings: undefined };

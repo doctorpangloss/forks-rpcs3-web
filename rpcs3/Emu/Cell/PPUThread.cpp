@@ -583,8 +583,8 @@ namespace
 		// Only an ahead-of-time bundle is published here. A bundle built before the runtime tier existed
 		// reads this word and calls whatever it finds, so nothing that is not a table index may reach it.
 		std::atomic<u32> aot[0x10000 / sizeof(u32)]{};
-		// The runtime tier's state for the same guest word: a table index, or the count of interpreter
-		// entries it has seen before compiling one. Blocks the tier's own compiler builds read it at a
+		// The runtime tier's state for the same guest word: a direct or worker-local table
+		// index, a miss count, or a queued marker. Generated blocks read it at a
 		// fixed offset from the page (PPUTranslator::WasmCallThroughTable); an older block does not know
 		// it exists and reaches a tier block through the interpreter instead.
 		std::atomic<u32> jit[0x10000 / sizeof(u32)]{};
@@ -593,7 +593,7 @@ namespace
 
 		ppu_intrp_func_t hook_raw(u32 slot) const noexcept { return *reinterpret_cast<const ppu_intrp_func_t*>(&hooks[slot]); }
 		u32 aot_raw(u32 slot) const noexcept { return *reinterpret_cast<const u32*>(&aot[slot]); }
-		u32 jit_raw(u32 slot) const noexcept { return *reinterpret_cast<const u32*>(&jit[slot]); }
+		u32 tier_index(u32 slot) const noexcept { return ppu_wasm_slot::resolve(jit[slot].load(std::memory_order_acquire)); }
 	};
 
 	static_assert(offsetof(ppu_web_dispatch_page, jit) == 0x10000, "compiled blocks read the tier's slots at this offset from the page");
@@ -1256,8 +1256,7 @@ static inline u32 ppu_web_aot_lookup(u32 addr)
 // A tier slot with this bit set is not a table index: it counts the times the interpreter entered a
 // block the analyser found and the tier has not compiled yet, and carries the queued marker once the
 // tier has taken it. Table indices are far below the bit, so one slot carries both.
-static constexpr u32 ppu_web_jit_tag = 0x8000'0000;
-static constexpr u32 ppu_web_jit_queued = 0x4000'0000;
+static constexpr u32 ppu_web_jit_tag = ppu_wasm_slot::counter;
 
 u32 g_ppu_web_jit_threshold = 1;
 
@@ -1301,31 +1300,33 @@ extern void ppu_web_jit_publish(u32 addr, u32 table_index)
 // Interpreter: an uncompiled block start was entered
 static NEVER_INLINE void ppu_web_jit_note(ppu_web_dispatch_page* page, u32 index, u32 addr, u32 slot)
 {
-	if (slot == (ppu_web_jit_tag | ppu_web_jit_queued))
+	if (slot >= ppu_wasm_slot::queued)
 	{
 		return;
 	}
 
-	const u32 count = (slot & ~(ppu_web_jit_tag | ppu_web_jit_queued)) + 1;
+	const u32 count = (slot & ppu_wasm_slot::payload) + 1;
 
-	if (count >= g_ppu_web_jit_threshold)
+	if (count >= g_ppu_web_jit_threshold || count > ppu_wasm_slot::payload)
 	{
 		u32 expected = slot;
-		if (page->jit[index].compare_exchange_strong(expected, ppu_web_jit_tag | ppu_web_jit_queued, std::memory_order_release, std::memory_order_relaxed))
+		if (page->jit[index].compare_exchange_strong(expected, ppu_wasm_slot::queued, std::memory_order_release, std::memory_order_relaxed))
 		{
 			// A refused block starts its count again rather than resting one short of the threshold:
 			// it stays eligible while it is hot, without offering itself on every entry to a queue
 			// that is full.
 			if (!ppu_web_jit_enqueue(addr))
 			{
-				page->jit[index].store(ppu_web_jit_tag, std::memory_order_relaxed);
+				expected = ppu_wasm_slot::queued;
+				page->jit[index].compare_exchange_strong(expected, ppu_web_jit_tag, std::memory_order_relaxed);
 			}
 		}
 
 		return;
 	}
 
-	page->jit[index].store(ppu_web_jit_tag | count, std::memory_order_relaxed);
+	// An asynchronous firmware publication must win over a stale observation.
+	page->jit[index].compare_exchange_strong(slot, ppu_web_jit_tag | count, std::memory_order_relaxed);
 }
 
 static atomic_t<u32> g_ppu_web_aot_registered_count{0};
@@ -1508,7 +1509,7 @@ extern u32 ppu_web_direct_hle_bridge(ppu_thread& ppu, const void* base_ptr)
 		u32 aot_index = cached_page->aot[slot].load(std::memory_order_acquire);
 		if (!aot_index)
 		{
-			const u32 jit_val = cached_page->jit[slot].load(std::memory_order_acquire);
+			const u32 jit_val = cached_page->tier_index(slot);
 			if (jit_val && !(jit_val & ppu_web_jit_tag))
 			{
 				aot_index = jit_val;
@@ -4804,7 +4805,7 @@ void ppu_thread::exec_task()
 
 				if (!placed && web_jit_base)
 				{
-					const u32 tier = web_page->jit_raw(web_slot);
+					const u32 tier = web_page->tier_index(web_slot);
 
 					if (tier & ppu_web_jit_tag)
 					{
@@ -4986,7 +4987,7 @@ void ppu_thread::exec_task()
 							aot_index = cached_page->aot_raw(next_slot);
 							if (!aot_index && web_jit_base)
 							{
-								const u32 tier = cached_page->jit_raw(next_slot);
+								const u32 tier = cached_page->tier_index(next_slot);
 								if (tier && !(tier & ppu_web_jit_tag))
 								{
 									if (ppu_web_is_hot_placed_here(tier) || ppu_web_ensure_hot_placed_here(tier))
@@ -5005,14 +5006,14 @@ void ppu_thread::exec_task()
 							}
 							if (web_jit_base)
 							{
-								const u32 tier = cached_page->jit[next_slot].load(std::memory_order_acquire);
+								const u32 tier = cached_page->tier_index(next_slot);
 								if (tier & ppu_web_jit_tag) ppu_web_jit_note(cached_page, next_slot, web_instruction_pc, tier);
 							}
 							if (web_fail_closed)
 							{
 								if (ppu_web_jit_compile_sync(web_instruction_pc))
 								{
-									aot_index = cached_page->jit_raw(next_slot);
+									aot_index = cached_page->tier_index(next_slot);
 									if (aot_index && !(aot_index & ppu_web_jit_tag))
 									{
 										break;

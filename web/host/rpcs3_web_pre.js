@@ -172,16 +172,17 @@ Module["rpcs3PopulateSpuAot"] = (load) => {
     let index = part.exportBase;
     for (const exported of WebAssembly.Module.exports(part.module)) {
       if (exported.kind !== "function" || !/^__spu-0x[0-9a-f]+-/i.test(exported.name)) continue;
-      table.set(index++, instance.exports[exported.name]);
+      table.set(rpcs3TableIdx(table, index++), instance.exports[exported.name]);
       placed += 1;
     }
     if (index !== part.exportBase + part.exportCount) {
       throw new Error(`part placed ${index - part.exportBase} programs, layout expected ${part.exportCount}`);
     }
     for (const region of part.regionEntries || []) {
-      table.set(region.index, instance.exports[region.symbol]);
+      table.set(rpcs3TableIdx(table, region.index), instance.exports[region.symbol]);
       if (load.initializeRegionAliases) {
-        const pointer = instance.exports[region.aliases]() >>> 0;
+        const raw = instance.exports[region.aliases]();
+        const pointer = isM64 ? Number(raw) : raw >>> 0;
         if ((pointer & 3) || pointer < part.memoryBase || pointer + region.targets.length * 4 > part.memoryBase + part.memorySize) {
           throw new Error("SPU region aliases lie outside their module allocation");
         }
@@ -190,15 +191,15 @@ Module["rpcs3PopulateSpuAot"] = (load) => {
     }
     if (part.chainIndex) {
       if (typeof instance.exports.rpcs3_spu_run_chain !== "function") throw new Error("SPU part is missing its chain runner");
-      table.set(part.chainIndex, instance.exports.rpcs3_spu_run_chain);
+      table.set(rpcs3TableIdx(table, part.chainIndex), instance.exports.rpcs3_spu_run_chain);
     }
     if (part.profileIndex) {
       if (typeof instance.exports.rpcs3_spu_run_chain_profile !== "function") throw new Error("SPU part is missing its edge profiler");
-      table.set(part.profileIndex, instance.exports.rpcs3_spu_run_chain_profile);
+      table.set(rpcs3TableIdx(table, part.profileIndex), instance.exports.rpcs3_spu_run_chain_profile);
     }
     if (part.wgslChainIndex) {
       if (typeof instance.exports.rpcs3_spu_run_chain_wgsl !== "function") throw new Error("SPU part is missing its WGSL chain runner");
-      table.set(part.wgslChainIndex, instance.exports.rpcs3_spu_run_chain_wgsl);
+      table.set(rpcs3TableIdx(table, part.wgslChainIndex), instance.exports.rpcs3_spu_run_chain_wgsl);
     }
   }
   self.__rpcs3SpuAotReady = true;
@@ -515,12 +516,11 @@ function rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, tab
   return name ? instance.exports[name.name] : instance;
 }
 // A compiled block reaches another through the function table, so a slot the runtime tier may
-// publish while this worker is inside compiled code has to be callable already: the whole region is
-// reserved here and every free slot answers with the stub that hands the block back to the
-// interpreter, which then places what the registry has grown by.
+// publish as directly callable while this worker is inside compiled code has to be present.
+// The shared dispatch page tags entries past this prefix for worker-local placement on first use.
 function rpcs3ReserveHotRegion(table) {
   const base = wasmExports["rpcs3_web_hot_table_base"]() >>> 0;
-  const limit = wasmExports["rpcs3_web_hot_table_limit"]() >>> 0;
+  const limit = wasmExports["rpcs3_web_hot_table_direct_limit"]() >>> 0;
   if (!base) { self.__rpcs3HotRegionReserved = false; return; }
   let len = rpcs3TableLen(table);
   if (self.__rpcs3HotRegionReserved && len >= limit) return;
@@ -555,20 +555,18 @@ function rpcs3PpuHotSyncImpl() {
       const raw = new BigUint64Array(wasmMemory.buffer, info, 7);
       const index = Number(raw[0]), pointer = Number(raw[1]), size = Number(raw[2]),
         elemBase = Number(raw[3]), tableSize = Number(raw[4]), memoryBase = Number(raw[5]), importsTable = Number(raw[6]);
-      const module = self.__rpcs3SharedHotModules?.get(placed)
-        ?? new WebAssembly.Module(new Uint8Array(wasmMemory.buffer, pointer, size).slice());
-      const need = Math.max(index ? index + 1 : 0, elemBase + tableSize);
-      const curLen = rpcs3TableLen(table);
-      if (curLen < need) rpcs3TableGrow(table, need - curLen);
-      const instantiated = rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, table);
-      if (index) {
-        table.set(rpcs3TableIdx(table, index), instantiated);
-        if (index > maxIndex) maxIndex = index;
-      } else if (elemBase + tableSize > 0) {
-        const shardMax = (elemBase + tableSize - 1) >>> 0;
-        if (shardMax > maxIndex) maxIndex = shardMax;
+      // A targeted placement can get ahead of this contiguous sync cursor.
+      if (!placedSet.has(placed)) {
+        const module = self.__rpcs3SharedHotModules?.get(placed)
+          ?? new WebAssembly.Module(new Uint8Array(wasmMemory.buffer, pointer, size).slice());
+        const need = Math.max(index ? index + 1 : 0, elemBase + tableSize);
+        const curLen = rpcs3TableLen(table);
+        if (curLen < need) rpcs3TableGrow(table, need - curLen);
+        const instantiated = rpcs3InstantiatePpuSide(module, elemBase, memoryBase, importsTable, table);
+        if (index) table.set(rpcs3TableIdx(table, index), instantiated);
+        placedSet.add(placed);
       }
-      placedSet.add(placed);
+      maxIndex = Math.max(maxIndex, index || (elemBase + tableSize - 1));
       self.__rpcs3PpuHotPlaced = placed + 1;
       self.__rpcs3PpuHotMaxIndex = maxIndex;
       if ((self.__rpcs3PpuHotLogged = (self.__rpcs3PpuHotLogged | 0) + 1) <= 40) console.log(`[rpcs3 ppu recomp] worker placed entry ${placed} at table ${index || `${elemBase}+${tableSize}`} (table length ${table.length}, ${size} bytes)`);
@@ -596,7 +594,12 @@ function rpcs3PpuHotEnsureImpl(targetIndex, outSpanPtr) {
   // A sync can place a whole-module shard without visiting Ensure. Conversely, a
   // table slot can still be the unplaced stub after bookkeeping was initialized,
   // so the actual function-table entry is the authority before dispatch uses it.
-  if (!placedSet.has(entryIdx) || targetIndex >= rpcs3TableLen(table) || table.get(rpcs3TableIdx(table, targetIndex)) === unplaced) {
+  const ready = () => {
+    if (targetIndex >= rpcs3TableLen(table)) return false;
+    const fn = table.get(rpcs3TableIdx(table, targetIndex));
+    return fn != null && fn !== unplaced;
+  };
+  if (!placedSet.has(entryIdx) || !ready()) {
     try {
       const module = self.__rpcs3SharedHotModules?.get(entryIdx)
         ?? new WebAssembly.Module(new Uint8Array(wasmMemory.buffer, pointer, size).slice());
@@ -608,7 +611,6 @@ function rpcs3PpuHotEnsureImpl(targetIndex, outSpanPtr) {
         table.set(rpcs3TableIdx(table, index), instantiated);
       }
       placedSet.add(entryIdx);
-      self.__rpcs3PpuHotPlaced = placedSet.size;
       if ((self.__rpcs3PpuHotLogged = (self.__rpcs3PpuHotLogged | 0) + 1) <= 16) {
         console.log(`[rpcs3 ppu recomp] worker placed shard ${entryIdx} at table ${index || `${elemBase}+${tableSize}`} (${size} bytes)`);
       }
@@ -617,7 +619,7 @@ function rpcs3PpuHotEnsureImpl(targetIndex, outSpanPtr) {
       throw err;
     }
   }
-  if (targetIndex >= rpcs3TableLen(table) || table.get(rpcs3TableIdx(table, targetIndex)) === unplaced) {
+  if (!ready()) {
     placedSet.delete(entryIdx);
     return 0;
   }
@@ -628,7 +630,7 @@ function rpcs3PpuHotEnsureImpl(targetIndex, outSpanPtr) {
   }
   return 1;
 }
-Module["rpcs3PpuHotStats"] = () => ({ placedHere: self.__rpcs3PpuHotPlaced >>> 0, count: wasmExports["rpcs3_web_ppu_hot_count"]() >>> 0 });
+Module["rpcs3PpuHotStats"] = () => ({ placedHere: self.__rpcs3PlacedEntries?.size ?? 0, count: wasmExports["rpcs3_web_ppu_hot_count"]() >>> 0 });
 
 Module["rpcs3ShareHotModule"] = (slot, wasmMod) => {
   if (!(wasmMod instanceof WebAssembly.Module)) return;

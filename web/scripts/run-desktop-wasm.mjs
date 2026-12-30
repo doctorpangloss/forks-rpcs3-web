@@ -153,6 +153,7 @@ function parseArgs(argv) {
     else if (a === "--no-auto-recomp") opts.autoRecomp = false;
     else if (a === "--strict-aot") opts.strictAot = true;
     else if (a === "--ppu-inline-writes") opts.ppuInlineWrites = true;
+    else if (a === "--ppu-link-reserve" && argv[i + 1]) opts.ppuLinkReserve = Number(argv[++i]);
     else if (a === "--spu-wgsl") opts.spuWgsl = true;
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
     else if (a === "--spu-mlaa-mode" && argv[i + 1]) opts.spuMlaaMode = argv[++i];
@@ -692,6 +693,7 @@ async function main() {
       tracePc: opts.tracePc,
       watchAddress: opts.watchAddress,
       ppuStoreHistory: opts.ppuStoreHistory,
+      ppuLinkReserve: opts.ppuLinkReserve,
       watchTocThread: opts.watchTocThread,
       watchSpuDmaAddress: opts.watchSpuDmaAddress,
       watchSpuDmaLs: opts.watchSpuDmaLs,

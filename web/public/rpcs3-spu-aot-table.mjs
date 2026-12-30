@@ -1,5 +1,5 @@
 import { dylinkInfo } from "./wasm-dylink.mjs";
-import { broadcastAotLoad, openAotBundle } from "./rpcs3-aot-workers.mjs";
+import { aotMemory, broadcastAotLoad, openAotBundle } from "./rpcs3-aot-workers.mjs";
 export { dylinkInfo } from "./wasm-dylink.mjs";
 // Loads a title's compiled SPU programs into RPCS3's function tables so the SPU
 // pthreads call them directly (web/host/rpcs3_web_pre.js holds the per-worker
@@ -11,6 +11,8 @@ export { dylinkInfo } from "./wasm-dylink.mjs";
 // Imports the SPU LLVM translator emits in wasm mode, bound to the runtime's
 // direct dispatch exports (the native link table binds the same helpers).
 const bindings = Object.freeze({
+  fma: "rpcs3_web_libcall_fma",
+  fmaf: "rpcs3_web_libcall_fmaf",
   spu_escape: "rpcs3_web_spu_direct_escape",
   spu_dispatch: "rpcs3_web_spu_direct_dispatch",
   spu_dispatcher: "rpcs3_web_spu_direct_dispatcher_address",
@@ -119,7 +121,21 @@ export async function loadSpuAotBundle({
 
   const table = mainInstance.exports.__indirect_function_table;
   if (!(table instanceof WebAssembly.Table)) throw new Error("the runtime did not export its function table");
-  const tableBase = table.length;
+  const tableBase = Number(table.length);
+  const { pointer, allocate } = aotMemory(module, "SPU");
+  function registerWords(name, words, entries, result = null) {
+    if (!words.length) return;
+    const address = allocate(words.length * 4);
+    try {
+      new Uint32Array(mainMemory.buffer, address, words.length).set(words);
+      const native = module[`_${name}_native`];
+      if (native) return native(pointer(address), entries);
+      if (address > 0xffff_ffff) throw new Error("SPU AOT registration above 4 GiB requires a newer runtime");
+      return module.ccall(name, result, ["number", "number"], [address, entries]);
+    } finally {
+      module._free(pointer(address));
+    }
+  }
   let cursor = tableBase;
   const parts = [];
   const pairs = [];
@@ -171,15 +187,15 @@ export async function loadSpuAotBundle({
     const align = Math.max(1, 1 << info.memoryAlign);
     let memoryBase = 0;
     if (info.memorySize > 0) {
-      const allocation = module._malloc(info.memorySize + align) >>> 0;
-      memoryBase = (allocation + align - 1) & ~(align - 1);
+      const allocation = allocate(info.memorySize + align);
+      memoryBase = Math.ceil(allocation / align) * align;
       new Uint8Array(mainMemory.buffer, memoryBase, info.memorySize).fill(0);
     }
     let stackPool = null;
     if (imports.some((entry) => entry.kind === "global" && entry.name === "__stack_pointer")) {
       const slots = 64;
       const bytes = 65536;
-      const base = module._malloc(16 + slots * bytes) >>> 0;
+      const base = allocate(16 + slots * bytes);
       new Uint8Array(mainMemory.buffer, base, 16).fill(0);
       stackPool = { base, slots, bytes };
     }
@@ -219,8 +235,7 @@ export async function loadSpuAotBundle({
       return { ...region, targets, index: cursor++ };
     });
     const useRegions = regions && regionEntries.length > 0;
-    const regionMap = useRegions ? module._malloc(names.length * 4) >>> 0 : 0;
-    if (useRegions && !regionMap) throw new Error("SPU region map allocation failed");
+    const regionMap = useRegions ? allocate(names.length * 4) : 0;
     if (regionMap) {
       const map = new Uint32Array(mainMemory.buffer, regionMap, names.length);
       map.fill(0);
@@ -264,14 +279,7 @@ export async function loadSpuAotBundle({
   const load = { initializeRegionAliases: true, tableBase, tableSize: cursor - tableBase, parts, bindings: boundNames };
   if (kernels?.length) {
     const addresses = Uint32Array.from(kernels.flatMap(({ entryPc, inputWords }) => [entryPc, inputWords[0]]));
-    const address = module._malloc(addresses.byteLength);
-    if (!address) throw new Error("could not allocate SPU WGSL entries");
-    try {
-      new Uint32Array(mainMemory.buffer, address, addresses.length).set(addresses);
-      module.ccall("rpcs3_web_spu_wgsl_register", null, ["number", "number"], [address, kernels.length]);
-    } finally {
-      module._free(address);
-    }
+    registerWords("rpcs3_web_spu_wgsl_register", addresses, kernels.length);
     load.wgsl = { runtimeUrl: new URL("./rpcs3-spu-wgsl-runtime.mjs", import.meta.url).href, entries: kernels };
     const regions = kernels.filter(({ maxCycles }) => maxCycles !== undefined).length;
     const packed = kernels.filter((kernel) => kernel.packedCounters).length;
@@ -293,14 +301,14 @@ export async function loadSpuAotBundle({
   for (const part of chainEnabled ? parts : []) {
     const values = [part.exportBase, part.exportBase + part.exportCount, part.chainIndex];
     if (part.wgslChainIndex) {
-      values.push(part.profileIndex, part.regionMap || 0, Number(Boolean(part.regionMap && manifest.chainAbi >= 5)), part.wgslChainIndex);
+      values.push(part.profileIndex, pointer(part.regionMap || 0), Number(Boolean(part.regionMap && manifest.chainAbi >= 5)), part.wgslChainIndex);
       if (!module.ccall("rpcs3_web_spu_register_chain_span_wgsl", "number", values.map(() => "number"), values)) {
         throw new Error("runtime rejected SPU WGSL chain module bounds");
       }
       continue;
     }
     if (part.profileIndex || part.regionMap) values.push(part.profileIndex);
-    if (part.regionMap) values.push(part.regionMap);
+    if (part.regionMap) values.push(pointer(part.regionMap));
     if (part.chainIndex && !module.ccall(part.regionMap ? regionRegister : part.profileIndex ? "rpcs3_web_spu_register_chain_span_v2" : "rpcs3_web_spu_register_chain_span", "number",
       values.map(() => "number"), values)) {
       throw new Error("runtime rejected SPU chain module bounds");
@@ -308,10 +316,7 @@ export async function loadSpuAotBundle({
   }
   const wgslChains = chainEnabled ? parts.filter(({ wgslChainIndex }) => wgslChainIndex).length : 0;
   if (wgslChains) log(`SPU AOT bundle: installed ${wgslChains} WGSL chain runners`);
-  const pairBytes = module._malloc(pairs.length * 4) >>> 0;
-  new Uint32Array(mainMemory.buffer, pairBytes, pairs.length).set(pairs);
-  module.ccall("rpcs3_web_spu_aot_register_many", null, ["number", "number"], [pairBytes, pairs.length / 2]);
-  module._free(pairBytes);
+  registerWords("rpcs3_web_spu_aot_register_many", pairs, pairs.length / 2);
   if (!range) {
     for (const { signature, extent, entries } of manifest.overlays ?? []) {
       if (!Array.isArray(signature) || signature.length !== 4 || !signature.every(Number.isInteger) ||
@@ -329,16 +334,7 @@ export async function loadSpuAotBundle({
         }
         words.set([offset, target, opcode], 5 + index * 3);
       });
-      const address = module._malloc(words.byteLength) >>> 0;
-      if (!address) throw new Error("SPU overlay allocation failed");
-      try {
-        new Uint32Array(mainMemory.buffer, address, words.length).set(words);
-        if (!module.ccall("rpcs3_web_spu_aot_register_overlay", "number", ["number", "number"], [address, entries.length])) {
-          throw new Error("runtime rejected SPU overlay");
-        }
-      } finally {
-        module._free(address);
-      }
+      if (!registerWords("rpcs3_web_spu_aot_register_overlay", words, entries.length, "number")) throw new Error("runtime rejected SPU overlay");
     }
   }
   const populateMs = performance.now() - populateStartedAt;
