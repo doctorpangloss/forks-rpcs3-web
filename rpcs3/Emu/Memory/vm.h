@@ -106,10 +106,11 @@ namespace vm
 	void web_track_stream_page_versions(u32 addr, u32 size) noexcept;
 	void web_untrack_stream_page_versions(u32 addr, u32 size) noexcept;
 	// Two-level per-4 KiB page-epoch / active-reservation bypass table covering the hot
-	// 512 MiB guest range (0x00000000..0x20000000). Bit layout:
+	// first GiB of guest memory (0x00000000..0x40000000). Bit layout:
 	//   [63:24] epoch (40 bits)
 	//   [23:12] active_ll_or_waiter refcount (12 bits)
-	//   [11:0]  active_dma_writers refcount (12 bits)
+	//   [11]    exclusive page-copy PUT in progress
+	//   [10:0]  transfers participating in the line-lock protocol
 	static constexpr u32 web_page_rsrv_pages = 0x40000;
 	static constexpr u64 web_page_rsrv_writer_mask = 0xfffull;
 	static constexpr u64 web_page_rsrv_waiter_inc = 1ull << 12;

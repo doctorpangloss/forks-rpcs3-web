@@ -2,6 +2,9 @@
 #include "vm_locking.h"
 #include "vm_ptr.h"
 #include "vm_reservation.h"
+#ifdef RPCS3_WEB
+#include "WebDmaPage.h"
+#endif
 
 #include "Utilities/Thread.h"
 #include "Utilities/address_range.h"
@@ -95,6 +98,9 @@ namespace vm
 	std::array<std::atomic<u32>, 0x8000> g_web_version_tracked{};
 	std::array<std::atomic<u32>, 0x8000> g_web_stream_version_tracked{};
 	std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state{};
+	static_assert(web_page_rsrv_writer_mask == (web_dma_page::exclusive | web_dma_page::shared_mask));
+	static_assert(web_page_rsrv_waiter_mask == web_dma_page::reservation_mask);
+	static_assert(web_page_rsrv_epoch_inc == web_dma_page::epoch);
 	std::array<std::atomic<u64>, 1024> g_web_flat_rw_64k{};
 	std::array<std::atomic<u64>, 16384> g_web_flat_fast_write_4k{};
 #ifdef RPCS3_WEB
@@ -128,6 +134,7 @@ namespace vm
 				if (page < web_page_rsrv_pages)
 				{
 					const u64 prev = g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_waiter_inc | web_page_rsrv_epoch_inc, std::memory_order_seq_cst);
+					web_dma_page::wait_for_put(g_web_page_rsrv_state[page], prev);
 					if ((prev & web_page_rsrv_waiter_mask) == 0)
 					{
 						web_refresh_write_page(page);

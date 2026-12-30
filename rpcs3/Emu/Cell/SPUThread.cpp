@@ -6,6 +6,9 @@
 #include "Emu/Memory/vm.h"
 #include "Emu/Memory/vm_ptr.h"
 #include "Emu/Memory/vm_reservation.h"
+#ifdef RPCS3_WEB
+#include "Emu/Memory/WebDmaPage.h"
+#endif
 
 #include "Loader/ELF.h"
 #include "Emu/VFS.h"
@@ -1902,7 +1905,8 @@ struct spu_web_reservation_waiter
 			slot = vm::web_spu_waiter_slot(addr);
 			if ((addr >> 12) < vm::web_page_rsrv_pages)
 			{
-				vm::g_web_page_rsrv_state[addr >> 12].fetch_add(vm::web_page_rsrv_waiter_inc | vm::web_page_rsrv_epoch_inc, std::memory_order_seq_cst);
+				auto& page = vm::g_web_page_rsrv_state[addr >> 12];
+				vm::web_dma_page::wait_for_put(page, page.fetch_add(vm::web_page_rsrv_waiter_inc | vm::web_page_rsrv_epoch_inc, std::memory_order_seq_cst));
 			}
 			vm::web_set_write_page_waiter(addr, true);
 			vm::web_register_spu_active_waiter(addr);
@@ -2603,20 +2607,12 @@ extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
 		if (!((vm::g_web_flat_fast_write_4k[p >> 6].load(std::memory_order_acquire) >> (p & 63u)) & 1ull))
 			return false;
 	}
-	for (u32 i = 0; i < pcount; ++i)
-	{
-		const u64 prev = vm::g_web_page_rsrv_state[p0 + i].fetch_add(1u, std::memory_order_acq_rel);
-		if ((prev & vm::web_page_rsrv_waiter_mask) != 0)
-		{
-			for (u32 j = 0; j <= i; ++j)
-				vm::g_web_page_rsrv_state[p0 + j].fetch_sub(1u, std::memory_order_release);
-			return false;
-		}
-	}
+	if (!vm::web_dma_page::try_put_range(vm::g_web_page_rsrv_state.data() + p0, pcount))
+		return false;
 	std::memcpy(guest_ptr, spu.ls + lsa, sz);
 	for (u32 i = 0; i < pcount; ++i)
 	{
-		vm::g_web_page_rsrv_state[p0 + i].fetch_add(vm::web_page_rsrv_epoch_inc - 1u, std::memory_order_release);
+		vm::web_dma_page::end_put(vm::g_web_page_rsrv_state[p0 + i]);
 	}
 	return true;
 #else
@@ -2702,17 +2698,15 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 				}
 				else
 				{
-					const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
-					if ((prev & vm::web_page_rsrv_waiter_mask) == 0
-						&& vm::g_web_write_page_watches[first_page].load(std::memory_order_acquire) == 0
-						&& !(vm::g_pages[first_page].load() & (1u << 2))) [[likely]]
+					if (vm::g_web_write_page_watches[first_page].load(std::memory_order_acquire) == 0
+						&& !(vm::g_pages[first_page].load() & (1u << 2))
+						&& vm::web_dma_page::try_put(page_state)) [[likely]]
 					{
 						std::memcpy(destination, source, size);
-						page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
+						vm::web_dma_page::end_put(page_state);
 						vm::web_note_write_page(first_page);
 						return 0;
 					}
-					page_state.fetch_sub(1, std::memory_order_release);
 				}
 			}
 			else if (last_page < vm::web_page_rsrv_pages)
@@ -2763,16 +2757,14 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 						const u32 page = ea >> 12;
 						const u32 chunk = std::min<u32>(size, 0x1000u - (ea & 0xfffu));
 						auto& page_state = vm::g_web_page_rsrv_state[page];
-						const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
-						if ((prev & vm::web_page_rsrv_waiter_mask) != 0
-							|| vm::g_web_write_page_watches[page].load(std::memory_order_acquire) != 0
-							|| (vm::g_pages[page].load() & (1u << 2))) [[unlikely]]
+						if (vm::g_web_write_page_watches[page].load(std::memory_order_acquire) != 0
+							|| (vm::g_pages[page].load() & (1u << 2))
+							|| !vm::web_dma_page::try_put(page_state)) [[unlikely]]
 						{
-							page_state.fetch_sub(1, std::memory_order_release);
 							break;
 						}
 						std::memcpy(destination, source, chunk);
-						page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
+						vm::web_dma_page::end_put(page_state);
 						vm::web_note_write_page(page);
 						ea += chunk;
 						destination += chunk;
@@ -2787,6 +2779,13 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 			}
 		}
 	}
+
+	// Page-copy owners do not touch the 128-byte reservation stamps. Join
+	// their protocol before falling back to those stamps, including a
+	// partially completed multi-page PUT, retries and traced transfers.
+	const u32 first = std::min(ea >> 12, vm::web_page_rsrv_pages);
+	const u32 limit = static_cast<u32>(std::min<u64>((u64{ea} + size + 4095) >> 12, vm::web_page_rsrv_pages));
+	vm::web_dma_page::line_access<u64, IsGet> pages(vm::g_web_page_rsrv_state.data() + first, limit - first);
 
 	const auto copy_line = [&]<u32 FixedSize>(u32 partial_size = 0)
 	{
@@ -7525,22 +7524,20 @@ bool spu_thread::do_list_transfer(spu_mfc_cmd& args)
 								++end;
 							}
 							auto& page_state = vm::g_web_page_rsrv_state[page];
-							const u64 prev = page_state.fetch_add(1, std::memory_order_acq_rel);
-							if ((prev & vm::web_page_rsrv_waiter_mask) == 0
-								&& vm::g_web_write_page_watches[page].load(std::memory_order_acquire) == 0
-								&& !(vm::g_pages[page].load() & (1u << 2))) [[likely]]
+							if (vm::g_web_write_page_watches[page].load(std::memory_order_acquire) == 0
+								&& !(vm::g_pages[page].load() & (1u << 2))
+								&& vm::web_dma_page::try_put(page_state)) [[likely]]
 							{
 								for (u32 k = i; k < end; ++k)
 								{
 									const u32 lsa = arg_lsa + k * stride + (items[k].ea & 0xf);
 									std::memcpy(dsts[k], ls + lsa, element_size);
 								}
-								page_state.fetch_add(vm::web_page_rsrv_epoch_inc - 1, std::memory_order_release);
+								vm::web_dma_page::end_put(page_state);
 								vm::web_note_write_page(page);
 								i = end;
 								continue;
 							}
-							page_state.fetch_sub(1, std::memory_order_release);
 						}
 						const u32 lsa = arg_lsa + i * stride + (ea0 & 0xf);
 						spu_web_copy_dma<false>(this, ea0, lsa, dsts[i], ls + lsa, element_size);
