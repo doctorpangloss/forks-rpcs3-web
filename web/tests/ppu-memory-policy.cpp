@@ -40,6 +40,20 @@ int main()
 		{w->getArg(0), w->getArg(1), w->getArg(2)});
 	b.CreateRetVoid();
 
+	// One large function with individually small scalar and vector store
+	// lists must not exhaust the guard budget of either neighbour.
+	auto* wide = function("wide", b.getVoidTy(), {ea});
+	for (unsigned i = 0; i <= wasm_codegen::max_guarded_vm_sites_per_kind; ++i)
+	{
+		auto* address = wide->getArg(0);
+		auto* value = b.CreateCall(m.getFunction("rpcs3_web_vm_read32_raw"), {address});
+		if (i % 2)
+			b.CreateCall(m.getFunction("rpcs3_web_vm_write128_parts"), {address, b.CreateZExt(value, i64), b.getInt64(i)});
+		else
+			b.CreateCall(m.getFunction("rpcs3_web_vm_write32_raw"), {address, b.CreateAdd(value, b.getInt32(i))});
+	}
+	b.CreateRetVoid();
+
 	auto* r = function("readLane", i64, {ea, ea});
 	auto* read64 = m.getFunction("rpcs3_web_vm_read64_raw");
 	auto* lo = b.CreateCall(read64, {r->getArg(0)});
@@ -50,7 +64,7 @@ int main()
 
 	if (wasm_codegen::preserve_ordered_vm_reads(m) != 4 ||
 		wasm_codegen::inline_vm_reads(m, true) != 6 || wasm_codegen::inline_vm_writes(m, true) != 5 ||
-		m.getGlobalVariable("__rpcs3_guest_flat_base"))
+		m.getGlobalVariable("__rpcs3_guest_flat_base") || wide->size() != 1)
 		return 1;
 	for (const char* table : {"__rpcs3_guest_pages", "__rpcs3_guest_write_pages"})
 	{

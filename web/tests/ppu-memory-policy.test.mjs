@@ -56,6 +56,15 @@ test("paged wasm64 guest uses 32-bit EAs, 64-bit host pages, and precise slow pa
     slot("__rpcs3_guest_pages", ea, base);
     slot("__rpcs3_guest_pages", alias, base);
     slot("__rpcs3_guest_write_pages", ea, base);
+    w.wide(ea);
+    assert.equal(calls.length, 2050);
+    for (let i = 0; i < 1025; ++i) {
+      assert.deepEqual(calls[2 * i], ["rpcs3_web_vm_read32_raw", ea]);
+      assert.deepEqual(calls[2 * i + 1], i % 2
+        ? ["rpcs3_web_vm_write128_parts", ea, 123n, BigInt(i)]
+        : ["rpcs3_web_vm_write32_raw", ea, 123 + i]);
+    }
+    calls.length = 0;
     for (const width of [8, 16, 32, 64]) {
       const bytes = width / 8;
       const value = width === 64 ? 0x1122334455667788n : 97;

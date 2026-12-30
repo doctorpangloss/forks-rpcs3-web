@@ -38,9 +38,9 @@ test("Memory64: build-title-aot.mjs accepts wasm64 target manifests", () => {
 
 test("Memory64: build-monolithic-title.mjs forwards --memory64 to build-title-aot.mjs", () => {
   const src = read("web/scripts/build-monolithic-title.mjs");
-  const spuArgsIdx = src.indexOf("const spuArgs = [");
-  const spuArgsBlock = src.slice(spuArgsIdx, spuArgsIdx + 600);
-  assert.match(spuArgsBlock, /memory64/, "build-monolithic-title.mjs must forward --memory64 to build-title-aot.mjs");
+  const spuArgsBlock = src.match(/const spuArgs = \[([\s\S]*?)\n\];/)?.[1] ?? "";
+  assert.match(spuArgsBlock, /memory64\s*\?\s*\["--memory64"\]/,
+    "build-monolithic-title.mjs must forward --memory64 to build-title-aot.mjs");
 });
 
 test("Memory64: build-spu-aot-bundle.mjs parameterizes target triple for --memory64", () => {

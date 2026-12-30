@@ -1595,6 +1595,13 @@ namespace wasm_codegen
 		call_lo->eraseFromParent();
 	}
 
+	// Each guarded access splits the block into fast and slow paths. A single
+	// long sequence of lmw/stmw can expand to tens of thousands of diamonds
+	// before LLVM structures the Wasm CFG. Leave such accesses as the original
+	// VM calls. Budget reads and writes separately, per function, so a large
+	// function cannot suppress the fast path in the rest of the shard.
+	inline constexpr std::size_t max_guarded_vm_sites_per_kind = 1024;
+
 	// Expand rpcs3_web_vm_read{8,16,32,64}_raw calls into inline guest-page table lookups
 	// over @__rpcs3_guest_pages with fallback to the helper for unmapped or page-straddling reads.
 	inline unsigned inline_vm_reads(llvm::Module& module, bool paged_memory = false)
@@ -1681,6 +1688,8 @@ namespace wasm_codegen
 		}
 		std::vector<llvm::CallInst*> calls;
 		for (auto& function : module)
+		{
+			const auto begin = calls.size();
 			for (auto& block : function)
 				for (auto& inst : block)
 					if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst))
@@ -1694,6 +1703,9 @@ namespace wasm_codegen
 								if (!call->getMetadata("rpcs3.ordered_read")) calls.push_back(call);
 							}
 						}
+			if (calls.size() - begin > max_guarded_vm_sites_per_kind)
+				calls.resize(begin);
+		}
 		if (calls.empty()) return 0;
 
 		auto& ctx = module.getContext();
@@ -2103,6 +2115,8 @@ namespace wasm_codegen
 			std::vector<llvm::CallInst*> flat_calls;
 			std::vector<llvm::CallInst*> flat_calls128;
 			for (auto& function : module)
+			{
+				const auto begin = flat_calls.size(), begin128 = flat_calls128.size();
 				for (auto& block : function)
 					for (auto& inst : block)
 						if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst))
@@ -2117,6 +2131,12 @@ namespace wasm_codegen
 									&& call->arg_size() == 3 && call->getType()->isVoidTy())
 									flat_calls128.push_back(call);
 							}
+				if (flat_calls.size() - begin + (flat_calls128.size() - begin128) > max_guarded_vm_sites_per_kind)
+				{
+					flat_calls.resize(begin);
+					flat_calls128.resize(begin128);
+				}
+			}
 			const auto lower_guarded_store = [&](llvm::CallInst* call, uint32_t width, bool is_vec128)
 			{
 				auto* orig_bb = call->getParent();
@@ -2202,6 +2222,8 @@ namespace wasm_codegen
 		std::vector<llvm::CallInst*> calls;
 		std::vector<llvm::CallInst*> calls128;
 		for (auto& function : module)
+		{
+			const auto begin = calls.size(), begin128 = calls128.size();
 			for (auto& block : function)
 				for (auto& inst : block)
 					if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst))
@@ -2220,6 +2242,12 @@ namespace wasm_codegen
 								calls128.push_back(call);
 							}
 						}
+			if (calls.size() - begin + (calls128.size() - begin128) > max_guarded_vm_sites_per_kind)
+			{
+				calls.resize(begin);
+				calls128.resize(begin128);
+			}
+		}
 		if (calls.empty() && calls128.empty()) return 0;
 
 		auto& ctx = module.getContext();
