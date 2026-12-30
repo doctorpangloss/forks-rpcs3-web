@@ -25,6 +25,9 @@ const statusElement = document.querySelector("#status");
 const detailElement = document.querySelector("#detail");
 const search = new URLSearchParams(location.search);
 const pageEpochMs = performance.timeOrigin;
+const displayClock = search.get("presentationYield") === "raf" && typeof SharedArrayBuffer === "function"
+  ? new Int32Array(new SharedArrayBuffer(4)) : undefined;
+const surfaceSamples = [];
 const bootPath = search.get("boot");
 const keys = new Set();
 const touches = new Map();
@@ -129,6 +132,10 @@ function startRafMeter() {
   if (rafLoopId) return;
   const tick = (rafTs) => {
     if (stopped) { rafLoopId = 0; return; }
+    if (displayClock) {
+      Atomics.add(displayClock, 0, 1);
+      Atomics.notify(displayClock, 0, 1);
+    }
     const deltaPresented = presentedFrames - lastNotificationCount;
     if (deltaPresented > 0) {
       if (lastNotificationRafTs !== null && search.has("benchmark") && notificationSamples.length < benchmarkLimit) {
@@ -262,6 +269,8 @@ function updateStatus(frame) {
     ppuAotDispatches: frame.ppuAotDispatches ?? frame.ppuAotTable?.dispatches,
     ppuDirectHleCalls: frame.ppuDirectHleCalls,
     ppuFirmwareHleCalls: frame.ppuFirmwareHleCalls,
+    spursHleInitializations: frame.spursHleInitializations,
+    spursJobChainHleCreations: frame.spursJobChainHleCreations,
     spursTasksetHleCreations: frame.spursTasksetHleCreations,
     spursHandlerHleEntries: frame.spursHandlerHleEntries,
     spuAotDispatches: frame.spuAotTable?.dispatches,
@@ -432,6 +441,11 @@ async function start() {
       return;
     }
     if (event.data?.type === "runtime-gpu-done") {
+      if (search.has("surfaceTiming") && Number.isFinite(event.data.origin) && surfaceSamples.length < benchmarkLimit) {
+        const { frame, submitMs, doneMs, origin, waitMs } = event.data;
+        surfaceSamples.push({ flipId: frame + 1, submit: origin - pageEpochMs + submitMs,
+          done: origin - pageEpochMs + doneMs, waitMs });
+      }
       fpsMeter.onGpuDone(event.data.doneMs ?? performance.now(), event.data.submitMs);
       return;
     }
@@ -478,6 +492,8 @@ async function start() {
     spuProfileEndFlip: plan.spuProfileEndFlip,
     spuDispatchCache: search.get("spuDispatchCache") !== "0",
     spuExecutionSlices: search.get("spuExecutionSlices") !== "0",
+    spursJobChainHle: search.get("spursJobChainHle") !== "0",
+    spursFirmwareAot: search.get("spursFirmwareAot") === "1",
     spuAotRegions: search.get("spuAotRegions") !== "0",
     spuWgsl: search.get("spuWgsl") === "1",
     spuMlaaMode: options.spuMlaaMode,
@@ -487,8 +503,10 @@ async function start() {
     ppuReturnDispatch: search.get("ppuReturnDispatch") === "1",
     ppuInlineReads: search.get("ppuInlineReads") === "1",
     ppuInlineWrites: options.ppuInlineWrites === true,
+    ppuLinkReserve: search.has("ppuLinkReserve") ? Number(search.get("ppuLinkReserve")) : undefined,
     bindGroupCache: search.get("bindGroupCache") !== "0",
     presentationYield: search.get("presentationYield") ?? undefined,
+    displayClock,
     preferGpuCompletion: preferGpuCompletion(navigator, plan.transfer),
     capture: plan.capture,
     llvmCompilerUrl: search.get("llvmCompiler") || undefined,
@@ -523,20 +541,28 @@ async function stop(options = {}) {
   if (!active) return;
   const saveState = Boolean(options?.saveState || search.get("saveState") === "1");
   const saveStatePath = options?.saveStatePath || search.get("saveStatePath") || "";
+  const stages = [];
+  const progress = ({ data }) => {
+    if (data?.type === "runtime-stopping") stages.push([data.stage, data.ms]);
+  };
+  active.addEventListener("message", progress);
   let report;
   try {
     report = await requestRuntime(
       active,
-      { type: "shutdown", saveState, saveStatePath },
+      { type: "shutdown", saveState, saveStatePath, reportProgress: true },
       "runtime-shutdown",
       saveState ? 60_000 : 8_000,
     );
   }
   catch (error) { report = { ok: false, timedOut: true, detail: error instanceof Error ? error.message : String(error) }; }
-  finally { active.terminate(); }
+  finally {
+    active.removeEventListener("message", progress);
+    active.terminate();
+  }
   worker = undefined;
   currentStatus = { ...currentStatus, state: "stopped" };
-  return report;
+  return { ...report, stages };
 }
 
 for (const type of ["keydown", "keyup"]) {
@@ -614,6 +640,7 @@ window.__rpcs3Playable = {
   status: () => ({ ...currentStatus, workerErrorCount: workerErrors.length }),
   benchmark: () => ({ schemaVersion: 5, frames: benchmarkFrames.slice(), flipSamples: flipSamples.slice(), notificationSamples: notificationSamples.slice(), flipTimings: flipTimings.slice(), workerErrors: workerErrors.slice(0, 100), timingDrops: timingDrops + retainedTimingDrops, observationDrops, status: { ...currentStatus } }),
   benchmarkLatest: () => ({ lastFrame: latestFrame, workerErrorCount: workerErrors.length, status: { ...currentStatus } }),
+  surfaceSamples: () => surfaceSamples.slice(),
   setPad: (state) => worker?.postMessage({ type: "pad", state }),
   setClockScale: (percent) => worker?.postMessage({ type: "set-clock-scale", percent }),
   exportInputTrace,
@@ -621,7 +648,8 @@ window.__rpcs3Playable = {
   exportSpuChainEdges: () => worker ? requestRuntime(worker, { type: "spu-chain-edges" }, "spu-chain-edges") : Promise.resolve(undefined),
   exportSpuMisses: () => worker ? requestRuntime(worker, { type: "spu-misses" }, "spu-misses") : Promise.resolve(undefined),
   exportPpuProfile: () => worker ? requestRuntime(worker, { type: "ppu-profile" }, "ppu-profile") : Promise.resolve(undefined),
-  threadSnapshot: () => worker ? requestRuntime(worker, { type: "thread-snapshot" }, "thread-snapshot") : Promise.resolve(undefined),
+  threadSnapshot: (registers = false) => worker ? requestRuntime(worker, { type: "thread-snapshot", registers }, "thread-snapshot") : Promise.resolve(undefined),
+  stallSnapshot: () => worker ? requestRuntime(worker, { type: "stall-snapshot" }, "runtime-stall-snapshot", 3000) : Promise.resolve(undefined),
   // Read back only on an explicit request, outside the measurement window.
   capturePng: () => {
     if (scratch) return scratch.toDataURL("image/png");

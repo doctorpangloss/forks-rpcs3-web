@@ -904,7 +904,12 @@ scope.addEventListener("message", async (event) => {
 
   if (event.data?.type === "shutdown") {
     shuttingDown = true;
+    const shutdownStart = performance.now();
+    const stopping = stage => {
+      if (event.data.reportProgress) scope.postMessage({ type: "runtime-stopping", stage, ms: Math.round(performance.now() - shutdownStart) });
+    };
     try {
+      stopping("requested");
       clearInterval(progressTimer);
       if (hostTaskPromise) {
         try { await hostTaskPromise; } catch {}
@@ -920,13 +925,21 @@ scope.addEventListener("message", async (event) => {
         ? module.ccall("rpcs3_web_mlaa_capture_comparison", "string", [], []) : "";
       const saveState = event.data.saveState === true;
       const stopTimeoutMs = saveState ? 60_000 : 5_000;
+      stopping("stop");
       await module?.ccall(saveState ? "rpcs3_web_save_state" : "rpcs3_web_stop", null, [], []);
+      stopping("join");
       // Emu.Kill is asynchronous. Wait (without blocking this event-loop
       // thread) for RPCS3's threads to exit cooperatively: they record their
       // stack high-water marks on the way out, and a clean exit is what lets
       // the browser release the workers and the shared heap.
       let stoppedCleanly = false;
+      let lastLive;
       while (module && performance.now() - stopStartedAt < stopTimeoutMs) {
+        if (event.data.reportProgress) {
+          const live = module._rpcs3_web_live_thread_count?.() >>> 0;
+          if (live !== lastLive) stopping(`pump-${live}`);
+          lastLive = live;
+        }
         await runHostTasks();
         if (module.ccall("rpcs3_web_is_stopped", "number", [], []) === 1
           && (module.ccall("rpcs3_web_live_thread_count", "number", [], []) >>> 0) === 0) {
@@ -935,6 +948,7 @@ scope.addEventListener("message", async (event) => {
         }
         await new Promise((resolve) => setTimeout(resolve, 10));
       }
+      stopping(stoppedCleanly ? "joined" : "join-timeout");
       spuLlvmPool?.stop();
       spuLlvmPool = null;
       ppuDispatcher?.release();
@@ -997,6 +1011,7 @@ scope.addEventListener("message", async (event) => {
         ? JSON.parse(module.ccall("rpcs3_web_pad_delivery_report", "string", [], [])) : undefined;
       const liveThreadNames = module ? module.ccall("rpcs3_web_live_thread_names", "string", [], []).split("\n").filter(Boolean) : [];
       const keepRuntime = event.data.keepRuntime === true && stoppedCleanly;
+      stopping("release");
       if (!keepRuntime) module?.PThread?.terminateAllThreads();
       scope.postMessage({
         type: "runtime-shutdown",
@@ -1218,7 +1233,7 @@ scope.addEventListener("message", async (event) => {
       module.rpcs3OnFrameHash = (hash) => scope.postMessage({ type: "runtime-frame-hash", hash },
         hash.pixels ? [hash.pixels.buffer] : []);
       module.rpcs3OnPresented = (frame) => scope.postMessage({ type: "runtime-presented", frame });
-      module.rpcs3OnGpuDone = (info) => scope.postMessage({ type: "runtime-gpu-done", frame: info.frame, doneMs: info.doneMs, submitMs: info.submitMs });
+      module.rpcs3OnGpuDone = (info) => scope.postMessage({ ...info, type: "runtime-gpu-done" });
       module.rpcs3OnWorkerError = (err) => {
         const memBytes = (mainMemory ?? module?.wasmMemory ?? module?.HEAPU8)?.buffer?.byteLength ?? 0;
         const heapInfo = memBytes ? ` [wasmHeap=${(memBytes / 1048576).toFixed(1)}MiB]` : "";
@@ -1230,7 +1245,7 @@ scope.addEventListener("message", async (event) => {
       };
       if (!module.__rpcs3GpuWorker) {
         directGpu = await module.rpcs3PrepareGpu(event.data.gpuCanvas, flagAddress, event.data.capture,
-          event.data.presentationYield, event.data.bindGroupCache, event.data.preferGpuCompletion === true);
+          event.data.presentationYield, event.data.bindGroupCache, event.data.preferGpuCompletion === true, event.data.displayClock);
         module.__rpcs3GpuWorker?.addEventListener("message", (gpuEvent) => {
           const err = gpuEvent.data?.rpcs3WorkerError;
           if (typeof err === "string") module.rpcs3OnWorkerError?.(err);

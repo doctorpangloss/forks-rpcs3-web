@@ -664,7 +664,7 @@ Module["rpcs3InstallHotTable"] = (ppuLoad, spuLoad) => {
   return { base, spuBase };
 };
 
-Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield, bindGroupCache = true, preferGpuCompletion = false) => new Promise((resolve, reject) => {
+Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield, bindGroupCache = true, preferGpuCompletion = false, displayClock) => new Promise((resolve, reject) => {
   // Select the default here so older cores can ignore the preference and
   // retain their own supported yield mode during a rolling update.
   presentationYield ??= preferGpuCompletion ? "queue" : "message";
@@ -682,7 +682,7 @@ Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield, bi
     if (!data) return;
     if (data.rpcs3GpuPong && !sentCanvas) {
       sentCanvas = true;
-      worker.postMessage({ rpcs3PrepareGpu: { canvas, capture, presentationYield, bindGroupCache } }, canvas.headless ? [] : [canvas]);
+      worker.postMessage({ rpcs3PrepareGpu: { canvas, capture, presentationYield, bindGroupCache, displayClock } }, canvas.headless ? [] : [canvas]);
     } else if (data.rpcs3GpuReady) {
       clearTimeout(deadline);
       worker.__rpcs3GpuDevice = true;
@@ -937,7 +937,11 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       const bindGroupCache = data.rpcs3PrepareGpu.bindGroupCache !== false;
       self.__rpcs3BindGroupCache = bindGroupCache;
       const presentationYield = data.rpcs3PrepareGpu.presentationYield ?? "message";
-      if (!["timer", "message", "queue"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
+      if (!["timer", "message", "queue", "raf"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
+      self.__rpcs3DisplayClock = data.rpcs3PrepareGpu.displayClock;
+      if (presentationYield === "raf" && !(self.__rpcs3DisplayClock?.buffer instanceof SharedArrayBuffer)) {
+        throw new Error("Frame-aligned presentation requires a shared page clock");
+      }
       self.__rpcs3PresentationYield = presentationYield;
       if (presentationYield !== "timer") {
         // A task boundary lets the transferred canvas publish. A resolved Promise

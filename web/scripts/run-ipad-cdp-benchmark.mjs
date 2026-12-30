@@ -22,7 +22,7 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { emulationRate, playbackCadence, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
+import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -34,6 +34,9 @@ function parseArgs(argv) {
     ppuAot: "",
     spuAot: "",
     ppuInlineWrites: "",
+    ppuLinkReserve: "",
+    spursJobChainHle: "",
+    spursFirmwareAot: "",
     trace: "",
     traceOut: "",
     livePad: "",
@@ -41,6 +44,7 @@ function parseArgs(argv) {
     spuInterpFallback: "0",
     strictAot: "1",
     duration: 150,
+    stallSeconds: 0,
     minDpf: 100,
     recordDelaySec: 6,
     recordSeconds: 25,
@@ -50,6 +54,7 @@ function parseArgs(argv) {
     listOpfs: false,
     inspect: false,
     stop: false,
+    detachStop: false,
     attach: false,
     snapshotDir: "",
     touchProbeSeconds: 0,
@@ -61,6 +66,7 @@ function parseArgs(argv) {
     frameTiming: "",
     presentationYield: "",
     timingOut: "",
+    phaseOut: "",
     spuProfileOut: "",
     captureEvery: 0,
     fromFlip: 0,
@@ -71,6 +77,7 @@ function parseArgs(argv) {
     if (a === "--listOpfs") { opts.listOpfs = true; continue; }
     if (a === "--inspect") { opts.inspect = true; continue; }
     if (a === "--stop") { opts.stop = true; continue; }
+    if (a === "--detachStop") { opts.detachStop = true; continue; }
     if (a === "--attach") { opts.attach = true; continue; }
     if (!a.startsWith("--")) throw new Error(`Unexpected argument ${a}`);
     const key = a.slice(2);
@@ -82,12 +89,20 @@ function parseArgs(argv) {
       !(opts.toFlip === Infinity || Number.isSafeInteger(opts.toFlip))) throw new Error("Invalid flip window");
   if (!["timing", "profile"].includes(opts.telemetry)) throw new Error("Expected --telemetry timing or profile");
   if (!["display", "720p"].includes(opts.surface)) throw new Error("Expected --surface display or 720p");
-  if (!["", "timer", "message", "queue"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+  if (opts.ppuLinkReserve && (!Number.isInteger(+opts.ppuLinkReserve) || +opts.ppuLinkReserve < 0 || +opts.ppuLinkReserve > 585000)) {
+    throw new Error("Invalid --ppuLinkReserve");
+  }
+  for (const key of ["spursJobChainHle", "spursFirmwareAot"]) {
+    if (!["", "0", "1"].includes(opts[key])) throw new Error(`Expected --${key} 0 or 1`);
+  }
+  if (!["", "timer", "message", "queue", "raf"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+  if (opts.presentationYield === "raf" && opts.captureEvery) throw new Error("Frame alignment requires a displayed canvas");
   if (opts.spuProfileOut && opts.telemetry !== "timing") throw new Error("Use timing telemetry with --spuProfileOut");
   if (!["", "1", "waits", "readback"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
   if (opts.timingOut && !opts.attach && !opts.frameTiming && opts.telemetry !== "profile") {
     throw new Error("Use --frameTiming 1 or --frameTiming waits to capture RSX timings");
   }
+  if (!Number.isFinite(opts.stallSeconds) || opts.stallSeconds < 0) throw new Error("Invalid --stallSeconds");
   if (!Number.isFinite(opts.duration) || opts.duration <= 0 || !Number.isSafeInteger(opts.captureEvery) ||
       opts.captureEvery < 0 || !Number.isFinite(opts.probeSeconds) || opts.probeSeconds < 0 || opts.probeSeconds > 120) {
     throw new Error("Invalid duration, capture interval or probe length");
@@ -251,13 +266,37 @@ async function main() {
   await cdp.connect();
   await cdp.send("Runtime.enable");
   await cdp.send("Page.enable");
-  const stopPlayback = () => cdp.evalJson(`(async () => {
+  const stopExpression = `(async () => {
     const player = window.__rpcs3Playable;
     const before = player?.status?.().workingSet;
     const r = await player?.stop?.();
     if (!r) return null;
-    return { ok: r.ok, timedOut: r.timedOut, stopMs: r.stopMs, before, after: r.workingSet };
-  })()`, true, 12000).catch(error => ({ error: error.message }));
+    return { ok: r.ok && r.stoppedCleanly !== false, timedOut: r.timedOut, stopMs: r.stopMs, stages: r.stages,
+      detail: r.detail, liveThreadNames: r.liveThreadNames, before, after: r.workingSet };
+  })()`;
+  async function stopPlayback() {
+    if (!opts.detachStop) return cdp.evalJson(stopExpression, true, 12000).catch(error => ({ error: error.message }));
+    // Some WebKit builds crash in InspectorInstrumentation when destroying
+    // the worker's GPUDevice. Leave the Inspector session before teardown.
+    const armed = await cdp.evalJson(`(() => {
+      if (!window.__rpcs3Playable || window.__rpcs3Playable.status().state === "stopped") return false;
+      window.__rpcs3Stop = { pending: true };
+      setTimeout(() => {
+        window.__rpcs3Stop = (${stopExpression}).catch(error => ({ error: String(error) }));
+      }, 500);
+      return true;
+    })()`, false);
+    if (!armed) return null;
+    cdp.close();
+    await delay(9500);
+    const page = (await listTargets(opts.cdpUrl)).find(p => p.id === target.id);
+    if (!page) throw new Error("Safari removed the tab during shutdown");
+    cdp = new CdpClient(page.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.enable");
+    return cdp.evalJson('window.__rpcs3Stop ?? {error: "Safari replaced the page during shutdown"}', true, 12000);
+  }
   if (opts.stop) {
     const result = await stopPlayback();
     cdp.close();
@@ -321,7 +360,7 @@ async function main() {
     opts.presentationYield = params.get("presentationYield") ?? "";
     opts.captureEvery = params.has("capture") ? Number(params.get("captureEvery") ?? 1) : 0;
     if (!opts.fromFlip) opts.fromFlip = await cdp.evalJson("window.__rpcs3Playable.status().frames", false);
-    for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "spuDecoder", "spuInterpFallback", "strictAot", "trace"]) {
+    for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "spuDecoder", "spuInterpFallback", "strictAot", "trace", "spursJobChainHle", "spursFirmwareAot"]) {
       opts[key] = params.get(key) ?? "";
     }
   }
@@ -344,10 +383,11 @@ async function main() {
     surface: opts.surface,
   });
   if (opts.frameTiming) query.set("frameTiming", opts.frameTiming);
-  for (const key of ["ppuAot", "spuAot", "ppuInlineWrites"]) {
+  for (const key of ["ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "spursJobChainHle", "spursFirmwareAot"]) {
     if (opts[key]) query.set(key, opts[key]);
   }
   if (opts.presentationYield) query.set("presentationYield", opts.presentationYield);
+  if (opts.phaseOut) query.set("surfaceTiming", "1");
   if (opts.spuProfileOut) {
     query.set("spuProfileStartFlip", opts.fromFlip);
     if (Number.isFinite(opts.toFlip)) query.set("spuProfileEndFlip", opts.toFlip);
@@ -406,6 +446,8 @@ async function main() {
   let recordingDone = false;
   let lastStatus = null;
   let sessionInterrupted = false;
+  let lastAdvanceMs = startMs;
+  let stall;
   let driveStep = 0;
   let tekkenMenuDownSent = false;
   let tekkenMenu3dPolls = 0;
@@ -468,7 +510,8 @@ async function main() {
     try {
       st = await cdp.evalJson(`(() => {
         if (!window.__rpcs3Playable) return null;
-        return { ...window.__rpcs3Playable.status(), hidden: document.hidden, run: new URLSearchParams(location.search).get("benchmark") };
+        const origin = window.__rpcs3BenchmarkSession ??= crypto.randomUUID();
+        return { ...window.__rpcs3Playable.status(), origin, hidden: document.hidden, run: new URLSearchParams(location.search).get("benchmark") };
       })()`, false, 15_000);
     } catch (err) {
       console.error(`[ipad-cdp] status poll error: ${err.message}`);
@@ -482,12 +525,29 @@ async function main() {
       continue;
     }
     if (!st) continue;
+    const interruption = playbackInterruption(lastStatus, st);
+    if (interruption || sessionInterrupted) {
+      diagnostics.push(interruption || "Safari navigated during playback");
+      sessionInterrupted = true;
+      break;
+    }
     if (st.hidden || (!opts.attach && st.run !== query.get("benchmark"))) {
       diagnostics.push(st.hidden ? "Tab hidden during playback" : "Safari did not load the requested run");
       sessionInterrupted = true;
       break;
     }
+    if (lastStatus?.frames !== st.frames || st.state !== "running") lastAdvanceMs = Date.now();
     lastStatus = st;
+    if (opts.stallSeconds && st.state === "running" && st.frames > 0 && Date.now() - lastAdvanceMs >= opts.stallSeconds * 1000) {
+      const seconds = (Date.now() - lastAdvanceMs) / 1000;
+      console.error(`[ipad-cdp] No progress at flip ${st.frames} for ${seconds.toFixed(1)} seconds`);
+      const snapshot = await cdp.evalJson(`(async () => {
+        const report = await window.__rpcs3Playable.stallSnapshot();
+        return { threads: report?.threads, ppuLastPc: report?.ppuLastPc, detail: report?.detail };
+      })()`, true, 5000).catch(error => ({ error: error.message }));
+      stall = { flip: st.frames, seconds, ...snapshot };
+      break;
+    }
     if (opts.snapshotDir && st.frames > 0) {
       const jpeg = await cdp.evalJson(`(() => {
         const canvas = document.createElement("canvas");
@@ -637,6 +697,10 @@ async function main() {
   let profileWindow;
   if (!cdp.closed && !sessionInterrupted) {
     try {
+      if (opts.phaseOut) {
+        const phases = await cdp.evalJson(`(${displayTiming})(window.__rpcs3Playable.benchmark(), ${opts.fromFlip}, ${opts.toFlip}, 300, window.__rpcs3Playable.surfaceSamples?.())`, false);
+        await writeFile(opts.phaseOut, JSON.stringify(phases, null, 2) + "\n");
+      }
       ({ emulation, cadence } = await cdp.evalJson(`(() => {
         const b = window.__rpcs3Playable.benchmark(), t = performance.now();
         return {
@@ -700,7 +764,7 @@ async function main() {
   }
   const staticOnly = opts.strictAot === "1" && opts.spuDecoder === "static" && opts.spuInterpFallback === "0";
   const zeroFallback = lastStatus?.ppuInstructions === 0 && lastStatus?.spuInstructions === 0 && lastStatus?.spuHot?.compiled === 0;
-  const completed = !sessionInterrupted && lastStatus?.state === "running" && emulation?.flips > 0 &&
+  const completed = !sessionInterrupted && !stall && lastStatus?.state === "running" && emulation?.flips > 0 &&
     (!opts.recordOut || recordingDone) && (opts.toFlip === Infinity || emulation.reachedEnd) &&
     !lastStatus.workerErrorCount && (!staticOnly || zeroFallback) && (!opts.timingOut || timings?.length === emulation.flips + 1) &&
     (!opts.spuProfileOut || Boolean(profileWindow)) && (!opts.presentationYield || opts.presentationYield === lastStatus.presentationYield);
@@ -711,11 +775,14 @@ async function main() {
     coreUrl: opts.coreUrl,
     prxAotIndex: opts.prxAotIndex,
     ppuAot: opts.ppuAot,
+    ppuLinkReserve: opts.ppuLinkReserve ? Number(opts.ppuLinkReserve) : undefined,
+    spursFirmwareAot: opts.spursFirmwareAot === "1",
+    spursJobChainHle: opts.spursJobChainHle !== "0",
     spuAot: opts.spuAot,
     trace: opts.trace,
     diagnostics,
     failure: lastStatus?.state === "failed" ? await cdp.evalJson(`(${inspectPlayback})()`, false).catch(() => null) : null,
-    sessionInterrupted, startupReload, priorStop,
+    sessionInterrupted, startupReload, priorStop, stall,
     completed, emulation, cadence, staticOnly, zeroFallback,
     surface: { mode: opts.surface, width: lastStatus?.surfaceWidth, height: lastStatus?.surfaceHeight },
     telemetry: opts.telemetry,
@@ -736,6 +803,8 @@ async function main() {
       ppuAotDispatches: lastStatus.ppuAotDispatches,
       ppuDirectHleCalls: lastStatus.ppuDirectHleCalls,
       ppuFirmwareHleCalls: lastStatus.ppuFirmwareHleCalls,
+      spursHleInitializations: lastStatus.spursHleInitializations,
+      spursJobChainHleCreations: lastStatus.spursJobChainHleCreations,
       spursTasksetHleCreations: lastStatus.spursTasksetHleCreations,
       spursHandlerHleEntries: lastStatus.spursHandlerHleEntries,
       spuAotDispatches: lastStatus.spuAotDispatches,

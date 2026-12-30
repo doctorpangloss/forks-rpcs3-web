@@ -1,3 +1,13 @@
+// A WebContent replacement may preserve both the target ID and the URL.
+// Detect it even when Web Inspector misses Page.frameNavigated.
+export function playbackInterruption(previous, current) {
+  if (!previous) return;
+  if (previous.origin !== current.origin) return "Safari replaced the page during playback";
+  if (current.frames < previous.frames || (previous.frames > 0 && current.state === "booting")) {
+    return `Playback restarted after flip ${previous.frames}`;
+  }
+}
+
 // Count every RSX flip, including those batched into one worker update.
 // Report the actual boundaries. Never interpolate a missed flip timestamp.
 export function emulationRate(samples, from = 0, to = Infinity, now = performance.now()) {
@@ -66,6 +76,57 @@ export function playbackCadence(benchmark, from = 0, to = Infinity, now = perfor
   };
 }
 
+// A flip result arrives on the runtime worker after its render work. The
+// page latches a separate presentation notification on the next animation
+// frame. Both timestamps are in page time. Compare their phase over time
+// without treating the notification as proof of display.
+export function displayTiming(benchmark, from = 0, to = Infinity, group = 300, surface = []) {
+  if (!Number.isSafeInteger(group) || group < 1) throw new Error("Invalid timing group");
+  const ends = new Map(benchmark.flipSamples.map(s => [s.flipId, s.t]));
+  const completions = new Map(surface.map(s => [s.flipId, s]));
+  const windows = new Map();
+  const period = 1000 / 60;
+  for (const sample of benchmark.notificationSamples) {
+    const { flipId, t, dt } = sample;
+    if (flipId < from || flipId > to || !ends.has(flipId)) continue;
+    const key = Math.floor((flipId - from) / group);
+    let row = windows.get(key);
+    if (!row) {
+      row = { from: flipId, early: 0, late: 0, offsets: [], x: 0, y: 0, untilRaf: [], gpu: [], waits: [] };
+      windows.set(key, row);
+    }
+    row.to = flipId;
+    if (dt < 1.5 * period) row.early++;
+    if (dt > 2.5 * period) row.late++;
+    const offset = ends.get(flipId) - t;
+    row.offsets.push(offset);
+    const angle = 2 * Math.PI * offset / period;
+    row.x += Math.cos(angle);
+    row.y += Math.sin(angle);
+    const timing = completions.get(flipId);
+    if (timing) {
+      row.untilRaf.push(t - timing.submit);
+      row.gpu.push(timing.done - timing.submit);
+      if (Number.isFinite(timing.waitMs)) row.waits.push(timing.waitMs);
+    }
+  }
+  return [...windows.values()].map(({ from, to, early, late, offsets, x, y, untilRaf, gpu, waits }) => {
+    const count = offsets.length;
+    offsets.sort((a, b) => a - b);
+    const round = n => Math.round(n * 100) / 100;
+    const pct = q => round(offsets[Math.floor(q * (count - 1))]);
+    const stats = list => {
+      if (!list.length) return undefined;
+      list.sort((a, b) => a - b);
+      return { samples: list.length, p50: round(list[Math.floor((list.length - 1) / 2)]),
+        p95: round(list[Math.ceil(.95 * list.length) - 1]) };
+    };
+    return { from, to, count, early, late, p05Ms: pct(.05), p50Ms: pct(.5), p95Ms: pct(.95),
+      submitToRafMs: stats(untilRaf), submitToDoneMs: stats(gpu), waitMs: stats(waits),
+      phase60Ms: round(Math.atan2(y, x) * period / (2 * Math.PI)), concentration: round(Math.hypot(x, y) / count) };
+  });
+}
+
 // Diagnostic only. Sample RPCS3 thread states while the FIFO is empty or
 // has unconsumed work. A guest PC is a dispatch boundary, not a CPU timer.
 // Keep this self-contained for execution via Web Inspector.
@@ -76,10 +137,12 @@ export async function probeGuestThreads(seconds, api = window.__rpcs3Playable) {
   const start = performance.now();
   const firstFlip = api.status().frames;
   let samples = 0, empty = 0, waitingForPut = 0, costMs = 0;
+  let lastSnapshot;
   do {
     if (document.hidden || api.status().state !== "running") throw new Error("Foreground gameplay required");
     const t = performance.now();
     const { threads: snapshot } = await api.threadSnapshot();
+    lastSnapshot = snapshot;
     costMs += performance.now() - t;
     const fifo = snapshot?.match(/^RSX .* dma-get=(0x\w+) dma-put=(0x\w+) wait-line=(0x\w+)/m);
     if (!fifo) throw new Error("Missing RSX state in thread snapshot");
@@ -113,8 +176,10 @@ export async function probeGuestThreads(seconds, api = window.__rpcs3Playable) {
     await new Promise(resolve => setTimeout(resolve, 4 + samples % 7));
   } while (performance.now() - start < seconds * 1000);
   if (!threads.size) throw new Error("Missing CPU states in thread snapshot");
+  const lastFlip = api.status().frames;
   return {
-    diagnostic: true, firstFlip, lastFlip: api.status().frames, samples, empty, waitingForPut,
+    diagnostic: true, firstFlip, lastFlip, samples, empty, waitingForPut,
+    stalledThreads: lastFlip === firstFlip ? lastSnapshot : undefined,
     elapsedMs: performance.now() - start, snapshotRoundtripMs: costMs / samples,
     threads: [...threads.values()].map(row => ({
       ...row, runningPc: top(row.runningPc), waitingCalls: top(row.waitingCalls), runningCalls: top(row.runningCalls),

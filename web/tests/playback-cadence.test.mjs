@@ -2,8 +2,34 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { playbackPlan, playbackSize, presentationCanvas } from "../public/rpcs3-runtime-session.mjs";
 import { createFpsMeter, formatHudStatus } from "../public/rpcs3-fps-meter.mjs";
-import { emulationRate, playbackCadence, probeCanvas, probeGuestThreads, sampleTouch } from "../scripts/playback-cadence.mjs";
+import { displayTiming, emulationRate, playbackCadence, playbackInterruption, probeCanvas, probeGuestThreads, sampleTouch } from "../scripts/playback-cadence.mjs";
 import { summarizeRsxTimings } from "../scripts/rsx-frame-budget.mjs";
+
+test("an identical URL after a WebContent restart cannot finish an interrupted run", () => {
+  const playing = { frames: 3508, origin: 1000, state: "running" };
+  assert.equal(playbackInterruption(undefined, playing), undefined);
+  assert.equal(playbackInterruption(playing, playing), undefined);
+  assert.equal(playbackInterruption(playing, { ...playing, frames: 3509 }), undefined);
+  assert.match(playbackInterruption(playing, { ...playing, origin: 2000 }), /replaced/);
+  assert.match(playbackInterruption(playing, { ...playing, frames: 0 }), /3508/);
+  assert.match(playbackInterruption(playing, { ...playing, state: "booting" }), /3508/);
+});
+
+test("display phase pairs matching flips and keeps early and late updates at 30 Hz", () => {
+  const benchmark = {
+    flipSamples: [{ flipId: 1, t: 98 }, { flipId: 2, t: 131 + 1/3 }, { flipId: 4, t: 198 }],
+    notificationSamples: [{ flipId: 1, t: 100, dt: 33.33 }, { flipId: 2, t: 150, dt: 50 },
+      { flipId: 3, t: 166.67, dt: 16.67 }, { flipId: 4, t: 200, dt: 33.33 }],
+  };
+  const [a, b] = displayTiming(benchmark, 1, 4, 2, [{ flipId: 2, submit: 125, done: 130, waitMs: 3 }]);
+  assert.deepEqual([a.count, a.late, a.early, a.phase60Ms, a.concentration], [2, 1, 0, -2, 1]);
+  assert.equal(a.submitToRafMs.p50, 25);
+  assert.equal(a.submitToDoneMs.p50, 5);
+  assert.equal(a.waitMs.p50, 3);
+  assert.equal(b.count, 1);
+  assert.equal(b.submitToDoneMs, undefined);
+  assert.throws(() => displayTiming(benchmark, 0, 2, 0));
+});
 
 test("measuring mobile play uses the regular backing store unless explicitly overridden", () => {
   const size = params => playbackSize(new URLSearchParams(params), { width: 1376, height: 946 }, 2);

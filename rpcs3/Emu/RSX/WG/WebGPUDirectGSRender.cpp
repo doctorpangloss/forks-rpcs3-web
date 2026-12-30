@@ -615,6 +615,21 @@ EM_JS(void, rpcs3_web_direct_copy_color_snapshot, (u8* dst, u32 row_bytes, u32 r
 	}
 });
 
+// The opt-in display clock is signaled by the page's animation callback.
+// Only the final blit waits. The renderer has already submitted the scene.
+EM_JS(int, rpcs3_web_has_display_clock, (), {
+	return self.__rpcs3DisplayClock ? 1 : 0;
+});
+
+EM_JS(void, rpcs3_web_wait_display_clock, (), {
+	const clock = self.__rpcs3DisplayClock;
+	const ticket = Atomics.load(clock, 0);
+	const start = performance.now();
+	// The page can be backgrounded or have its animation callbacks suspended.
+	Atomics.wait(clock, 0, ticket, 1000 / 60);
+	self.__rpcs3DisplayWait = performance.now() - start;
+});
+
 // Let the transferred canvas publish by returning to the worker event loop.
 // In queue mode use the actual GPU callback as this boundary. This also keeps
 // outstanding completion promises from accumulating while the RSX is busy.
@@ -666,11 +681,11 @@ EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUT
 	let completion;
 	if (gpuForDone?.queue?.onSubmittedWorkDone) {
 		completion = gpuForDone.queue.onSubmittedWorkDone().then(() => {
-			self.postMessage({ rpcs3GpuDone: { frame, submitMs, doneMs: performance.now() } });
+			self.postMessage({ rpcs3GpuDone: { frame, submitMs, doneMs: performance.now(), origin: performance.timeOrigin, waitMs: self.__rpcs3DisplayWait } });
 		}, () => {});
 	}
 	self.postMessage({ rpcs3Presented: frame });
-	await (completion && self.__rpcs3PresentationYield === "queue" ? completion : self.__rpcs3YieldPresentation());
+	await (completion && (self.__rpcs3PresentationYield === "queue" || self.__rpcs3DisplayClock) ? completion : self.__rpcs3YieldPresentation());
 });
 #else
 // Without a suspending stack this thread never returns to its event loop, so the canvas would never
@@ -4568,6 +4583,14 @@ void WebGPUDirectGSRender::flip(const rsx::display_flip_info_t& info)
 		WGPUSurfaceTexture surface_texture{};
 		if (!m_headless_target)
 		{
+#ifdef RPCS3_WEB_JSPI
+			if (rpcs3_web_has_display_clock())
+			{
+				submit_commands();
+				utils::frame_timing::phase_scope timing(utils::frame_timing::phase::present);
+				rpcs3_web_wait_display_clock();
+			}
+#endif
 			wgpuSurfaceGetCurrentTexture(m_surface, &surface_texture);
 		}
 		if (const auto target = m_headless_target ? m_headless_target : surface_texture.texture)

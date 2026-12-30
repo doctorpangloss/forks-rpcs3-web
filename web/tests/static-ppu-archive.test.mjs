@@ -46,3 +46,12 @@ test("delayed controls leave the loading period untouched after a single Start",
   assert.equal(trace.find(e => e.leftX !== 128).frame, 5500);
   assert.throws(() => lbp2Inputs({ activeFrom: 3340 }), /Invalid gameplay/);
 });
+
+test("Resume Game is confirmed with both sticks centered before the first run", () => {
+  const trace = lbp2Inputs({ activeFrom: 3750, activeUntil: 18000, resumeAt: 3480 });
+  assert.deepEqual(trace.filter(e => e.frame >= 3300 && e.frame < 3750)
+    .map(e => [e.frame, e.digital1, e.digital2, e.leftX, e.rightX]), [
+      [3300, 8, 0, 128, 128], [3340, 0, 0, 128, 128], [3480, 0, 64, 128, 128], [3488, 0, 0, 128, 128],
+    ]);
+  assert.throws(() => lbp2Inputs({ activeFrom: 3484, activeUntil: 7000, resumeAt: 3480 }), /Invalid/);
+});
