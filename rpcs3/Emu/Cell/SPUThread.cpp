@@ -182,6 +182,7 @@ extern void spu_web_set_escape_context(std::jmp_buf* context) noexcept;
 #include "SPUWebDispatch.h"
 #include "SPUWasmChain.h"
 #ifdef RPCS3_WEB_JSPI
+#include "SPUMLAAImage.h"
 #include "SPUMLAAPairs.h"
 #include <wasm_simd128.h>
 #endif
@@ -286,9 +287,9 @@ static bool spu_web_mlaa_matches_code(const spu_thread& spu, const std::array<u8
 	const auto* code = spu._ptr<u8>(CodeStart);
 	const auto* caller = spu._ptr<u8>(CallerStart);
 	const auto* table = spu._ptr<u8>(TableStart);
-	if (valid && std::memcmp(verified.data(), code, code_size) == 0 &&
-		(!TableSize || std::memcmp(verified.data() + code_size, table, TableSize) == 0) &&
-		std::memcmp(verified.data() + caller_offset, caller, caller_size) == 0)
+	if (valid && spu_mlaa::same_image<code_size>(verified.data(), code) &&
+		(!TableSize || spu_mlaa::same_image<TableSize>(verified.data() + code_size, table)) &&
+		spu_mlaa::same_image<caller_size>(verified.data() + caller_offset, caller))
 		return true;
 
 	// Hash a snapshot so the cached bytes are the exact image we verified.
