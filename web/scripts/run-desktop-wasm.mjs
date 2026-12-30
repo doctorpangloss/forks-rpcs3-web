@@ -7,6 +7,7 @@
 
 import fs from "node:fs";
 import http from "node:http";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -192,6 +193,7 @@ function parseArgs(argv) {
     else if (a === "--timeout-ms" && argv[i + 1]) opts.timeoutMs = Number(argv[++i]);
     else if (a === "--input-trace" && argv[i + 1]) opts.inputTracePath = path.resolve(argv[++i]);
     else if (a === "--gameplay-trace") opts.gameplayTrace = true;
+    else if (a === "--spu-chain-edges") opts.spuChainEdges = true;
     else if (a === "--gameplay-window" && argv[i + 1]) {
       const match = /^(\d+):(\d+)$/.exec(argv[++i]);
       const start = Number(match?.[1]);
@@ -297,6 +299,7 @@ function parseArgs(argv) {
     throw new Error("SPU GET or PUT capture requires --capture-spu-dma and --watch-spu-dma-ea or --watch-spu-dma-ls without another capture selector");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
+  if (opts.spuChainEdges && !opts.gameplayWindow) throw new Error("--spu-chain-edges requires --gameplay-window START:END");
   const descriptorTrace = opts.captureSpuFault || opts.captureDescriptorHistory;
   if (opts.watchSpuAtomics && !opts.captureSpuDmaPath) throw new Error("Use --capture-spu-dma to save reservation history");
   opts.watchPpuLoad = parsePpuLoadSample(opts.watchPpuLoad, opts.watchSpuAtomics);
@@ -358,7 +361,7 @@ function prepareDesktopOpfs(opfsDir, mounts, restoreSavestate) {
   }
 }
 
-function startStaticServer(extraFiles = new Map()) {
+function startStaticServer(extraFiles = new Map(), artifacts) {
   const mime = {
     ".wasm": "application/wasm",
     ".mjs": "text/javascript; charset=utf-8",
@@ -388,7 +391,16 @@ function startStaticServer(extraFiles = new Map()) {
       "Content-Type": mime[ext] || "application/octet-stream",
       "Content-Length": stat.size,
     });
-    fs.createReadStream(localFile).pipe(res);
+    const body = fs.createReadStream(localFile);
+    if (artifacts && (ext === ".wasm" || reqPath.endsWith("/manifest.json"))) {
+      // Match the browser edge profiler. Hash the actual response so a new
+      // bundle on disk cannot silently relabel indices in an old sample.
+      const url = new URL(req.url, `http://127.0.0.1:${server.address().port}/`).href;
+      const hash = createHash("sha256");
+      body.on("data", chunk => hash.update(chunk));
+      body.once("end", () => { artifacts[url] = hash.digest("hex"); });
+    }
+    body.pipe(res);
   });
   return new Promise((resolve, reject) => {
     server.on("error", reject);
@@ -449,7 +461,8 @@ async function main() {
     fixtureUrl = virt;
   }
 
-  const { server, originUrl } = await startStaticServer(extraFiles);
+  const artifacts = opts.spuChainEdges ? {} : undefined;
+  const { server, originUrl } = await startStaticServer(extraFiles, artifacts);
   let gpuHost = null;
   if (opts.completion === "frame" && opts.renderer === "webgpu" && !opts.directRenderer) {
     gpuHost = await initDesktopWebGpu(opts.width, opts.height);
@@ -745,6 +758,18 @@ async function main() {
 
     const frameTimesMs = [];
     const gameplaySamples = [];
+    const edgeWindow = opts.spuChainEdges && {
+      requestedFrom: opts.gameplayWindow.start - 1, requestedTo: opts.gameplayWindow.end,
+    };
+    const captureChainEdges = async (key) => {
+      const result = waitNextResult("spu-chain-edges", opts.timeoutMs);
+      worker.postMessage({ type: "spu-chain-edges" });
+      const snapshot = await result;
+      if (snapshot.error || !snapshot.report?.spans?.length) {
+        throw new Error(snapshot.error || "Missing SPU ownership spans for --spu-chain-edges");
+      }
+      edgeWindow[key] = snapshot;
+    };
     let steadyStartInstructions = null;
     let steadyStartSpuInstructions = null;
     let steadyStartDispatches = null;
@@ -765,6 +790,7 @@ async function main() {
         wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
       });
 
+      if (edgeWindow && gameplaySamples[0].emuFlipId === edgeWindow.requestedFrom) await captureChainEdges("begin");
       for (let f = 2; f <= opts.frames; f++) {
         const t0 = performance.now();
         const isLast = f === opts.frames;
@@ -787,12 +813,22 @@ async function main() {
           draws: r?.draws ?? lastFrameResult.drawPacketCount ?? 0,
           wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
         });
+        if (edgeWindow) {
+          const current = gameplaySamples.at(-1).emuFlipId;
+          if (!edgeWindow.begin && current === edgeWindow.requestedFrom) await captureChainEdges("begin");
+          if (!edgeWindow.end && current === edgeWindow.requestedTo) await captureChainEdges("end");
+        }
         if (now - lastLogAt >= 5000) {
           lastLogAt = now;
           console.error(`[desktop-wasm +${Math.round((now - startedAt) / 1000)}s] frame=${f}/${opts.frames} emuFlip=${lastFrameResult.emuFlipId} draws=${r?.draws ?? lastFrameResult.drawPacketCount} ppuInsn=${lastProgress?.ppuInstructions ?? lastFrameResult.ppuInstructions} spuInsn=${lastProgress?.spuInstructions ?? lastFrameResult.spuInstructions}`);
         }
       }
 
+      const samples = snapshot => snapshot.report.edges.reduce((sum, [, , count]) => sum + count, 0);
+      if (edgeWindow && (!edgeWindow.begin || !edgeWindow.end ||
+          !(samples(edgeWindow.end) > samples(edgeWindow.begin)))) {
+        throw new Error("Missing edge samples in gameplay window. Build with --spu-profile-edges.");
+      }
       if (opts.pngPath && lastRenderSummary?.rgbaBase64) {
         const rgba = Buffer.from(lastRenderSummary.rgbaBase64, "base64");
         const png = encodeRgbaPng(lastRenderSummary.width, lastRenderSummary.height, rgba);
@@ -882,6 +918,7 @@ async function main() {
       verdict: lastFrameResult.verdict,
       framesCaptured,
       gameplayWindow,
+      ...(edgeWindow ? { diagnostic: true, edgeWindow, artifacts } : {}),
       runtimeOptions: {
         jspi: opts.jspi,
         strictAot: bundleOptions.strictAot,

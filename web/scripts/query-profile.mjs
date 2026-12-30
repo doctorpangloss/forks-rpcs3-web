@@ -943,9 +943,6 @@ function summarizeReservationWaits(result, log, opts) {
 }
 
 const opts = parseArgs(process.argv);
-if (opts.spuCatalog && !opts.callers && !opts.edgeBaseline) {
-  throw new Error("--spu-catalog requires --callers, --callers-regex, or --edge-baseline");
-}
 if (!opts.files.length) {
   console.error("Usage: node web/scripts/query-profile.mjs <file.cpuprofile|report.json|trace.json|link-report.json> [--category hle|spu|ppu|rsx] [--descriptor-timeline] [--state-reference native-flips.json] [--search regex] [--callers fn] [--top 20]");
   process.exit(1);
@@ -1203,6 +1200,9 @@ if (opts.descriptorTimeline && Number.isInteger(raw?.descriptorRecords) && typeo
   raw = JSON.parse(fs.readFileSync(fs.existsSync(reportPath) ? reportPath : siblingReport, "utf8"));
 }
 
+if (opts.spuCatalog && !opts.callers && !Array.isArray(raw?.edges)) {
+  throw new Error("--spu-catalog requires --callers, --callers-regex, or an SPU edge profile");
+}
 if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   if (opts.semaphoreSpan && opts.semaphoreAddress === undefined) {
     throw new Error("--semaphore-span requires --semaphore-address");
@@ -1342,11 +1342,25 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
       ...(images ? { sources } : {}),
     }, null, 2));
   } else {
-    const matches = raw.edges.filter(({ from, to }) => !search || search.test(`${from.symbol} ${to.symbol}`));
+    const owners = opts.spuCatalog && new Map(JSON.parse(fs.readFileSync(opts.spuCatalog, "utf8"))
+      .map(({ symbol, source }) => [symbol, source]));
+    const matches = raw.edges.filter(({ from, to }) => !search || search.test(
+      `${from.symbol} ${to.symbol} ${owners?.get(from.symbol) ?? ""} ${owners?.get(to.symbol) ?? ""}`));
+    const sources = new Map();
+    if (owners) {
+      for (const { from, samples } of matches) {
+        const source = owners.get(from.symbol) || "<unresolved>";
+        sources.set(source, (sources.get(source) ?? 0) + samples);
+      }
+    }
     console.log(JSON.stringify({ type: "rpcs3-spu-edge-profile", samples: raw.samples, dropped: raw.dropped,
+      beginFrames: raw.beginFrames, endFrames: raw.endFrames,
       matchingSamples: matches.reduce((total, edge) => total + edge.samples, 0),
+      ...(owners && { sources: [...sources].sort((a, b) => b[1] - a[1]).slice(0, opts.top)
+        .map(([source, samples]) => ({ source, samples, share: raw.samples ? samples / raw.samples : null })) }),
       matches: matches.slice(0, opts.top).map(({ from, to, samples, observedSourceShare }) => ({
         from: from.symbol, to: to.symbol, samples, observedSourceShare,
+        ...(owners && { fromSource: owners.get(from.symbol) ?? null, toSource: owners.get(to.symbol) ?? null }),
       })),
     }, null, 2));
   }

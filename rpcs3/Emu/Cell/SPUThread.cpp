@@ -5111,6 +5111,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						if (!runner) runner = chain_runner;
 						if (span.profile_runner)
 						{
+							// A previous span may have needed a compute boundary.
+							if (chain_runner != span.wgsl_runner) chain.wgsl_entries = 0;
 							chain.profile_clock = chain.profile_clock * 1664525u + 1013904223u;
 							if (((chain.profile_clock >> 16) & 1023) == 0) runner = span.profile_runner;
 						}

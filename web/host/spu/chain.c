@@ -331,6 +331,12 @@ void rpcs3_spu_run_chain_wgsl(uintptr_t thread, uintptr_t ls, uint64_t context)
 void rpcs3_spu_run_chain_profile(uintptr_t thread, uintptr_t ls, uint64_t context)
 {
 	const struct spu_chain_context* c = (void*)(uintptr_t)context;
+	// Sampling a chain must preserve its SDK and compute handoffs. Otherwise
+	// the sample covers guest code that the normal runner never executes.
+#ifdef RPCS3_SPU_CHAIN_WGSL_HANDOFF
+	run_chain(thread, ls, context, c->edge_slots, (const uint32_t*)(uintptr_t)c->wgsl_entries);
+#else
 	run_chain(thread, ls, context, c->edge_slots, 0);
+#endif
 }
 #endif

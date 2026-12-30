@@ -109,8 +109,8 @@ function fixture({ mode = 0, budget = 5, target = 1, end = 3, profile = false } 
 
 test('GPU-aware chains leave a downstream shader candidate for the caller', () => {
   const bitmap = 800000;
-  const setup = () => {
-    const f = fixture();
+  const setup = (profile = false) => {
+    const f = fixture({ profile });
     f.words[f.context / 4 + 15] = bitmap;
     for (const pc of [0x1000, 0x2000]) {
       const word = pc >>> 2;
@@ -119,6 +119,9 @@ test('GPU-aware chains leave a downstream shader candidate for the caller', () =
     return f;
   };
   assert.deepEqual(setup().run(true), { completed: 1, reason: 7, pc: 0x2000, executions: 1, failures: 0 });
+  const sampled = setup(true);
+  assert.deepEqual(sampled.run(), setup().run(true));
+  assert.equal(sampled.edges.some(value => value !== 0n), false);
   assert.equal(setup().run().reason, 0);
 });
 

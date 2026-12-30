@@ -5,6 +5,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+test("group SPU transitions by full source identity and retain the unfiltered denominator", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rpcs3-edge-query-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const profile = join(directory, "edges.json");
+  const catalog = join(directory, "catalog.json");
+  const a = { symbol: "__spu-0x00400-A" }, b = { symbol: "__spu-0x00400-B" }, c = { symbol: "unknown" };
+  await writeFile(catalog, JSON.stringify([{ ...a, source: "first.ls" }, { ...b, source: "second.ls" }]));
+  await writeFile(profile, JSON.stringify({
+    schemaVersion: 1, samples: 10, dropped: 1, beginFrames: [10, 10], endFrames: [30, 30],
+    edges: [{ from: a, to: b, samples: 6 }, { from: b, to: c, samples: 3 }, { from: c, to: b, samples: 1 }],
+  }));
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  const run = (...args) => JSON.parse(execFileSync(process.execPath, [query.pathname, profile, "--spu-catalog", catalog, ...args]));
+  const result = run("--search", "first.ls");
+  assert.deepEqual(result.beginFrames, [10, 10]);
+  assert.deepEqual(result.endFrames, [30, 30]);
+  assert.equal(result.matchingSamples, 6);
+  assert.equal(result.matches[0].toSource, "second.ls");
+  assert.deepEqual(result.sources, [{ source: "first.ls", samples: 6, share: 0.6 }]);
+  assert.deepEqual(run().sources.at(-1), { source: "<unresolved>", samples: 1, share: 0.1 });
+});
+
 test("report FPS prefers the runner summary and labels both windows", async t => {
   const directory = await mkdtemp(join(tmpdir(), "rpcs3-query-profile-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
