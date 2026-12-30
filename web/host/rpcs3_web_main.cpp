@@ -963,6 +963,13 @@ static void write_traced_guest(u32 addr, T value, u32 pc)
 	spu_web_sample_ppu_store(addr, &value, sizeof(value), pc, false);
 }
 
+void rpcs3_web_shutdown_stage(const char* step)
+{
+	EM_ASM({
+		if (Module["rpcs3ShutdownStage"]) Module["rpcs3ShutdownStage"](UTF8ToString(Number($0)));
+	}, step);
+}
+
 extern "C"
 {
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_set_ppu_store_history(u32 base, u32 size, u32 reg)

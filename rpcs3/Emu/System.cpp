@@ -3722,7 +3722,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 		auto verbose_message = std::make_shared<atomic_ptr<std::string>>();
 		auto init_mtx = std::make_shared<stx::init_mutex>();
-		auto join_ended = std::make_shared<bool>(false);
+		auto join_ended = std::make_shared<atomic_t<bool>>(false);
 		auto to_ar = std::make_shared<atomic_ptr<utils::serial>>();
 
 		auto stop_watchdog = make_ptr(new named_thread("Stop Watchdog"sv,
@@ -4225,26 +4225,49 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 
 		set_progress_message("Resetting Objects");
 
+#ifdef RPCS3_WEB_JSPI
+		// With no idle pthread, the watchdog may still be waiting for
+		// Emscripten's main worker to finish starting it. Join it here once
+		// all CPU joins and serialization are complete. Waiting inside the
+		// main-thread callback would block the event that starts it.
+		*stop_watchdog = thread_state::finished;
+#endif
 		// Final termination from main thread (move the last ownership of join thread in order to destroy it)
 		CallFromMainThread([join_thread = std::move(join_thread), reset_emu_state, verbose_message, stop_watchdog, init_mtx, allow_autoexit, return_to_big_picture_mode, this]()
 		{
+			// Web host tasks run synchronously. Publish progress from inside
+			// the finalizer, where the worker's event loop cannot poll us.
+#ifdef RPCS3_WEB_JSPI
+			extern void rpcs3_web_shutdown_stage(const char*);
+			const auto progress = rpcs3_web_shutdown_stage;
+#else
+			const auto progress = [](const char*) {};
+#endif
+			progress("cpu-cleanup");
 			cpu_thread::cleanup();
 
+			progress("lv2-cleanup");
 			lv2_obj::cleanup();
 
+			progress("reset-objects");
 			g_fxo->reset();
 
 			sys_log.notice("Objects cleared...");
 
+			progress("close-vm");
 			vm::close();
 
+#ifndef RPCS3_WEB_JSPI
 			*stop_watchdog = thread_state::finished;
+#endif
+			progress("reset-init");
 			static_cast<void>(init_mtx->reset());
 
 #if !defined(RPCS3_WEB_INTERPRETER_ONLY)
 			jit_runtime::finalize();
 #endif
 
+			progress("finalize-stats");
 			perf_stat_base::report();
 
 			static u64 aw_refs = 0;
@@ -4274,6 +4297,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 			m_stop_ctr.notify_all();
 
 			// Boot arg cleanup (preserved in the case restarting)
+			progress("reset-state");
 			reset_emu_state();
 
 			if (!m_continuous_mode)
@@ -4297,6 +4321,7 @@ void Emulator::Kill(bool allow_autoexit, bool savestate, savestate_stage* save_s
 				};
 			}
 
+			progress("on-stop");
 			GetCallbacks().on_stop();
 
 			// Always Enable display sleep, not only if it was prevented.

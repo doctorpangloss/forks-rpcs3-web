@@ -923,6 +923,7 @@ scope.addEventListener("message", async (event) => {
     };
     try {
       stopping("requested");
+      if (event.data.reportProgress && module) module.rpcs3ShutdownStage = stopping;
       clearInterval(progressTimer);
       if (hostTaskPromise) {
         try { await hostTaskPromise; } catch {}
@@ -950,10 +951,19 @@ scope.addEventListener("message", async (event) => {
       while (module && performance.now() - stopStartedAt < stopTimeoutMs) {
         if (event.data.reportProgress) {
           const live = module._rpcs3_web_live_thread_count?.() >>> 0;
-          if (live !== lastLive) stopping(`pump-${live}`);
+          if (live !== lastLive) {
+            stopping(`pump-${live}`);
+            // A synchronous host task can block the final shutdown reply.
+            // Report the remaining owners before entering that task.
+            if (live && live <= 4 && module._rpcs3_web_live_thread_names) {
+              const owners = module.ccall("rpcs3_web_live_thread_names", "string", [], []);
+              stopping("live " + owners.trim().split("\n").join(", ").slice(0, 180));
+            }
+          }
           lastLive = live;
         }
-        await runHostTasks();
+        const executed = await runHostTasks();
+        if (event.data.reportProgress && executed) stopping(`host-tasks-${executed}`);
         if (module.ccall("rpcs3_web_is_stopped", "number", [], []) === 1
           && (module.ccall("rpcs3_web_live_thread_count", "number", [], []) >>> 0) === 0) {
           stoppedCleanly = true;
@@ -1051,6 +1061,8 @@ scope.addEventListener("message", async (event) => {
       });
     } catch (error) {
       scope.postMessage({ type: "runtime-shutdown", ok: false, detail: detail(error) });
+    } finally {
+      if (module?.rpcs3ShutdownStage === stopping) module.rpcs3ShutdownStage = undefined;
     }
     if (!(event.data.keepRuntime === true)) scope.close();
     return;
