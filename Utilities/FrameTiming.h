@@ -41,14 +41,35 @@ namespace utils::frame_timing
 		double duration_us = 0;
 		double started_us = 0;
 	};
-	inline semaphore_stall pending_longest_semaphore{};
+	// A shorter dependency can sit on every frame while a different wait
+	// wins the longest-wait statistic. Keep bounded spans for CPU attribution.
+	struct semaphore_stalls
+	{
+		std::array<semaphore_stall, 6> longest{};
+		std::uint32_t omitted = 0;
+
+		void record(semaphore_stall stall)
+		{
+			if (!(stall.duration_us > 0)) return;
+			for (auto& slot : longest)
+			{
+				if (slot.duration_us < stall.duration_us)
+				{
+					std::swap(stall, slot);
+					if (stall.duration_us == 0) return;
+				}
+			}
+			++omitted;
+		}
+	};
+	inline semaphore_stalls pending_semaphores{};
 
 	struct sample
 	{
 		std::uint32_t frame;
 		double time_us;
 		phase_times phases_us{};
-		semaphore_stall longest_semaphore{};
+		semaphore_stalls semaphores{};
 		std::uint64_t vblank_count = 0;
 	};
 
@@ -146,8 +167,7 @@ namespace utils::frame_timing
 			if (!active) return;
 			const double elapsed = now_us() - started;
 			add_phase_us(phase::semaphore_wait, elapsed);
-			if (elapsed > pending_longest_semaphore.duration_us)
-				pending_longest_semaphore = {address, elapsed, started};
+			pending_semaphores.record({address, elapsed, started});
 		}
 	};
 
@@ -159,7 +179,7 @@ namespace utils::frame_timing
 		samples.reserve(60'000);
 		frame = dropped = 0;
 		pending_phases = {};
-		pending_longest_semaphore = {};
+		pending_semaphores = {};
 		fifo_idle = fifo_idle_reason::running;
 		fifo_since = 0;
 		capture_frame = capture_at;
@@ -186,10 +206,10 @@ namespace utils::frame_timing
 			std::lock_guard lock(mutex);
 			account_fifo_idle(time);
 			++frame;
-			if (samples.size() < 60'000) samples.push_back({frame, time, pending_phases, pending_longest_semaphore, vblank_count});
+			if (samples.size() < 60'000) samples.push_back({frame, time, pending_phases, pending_semaphores, vblank_count});
 			else ++dropped;
 			pending_phases = {};
-			pending_longest_semaphore = {};
+			pending_semaphores = {};
 			if (frame == probe_frame)
 				on_probe = std::move(probe);
 			capture_requested = capture_frame != 0 && frame == capture_frame;

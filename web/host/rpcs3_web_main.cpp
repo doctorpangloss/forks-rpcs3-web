@@ -3180,9 +3180,24 @@ extern "C"
 				result += fmt::format("\"%s\":%.3f", utils::frame_timing::phase_names[i], sample.phases_us[i]);
 			}
 			result += '}';
-			if (sample.longest_semaphore.duration_us > 0)
-				fmt::append(result, ",\"longestSemaphore\":{\"address\":%u,\"durationUs\":%.3f,\"startedUs\":%.3f}",
-					sample.longest_semaphore.address, sample.longest_semaphore.duration_us, sample.longest_semaphore.started_us);
+			const auto& waits = sample.semaphores.longest;
+			if (waits.front().duration_us > 0)
+			{
+				const auto emit = [&](const auto& wait)
+				{
+					fmt::append(result, "{\"address\":%u,\"durationUs\":%.3f,\"startedUs\":%.3f}",
+						wait.address, wait.duration_us, wait.started_us);
+				};
+				result += ",\"longestSemaphore\":";
+				emit(waits.front());
+				result += ",\"otherSemaphores\":[";
+				for (usz j = 1; j < waits.size() && waits[j].duration_us > 0; ++j)
+				{
+					if (j != 1) result += ',';
+					emit(waits[j]);
+				}
+				fmt::append(result, "],\"omittedSemaphores\":%u", sample.semaphores.omitted);
+			}
 			result += '}';
 		}
 		result += fmt::format("],\"dropped\":%u,\"nowUs\":%.3f}", batch.dropped, utils::frame_timing::now_us());

@@ -1,3 +1,9 @@
+export function semaphoreStalls(timing) {
+  const waits = timing.longestSemaphore ? [timing.longestSemaphore] : [];
+  if (timing.otherSemaphores) waits.push(...timing.otherSemaphores);
+  return waits.filter(wait => wait?.durationUs > 0 && Number.isFinite(wait.durationUs));
+}
+
 // Flips delimit RSX wall-time scopes. Keep overlapping counters separate
 // (e.g. fifoPutWait is a subset of fifoIdle, submitQueue of submit).
 // Compare frames against wall-clock deadlines, never against a draw filter.
@@ -26,7 +32,8 @@ export function summarizeRsxTimings({ firstFlip, lastFlip, timings, drops = 0 },
         negative.minUs = Math.min(negative.minUs, us);
       }
     }
-    frames.push({ flip: current.emuFlipId, elapsed, phases, vblanks: current.vblankCount - previous.vblankCount });
+    frames.push({ flip: current.emuFlipId, elapsed, phases, waits: semaphoreStalls(current),
+      omitted: current.omittedSemaphores, vblanks: current.vblankCount - previous.vblankCount });
   }
   const ms = us => Number((us / 1000).toFixed(3));
   const summarize = values => {
@@ -53,6 +60,28 @@ export function summarizeRsxTimings({ firstFlip, lastFlip, timings, drops = 0 },
     flip: f.flip, elapsedMs: ms(f.elapsed), vblanks: f.vblanks,
     phasesMs: Object.fromEntries(Object.entries(f.phases).filter(([, us]) => us >= 250).map(([name, us]) => [name, ms(us)])),
   }));
+  const byAddress = new Map();
+  let omitted = 0, longestOnly = 0, retainedUs = 0, totalUs = 0;
+  for (const frame of frames) {
+    totalUs += frame.phases.semaphoreWait ?? 0;
+    omitted += frame.omitted ?? 0;
+    if (frame.waits.length && frame.omitted === undefined) longestOnly++;
+    for (const { address, durationUs } of frame.waits) {
+      let row = byAddress.get(address);
+      if (!row) byAddress.set(address, row = { spans: 0, total: 0, perFlip: new Map() });
+      row.spans++;
+      row.total += durationUs;
+      row.perFlip.set(frame.flip, (row.perFlip.get(frame.flip) ?? 0) + durationUs);
+      retainedUs += durationUs;
+    }
+  }
+  const semaphoreCoverage = !byAddress.size ? undefined : {
+    omitted, longestOnly, retainedMs: ms(retainedUs), totalMs: ms(totalUs),
+    addresses: [...byAddress].sort((a, b) => b[1].total - a[1].total).slice(0, top).map(([address, row]) => ({
+      address: '0x' + address.toString(16).padStart(8, '0'), spans: row.spans, flips: row.perFlip.size,
+      meanMsPerFrame: ms(row.total / frames.length), whenPresentMs: summarize([...row.perFlip.values()]),
+    })),
+  };
   return { type: "rsx-wall-time", firstFlip, lastFlip, intervals: frames.length, drops, vblanks,
-    intervalMs: summarize(frames.map(f => f.elapsed)), over40ms: slow.length, clockRegressions, phaseMs, worst };
+    intervalMs: summarize(frames.map(f => f.elapsed)), over40ms: slow.length, clockRegressions, phaseMs, semaphoreCoverage, worst };
 }

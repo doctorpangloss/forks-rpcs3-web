@@ -17,6 +17,16 @@ auto first=drain();assert(first.frames.size()==1);assert(first.frames[0].phases_
 add_phase_us(phase::submit,25);assert(drain().frames.empty());note_flip(9);auto second=drain();assert(second.frames[0].frame==2);assert(second.frames[0].vblank_count==9);assert(second.frames[0].phases_us[0]==25);assert(second.frames[0].phases_us[1]==0);
 enabled=false;{phase_scope scope(phase::submit);}assert(pending_phases[0]==0);
 start();note_flip(10);assert(drain().frames[0].phases_us[0]==0);
+pending_semaphores.record({0,0,3});
+for (unsigned i=1; i<=8; ++i) pending_semaphores.record({i, double(i), double(i*20)});
+pending_semaphores.record({9,8,190});
+note_flip(11);
+auto retained=drain().frames.at(0).semaphores;
+assert(retained.omitted==3 && retained.longest[0].address==8 && retained.longest[1].address==9);
+assert(retained.longest.back().address==4 && retained.longest.back().started_us==80);
+note_flip(12);
+auto reset=drain().frames.at(0).semaphores;
+assert(reset.longest.front().duration_us==0 && reset.omitted==0);
 const auto pending = [](phase kind) { return pending_phases[static_cast<unsigned>(kind)]; };
 fifo_idle = fifo_idle_reason::empty;
 fifo_since = 10;

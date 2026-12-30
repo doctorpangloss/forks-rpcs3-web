@@ -13,6 +13,7 @@
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702 --semaphore-address 0x20300580 --semaphore-span
 //   Add --min-flip-ms or --max-flip-ms to select frames by RSX flip interval.
 //   node web/scripts/query-profile.mjs report.json --reservation-waits replay.log --semaphore-address 0x20300580
+//   node web/scripts/query-profile.mjs report.json --rsx-budget --gameplay-start-flip 3851 --gameplay-end-flip 4450
 //   node web/scripts/query-profile.mjs run.cpuprofile --category spu --window-sec 15
 //   node web/scripts/query-profile.mjs run.cpuprofile --search "cellGcm|sys_lwmutex|spu_"
 //   node web/scripts/query-profile.mjs run.cpuprofile --callers "rpcs3_hle_call" --depth 3
@@ -52,7 +53,7 @@ import { summarizeSpuWaitSamples } from "./spu-wait-samples.mjs";
 import { mfcOrder } from "./mfc-order.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { mlaaWindow, percentile, replayTiming } from "./performance-metrics.mjs";
-import { summarizeRsxTimings } from "./rsx-frame-budget.mjs";
+import { semaphoreStalls, summarizeRsxTimings } from "./rsx-frame-budget.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -162,6 +163,7 @@ function parseArgs(argv) {
     else if (a === "--debug-words") opts.debugWords = true;
     else if (a === "--replay-options") opts.replayOptions = true;
     else if (a === "--replay-window") opts.replayWindow = true;
+    else if (a === "--rsx-budget") opts.rsxBudget = true;
     else if (a === "--watch-writers") opts.watchWriters = true;
     else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
     else if (a === "--spu-call") opts.spuCall = true;
@@ -898,6 +900,24 @@ function intervalUnionUs(intervals) {
   return total;
 }
 
+// The capture ranks waits by duration. Select the union in time order,
+// clipping to the enclosing guest frame before converting to a host clock.
+function semaphoreIntervals(waits, startUs, endUs) {
+  const intervals = [];
+  let through = startUs;
+  for (const stall of waits.sort((a, b) => a.startedUs - b.startedUs)) {
+    if (![stall.startedUs, startUs, endUs].every(Number.isFinite)) {
+      throw new Error("Semaphore spans require a capture with both wait and flip timestamps");
+    }
+    const left = Math.max(through, stall.startedUs);
+    const right = Math.min(endUs, stall.startedUs + stall.durationUs);
+    if (left >= right) continue;
+    intervals.push([left, right]);
+    through = right;
+  }
+  return intervals;
+}
+
 function summarizeReservationWaits(result, log, opts) {
   const events = [];
   const pattern = /reservation wait: event=(\d+) direction=(get|put) kind=(same-line|aliased-line|unknown) pc=(0x\w+) lr=(0x\w+) ea=(0x\w+) owner_pc=(0x\w+) owner_line=(0x\w+) start_us=(\d+) wait_us=(\d+) completed_flip=(\d+)/g;
@@ -917,10 +937,8 @@ function summarizeReservationWaits(result, log, opts) {
       windows.push([previous.monotonicUs, timing.monotonicUs]);
       continue;
     }
-    const stall = timing.longestSemaphore;
-    if (stall?.address === opts.semaphoreAddress && stall.durationUs > 0) {
-      windows.push([stall.startedUs, stall.startedUs + stall.durationUs]);
-    }
+    const waits = semaphoreStalls(timing).filter(stall => stall.address === opts.semaphoreAddress);
+    windows.push(...semaphoreIntervals(waits, previous.monotonicUs, timing.monotonicUs));
   }
   if (!windows.length || windows.some(([begin, end]) => !Number.isFinite(begin) || !(end > begin))) {
     throw new Error("No matching RSX intervals with monotonic timestamps");
@@ -1262,6 +1280,8 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
       const timings = new Map((result.flipTimings ?? []).map(timing => [flip(timing), timing]));
       const intervals = [];
       let elapsedMs = 0;
+      let selectedFlips = 0;
+      let omittedSemaphores = 0;
       for (let frame = opts.gameplayStartFlip; frame <= opts.gameplayEndFlip; frame++) {
         const timing = timings.get(frame);
         const start = timings.get(frame - 1)?.hostTimeMs;
@@ -1271,31 +1291,34 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
         }
         const duration = end - start;
         if (duration <= (opts.minFlipMs ?? 0) || duration > (opts.maxFlipMs ?? Infinity)) continue;
-        const stall = timing.longestSemaphore;
-        if (opts.semaphoreAddress !== undefined &&
-            (stall?.address !== opts.semaphoreAddress || !(stall.durationUs > 0))) continue;
-        let intervalStart = start * 1000;
-        let intervalEnd = end * 1000;
-        if (opts.semaphoreSpan) {
-          if (!Number.isFinite(stall.startedUs) || !Number.isFinite(timing.monotonicUs)) {
-            throw new Error("Semaphore spans require a capture with both wait and flip timestamps");
-          }
-          const waitStart = intervalEnd + stall.startedUs - timing.monotonicUs;
-          intervalStart = Math.max(intervalStart, waitStart);
-          intervalEnd = Math.min(intervalEnd, waitStart + stall.durationUs);
-          if (intervalStart >= intervalEnd) continue;
+        const matched = opts.semaphoreAddress === undefined ? [] :
+          semaphoreStalls(timing).filter(stall => stall.address === opts.semaphoreAddress);
+        omittedSemaphores += timing.omittedSemaphores ?? 0;
+        if (opts.semaphoreAddress !== undefined && !matched.length) continue;
+        if (!opts.semaphoreSpan) {
+          intervals.push([start * 1000 + clock.offsetUs, end * 1000 + clock.offsetUs]);
+          elapsedMs += duration;
+          selectedFlips++;
+          continue;
         }
-        intervals.push([intervalStart + clock.offsetUs, intervalEnd + clock.offsetUs]);
-        elapsedMs += (intervalEnd - intervalStart) / 1000;
+        const offset = end * 1000 - timing.monotonicUs + clock.offsetUs;
+        const spans = semaphoreIntervals(matched, timing.monotonicUs - duration * 1000, timing.monotonicUs);
+        for (const [left, right] of spans) {
+          intervals.push([left + offset, right + offset]);
+          elapsedMs += (right - left) / 1000;
+        }
+        if (spans.length) selectedFlips++;
       }
-      if (!intervals.length) throw new Error("No measured flip intervals matched the duration filter");
+      if (!intervals.length) throw new Error("No measured flip intervals matched the duration or semaphore filters");
       opts.flipIntervals = intervals;
       Object.assign(opts.profileWindow, {
-        flips: intervals.length,
+        flips: selectedFlips,
         elapsedMs: Math.round(elapsedMs),
         minFlipMs: opts.minFlipMs,
         maxFlipMs: opts.maxFlipMs,
         ...(opts.semaphoreAddress !== undefined && { semaphoreAddress: opts.semaphoreAddress, semaphoreSpan: !!opts.semaphoreSpan }),
+        ...(opts.semaphoreSpan && { spans: intervals.length }),
+        ...(opts.semaphoreAddress !== undefined && omittedSemaphores > 0 && { omittedSemaphores }),
       });
     }
   } else if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined) {
@@ -1388,6 +1411,13 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   console.log(JSON.stringify(summarizeLinkReport(raw, opts), null, 2));
 } else if (Array.isArray(raw?.timings) && raw.firstFlip != null && raw.lastFlip != null) {
   console.log(JSON.stringify(summarizeRsxTimings(raw, opts.top), null, 2));
+} else if (opts.rsxBudget) {
+  const { flipTimings = [], timingDrops } = raw.result ?? raw;
+  // As for CPU intervals, the requested first flip closes the first interval.
+  const firstFlip = opts.gameplayStartFlip ? opts.gameplayStartFlip - 1 : flipTimings[0]?.emuFlipId;
+  const lastFlip = Number.isFinite(opts.gameplayEndFlip) ? opts.gameplayEndFlip : flipTimings.at(-1)?.emuFlipId;
+  const timings = flipTimings.filter(t => t.emuFlipId >= firstFlip && t.emuFlipId <= lastFlip);
+  console.log(JSON.stringify(summarizeRsxTimings({ firstFlip, lastFlip, timings, drops: timingDrops }, opts.top), null, 2));
 } else if (opts.reservationWaits) {
   const log = fs.readFileSync(opts.reservationWaits, "utf8");
   console.log(JSON.stringify(summarizeReservationWaits(raw.result ?? raw, log, opts), null, 2));

@@ -15,7 +15,9 @@ test("reservation wait summaries count only overlap with selected RSX stalls", (
   writeFileSync(report, JSON.stringify({ result: { flipTimings: [
     { emuFlipId: 10, hostTimeMs: 100, monotonicUs: 100000 },
     { emuFlipId: 11, hostTimeMs: 170, monotonicUs: 170000,
-      longestSemaphore: { address, startedUs: 130000, durationUs: 10000 } },
+      longestSemaphore: { address: address + 16, startedUs: 150000, durationUs: 15000 },
+      otherSemaphores: [{ address, startedUs: 130000, durationUs: 10000 },
+        { address, startedUs: 130000, durationUs: 4000 }] },
     { emuFlipId: 12, hostTimeMs: 200, monotonicUs: 200000,
       longestSemaphore: { address, startedUs: 180000, durationUs: 5000 } },
   ] } }));

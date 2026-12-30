@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -264,6 +264,7 @@ describe("benchmark accounting", () => {
       writeFileSync(report, JSON.stringify({ result: {
         flipTimings: [0, 30, 80, 105, 150].map((hostTimeMs, emuFlipId) => ({
           hostTimeMs, emuFlipId, monotonicUs: hostTimeMs * 1000 + 1000,
+          phasesUs: { semaphoreWait: emuFlipId === 2 || emuFlipId === 4 ? 10000 : 0 },
           ...(emuFlipId === 2 ? { longestSemaphore: { address: 0x20300580, durationUs: 10000, startedUs: 36000 } } : {}),
           ...(emuFlipId === 4 ? { longestSemaphore: { address: 0x20300590, durationUs: 10000, startedUs: 140000 } } : {}),
         })),
@@ -286,6 +287,12 @@ describe("benchmark accounting", () => {
       });
       const semaphore = [indexer, target, "--cpu-report", report, "--gameplay-start-flip", "1",
         "--gameplay-end-flip", "4", "--semaphore-address", "0x20300580"];
+      expect(JSON.parse(execFileSync(process.execPath, [indexer, report, "--rsx-budget",
+        "--gameplay-start-flip", "2", "--gameplay-end-flip", "3"], { encoding: "utf8" }))).toMatchObject({
+        firstFlip: 1, lastFlip: 3, intervals: 2, intervalMs: { mean: 37.5 },
+        semaphoreCoverage: { longestOnly: 1, retainedMs: 10, totalMs: 10,
+          addresses: [{ address: "0x20300580", flips: 1, spans: 1, meanMsPerFrame: 5 }] },
+      });
       expect(JSON.parse(execFileSync(process.execPath, semaphore, { encoding: "utf8" }))).toMatchObject({
         window: { flips: 1, elapsedMs: 50, semaphoreAddress: 0x20300580 },
         totalSamples: 2,
@@ -293,6 +300,23 @@ describe("benchmark accounting", () => {
       expect(JSON.parse(execFileSync(process.execPath, [...semaphore, "--semaphore-span"], { encoding: "utf8" }))).toMatchObject({
         window: { flips: 1, elapsedMs: 10, semaphoreSpan: true },
         totalSamples: 1,
+      });
+      // The GPU revisits a different address twice during frame 4.
+      // Descending duration order must not become sample order.
+      const multi = JSON.parse(readFileSync(report, "utf8"));
+      multi.result.flipTimings[4].otherSemaphores = [
+        { address: 0x20300580, durationUs: 8000, startedUs: 129000 },
+        { address: 0x20300580, durationUs: 5000, startedUs: 114000 },
+        { address: 0x20300580, durationUs: 4000, startedUs: 115000 },
+      ];
+      multi.result.flipTimings[4].omittedSemaphores = 2;
+      writeFileSync(report, JSON.stringify(multi));
+      expect(JSON.parse(execFileSync(process.execPath, [...semaphore, "--semaphore-span"], { encoding: "utf8" }))).toMatchObject({
+        window: { flips: 2, spans: 3, elapsedMs: 23, omittedSemaphores: 2 },
+        totalSamples: 2,
+      });
+      expect(JSON.parse(execFileSync(process.execPath, semaphore, { encoding: "utf8" }))).toMatchObject({
+        window: { flips: 2, elapsedMs: 95 }, totalSamples: 4,
       });
     } finally {
       rmSync(directory, { recursive: true, force: true });

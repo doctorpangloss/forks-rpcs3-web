@@ -96,6 +96,23 @@ test("RSX wall times use the opening boundary, include long holds and report neg
   assert.throws(() => summarize([{ ...timings[0], monotonicUs: 41001 }, ...timings.slice(1)]), /clock/);
 });
 
+test("summarizes multiple waits on one address once per frame and discloses missing spans", () => {
+  const stall = (address, durationUs) => ({ address, durationUs });
+  const timings = [
+    { emuFlipId: 1, monotonicUs: 1 },
+    { emuFlipId: 2, monotonicUs: 45001, phasesUs: { semaphoreWait: 19600 },
+      longestSemaphore: stall(0x30, 11000), otherSemaphores: [stall(0x40, 5000), stall(0x30, 3000)], omittedSemaphores: 4 },
+    { emuFlipId: 3, monotonicUs: 80001, phasesUs: { semaphoreWait: 7800 }, longestSemaphore: stall(0x40, 7000) },
+  ];
+  const { semaphoreCoverage: coverage } = summarizeRsxTimings({ firstFlip: 1, lastFlip: 3, timings });
+  assert.equal(coverage.omitted, 4);
+  assert.equal(coverage.longestOnly, 1);
+  assert.equal(coverage.retainedMs, 26);
+  assert.equal(coverage.totalMs, 27.4);
+  assert.deepEqual(coverage.addresses.map(a => [a.address, a.flips, a.spans, a.meanMsPerFrame, a.whenPresentMs.max]),
+    [["0x00000030", 1, 2, 7, 14], ["0x00000040", 2, 2, 6, 7]]);
+});
+
 test("USB tap calibration reports the viewport and releases its listener on tap or timeout", async () => {
   let listener;
   const window = {
