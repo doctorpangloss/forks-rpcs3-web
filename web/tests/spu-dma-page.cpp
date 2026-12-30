@@ -16,6 +16,31 @@ int main()
 	std::array<state, 3> pages{};
 	auto& s = pages[1];
 	{
+		state stamp{};
+		unsigned copies = 0;
+		const auto copy = [&] { copies++; };
+		assert(page::try_get(stamp, copy));
+		assert(page::try_put(stamp));
+		assert(!page::try_get(stamp, copy));
+		page::end_put(stamp);
+		stamp += reservation;
+		assert(!page::try_get(stamp, copy));
+		stamp -= reservation;
+		{
+			write_lines writer(&stamp, 1);
+			assert(!page::try_get(stamp, copy));
+		}
+		assert(copies == 1);
+		// A complete PUT between the two checks must force replay even
+		// though both checks see an unlocked page.
+		assert(!page::try_get(stamp, [&] {
+			assert(page::try_put(stamp));
+			page::end_put(stamp);
+		}));
+		assert(page::try_get(stamp, copy));
+		assert(copies == 2);
+	}
+	{
 		read_lines empty(pages.data() + 3, 0);
 		read_lines reader(pages.data(), 2);
 		assert(!page::try_put(pages[0]));
@@ -44,6 +69,7 @@ int main()
 		assert(page::try_put(s));
 		data[0] = 17;
 		std::thread consumer([&] {
+			assert(!page::try_get(s, [] { assert(false); }));
 			auto check = [&] {
 				assert(data[0] == 17 && data[15] == 81);
 				assert(!page::try_put(s));

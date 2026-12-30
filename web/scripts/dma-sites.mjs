@@ -25,6 +25,16 @@ export function summarizeDmaSites(data, { top = 10, search } = {}) {
   const counts = profile.dmaCopySizes;
   const calls = counts && [...counts.get, ...counts.put].reduce((sum, n) => sum + n, 0);
   const grouped = profile.dmaGroupedCopies;
+  const direct = profile.dmaDirect;
+  if (direct) {
+    for (const direction of ["get", "put"]) {
+      const { attempts, copies } = direct[direction] ?? {};
+      if (!Number.isSafeInteger(attempts) || !Number.isSafeInteger(copies) || copies < 0 || copies > attempts ||
+          !Array.isArray(counts?.[direction]) || copies + (grouped?.[direction] ?? 0) > counts[direction].reduce((sum, n) => sum + n, 0)) {
+        throw new Error(`Invalid direct ${direction} count`);
+      }
+    }
+  }
   if (grouped) {
     for (const direction of ["get", "put"]) {
       if (!Number.isSafeInteger(grouped[direction]) || grouped[direction] < 0 ||
@@ -37,6 +47,7 @@ export function summarizeDmaSites(data, { top = 10, search } = {}) {
     type: "spu-dma-sites", startFlip: profile.startFlip, endFlip: profile.endFlip, period: sample.period,
     calls, ...totals, dropped: sample.dropped, matched: sites.length, distinct: sample.sites.length,
     ...(grouped && { grouped, groupedShare: share(grouped.get + grouped.put, calls) }),
+    ...(direct && { direct, directShare: share(direct.get.copies + direct.put.copies, calls) }),
     coverage: grouped ? "Grouped list transfers are included. Samples count elements, elapsed time counts each group once."
       : "Older profile. Some grouped list transfers may be missing.",
     timing: "Sampled worker elapsed time includes preemption and overlaps other workers.",

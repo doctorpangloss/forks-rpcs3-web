@@ -39,6 +39,24 @@ test("grouped list samples count elements without multiplying the elapsed time",
   assert.throws(() => summarizeDmaSites({ ...profile, dmaGroupedCopies: { get: 7, put: 0 } }), /Invalid grouped/);
 });
 
+test("direct GET and PUT attempts only contribute to coverage after a successful copy", () => {
+  const profile = {
+    dmaCopySizes: { get: [3, 6], put: [1] }, dmaGroupedCopies: { get: 6, put: 0 },
+    dmaDirect: { get: { attempts: 4, copies: 2 }, put: { attempts: 1, copies: 1 } },
+    dmaSites: { period: 256, dropped: 0, sites: [] },
+  };
+  const report = summarizeDmaSites(profile);
+  assert.equal(report.calls, 10);
+  assert.equal(report.directShare, 30);
+  assert.equal(report.groupedShare, 60);
+  assert.equal(report.direct.get.attempts, 4);
+  profile.dmaDirect.get.copies = 4;
+  assert.throws(() => summarizeDmaSites(profile), /Invalid direct get count/);
+  profile.dmaDirect.get.copies = 0;
+  profile.dmaDirect.put.attempts = 0;
+  assert.throws(() => summarizeDmaSites(profile), /Invalid direct put count/);
+});
+
 test("missing or broken samples fail instead of appearing to be zero-cost", () => {
   assert.throws(() => summarizeDmaSites({}), /unavailable/);
   assert.throws(() => summarizeDmaSites({ dmaSites: { period: 256, sites: [{}] } }), /Invalid/);

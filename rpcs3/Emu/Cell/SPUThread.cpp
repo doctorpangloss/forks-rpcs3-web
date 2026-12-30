@@ -1168,6 +1168,7 @@ struct alignas(128) spu_web_dispatch_stats
 	std::array<atomic_t<u64>, 2> dma_partial_lines{};
 	std::array<atomic_t<u64>, 2> dma_reservation_slow_paths{};
 	std::array<atomic_t<u64>, 2> dma_grouped_copies{};
+	std::array<atomic_t<u64>, 2> dma_direct_attempts{}, dma_direct_copies{};
 	atomic_t<u64> dma_locked_list_batches{0};
 	struct dma_site
 	{
@@ -1388,6 +1389,7 @@ std::string spu_web_dispatch_profile_report()
 	}
 	report += "]}";
 	std::array<u64, 2> full_lines{}, partial_lines{}, slow_paths{}, grouped{};
+	std::array<u64, 2> direct{}, attempted{};
 	u64 locked_list_batches = 0;
 	for (const auto& slot : g_spu_web_stats)
 	{
@@ -1398,6 +1400,8 @@ std::string spu_web_dispatch_profile_report()
 			partial_lines[direction] += slot.dma_partial_lines[direction].load();
 			slow_paths[direction] += slot.dma_reservation_slow_paths[direction].load();
 			grouped[direction] += slot.dma_grouped_copies[direction].load();
+			direct[direction] += slot.dma_direct_copies[direction].load();
+			attempted[direction] += slot.dma_direct_attempts[direction].load();
 		}
 	}
 	fmt::append(report, R"(,"dmaCopyLines":{"get":{"full":%u,"partial":%u},"put":{"full":%u,"partial":%u}})",
@@ -1405,6 +1409,8 @@ std::string spu_web_dispatch_profile_report()
 	fmt::append(report, R"(,"dmaReservationSlowPaths":{"get":%u,"put":%u})", slow_paths[0], slow_paths[1]);
 	fmt::append(report, R"(,"dmaLockedListBatches":%u)", locked_list_batches);
 	fmt::append(report, R"(,"dmaGroupedCopies":{"get":%u,"put":%u})", grouped[0], grouped[1]);
+	fmt::append(report, R"(,"dmaDirect":{"get":{"attempts":%u,"copies":%u},"put":{"attempts":%u,"copies":%u}})",
+		attempted[0], direct[0], attempted[1], direct[1]);
 	spu_web_append_dma_sites(report);
 	if constexpr (g_spu_web_cache_profile_enabled)
 	{
@@ -2683,12 +2689,13 @@ static inline bool spu_web_observe_dma(const spu_thread& spu)
 		g_spu_web_reservation_trace_us.load(std::memory_order_relaxed);
 }
 
-// Rank-1 single-4K-page wasm64 main-RAM GET/PUT fast path for direct spu_exec_mfc_cmd.
-// Falls through to process_mfc_cmd() for queued/multi-page/reserved/RSX/MMIO/diagnostic transfers.
-extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
+// Direct wasm64 GET/PUT fast path for spu_exec_mfc_cmd.
+// Falls through to process_mfc_cmd() for queued/reserved/MMIO/diagnostic transfers.
+static bool spu_web_try_fast_mfc_cmd(spu_thread& spu) noexcept
 {
 #ifdef RPCS3_WEB_MEMORY64
-	if (spu.mfc_size != 0 || spu_web_observe_dma(spu) || g_spu_web_dispatch_profile.load()) [[unlikely]]
+	if (spu.mfc_size != 0 || spu.mfc_barrier || spu.mfc_fence || g_cfg.core.mfc_transfers_shuffling ||
+		spu.state.load() || spu_web_observe_dma(spu)) [[unlikely]]
 		return false;
 	const u32 cmd_base = spu.ch_mfc_cmd.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK);
 	if (cmd_base != MFC_GET_CMD && cmd_base != MFC_PUT_CMD)
@@ -2703,8 +2710,34 @@ extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
 	if (!is_main_ram && !is_vram)
 		return false;
 	const u32 lsa = spu.ch_mfc_cmd.lsa & (SPU_LS_SIZE - 1u);
-	if (lsa + sz > SPU_LS_SIZE || !vm::g_web_flat_guest_base)
+	if (spu.ch_mfc_cmd.lsa != lsa || lsa + sz > SPU_LS_SIZE)
 		return false;
+	if (!vm::g_web_flat_guest_base)
+	{
+		// Paged Memory64 uses distinct backing allocations. Restrict this
+		// path to one ordinary RAM page and use the same eligibility
+		// publication as inline PPU stores. Never assume adjacent backing.
+		const u32 page = eal >> 12;
+		if (!is_main_ram || page >= vm::web_page_rsrv_pages || (eal & 4095) + sz > 4096)
+			return false;
+		auto* const base = __atomic_load_n(&vm::g_web_write_pages[page], __ATOMIC_ACQUIRE);
+		if (!base)
+			return false;
+		auto& stamp = vm::g_web_page_rsrv_state[page];
+		u8* const guest = base + (eal & 4095);
+		if (cmd_base == MFC_GET_CMD)
+		{
+			if (!(vm::g_pages[page].load() & vm::page_readable))
+				return false;
+			return vm::web_dma_page::try_get(stamp, [&] { std::memcpy(spu.ls + lsa, guest, sz); });
+		}
+		if (!vm::web_dma_page::try_put(stamp))
+			return false;
+		std::memcpy(guest, spu.ls + lsa, sz);
+		vm::web_dma_page::end_put(stamp);
+		vm::note_write(eal, sz);
+		return true;
+	}
 	const u32 b0 = eal >> 16;
 	const u32 b1 = (eal + sz - 1u) >> 16;
 	if (!((vm::g_web_flat_rw_64k[b0 >> 6].load(std::memory_order_relaxed) >> (b0 & 63u)) & 1ull))
@@ -3227,6 +3260,50 @@ struct spu_web_list_profile
 	}
 };
 
+static void spu_web_note_dma_copy(spu_web_dispatch_stats& stats, u32 direction, u32 ea, u32 size)
+{
+	const u32 bucket = size <= 16 ? 0 : size <= 128 ? 1 : size <= 512 ? 2 : size <= 4096 ? 3 : 4;
+	stats.dma_copy_sizes[direction][bucket]++;
+	const u32 leading = std::min(size, (0u - ea) & 127);
+	const u32 remaining = size - leading;
+	stats.dma_full_lines[direction] += remaining / 128;
+	stats.dma_partial_lines[direction] += static_cast<u64>((leading != 0) + ((remaining & 127) != 0));
+}
+
+// Keep the same transfer path with profiling enabled. Rejected commands
+// are counted as attempts only. Their eventual copies are charged by the
+// normal MFC path, which also owns queued operations and split transfers.
+[[gnu::noinline]] static bool spu_web_profile_direct_mfc(spu_thread& spu) noexcept
+{
+	const u32 cmd = spu.ch_mfc_cmd.cmd & ~(MFC_BARRIER_MASK | MFC_FENCE_MASK);
+	const u32 size = spu.ch_mfc_cmd.size;
+	if (!size || (cmd != MFC_GET_CMD && cmd != MFC_PUT_CMD))
+		return spu_web_try_fast_mfc_cmd(spu);
+	const u32 direction = cmd == MFC_GET_CMD ? 0 : 1;
+	auto& stats = g_spu_web_stats[spu.index % g_spu_web_stats.size()];
+	stats.dma_direct_attempts[direction]++;
+	static thread_local u32 clock = 0;
+	clock = clock * 1664525u + 1013904223u;
+	const u64 site = (clock >> 24) == (spu.index & 255) ? spu_web_dma_site_key(spu) : 0;
+	const double begin = site ? emscripten_get_now() : 0;
+	if (!spu_web_try_fast_mfc_cmd(spu))
+		return false;
+	if (site)
+		spu_web_record_dma_site(stats, direction, site, size, static_cast<u64>((emscripten_get_now() - begin) * 1e6), 0);
+	spu_web_note_dma_copy(stats, direction, spu.ch_mfc_cmd.eal, size);
+	stats.dma_direct_copies[direction]++;
+	return true;
+}
+
+extern "C" bool spu_web_fast_mfc_cmd(spu_thread& spu) noexcept
+{
+	const bool handled = g_spu_web_dispatch_profile.load() ? spu_web_profile_direct_mfc(spu) : spu_web_try_fast_mfc_cmd(spu);
+	// do_dma_transfer clears the cached failed PUTLLC address, except
+	// for zero-size commands which do not invoke a transfer.
+	if (handled && spu.ch_mfc_cmd.size) spu.last_faddr = 0;
+	return handled;
+}
+
 template <bool IsGet>
 static void spu_web_copy_dma(const spu_thread* spu, u32 ea, u32 lsa, u8* destination, const u8* source, u32 size)
 {
@@ -3262,12 +3339,7 @@ static void spu_web_copy_dma(const spu_thread* spu, u32 ea, u32 lsa, u8* destina
 		constexpr u32 direction = IsGet ? 0 : 1;
 		const u32 index = spu ? spu->index : 0;
 		auto& stats = g_spu_web_stats[index % g_spu_web_stats.size()];
-		const u32 bucket = size <= 16 ? 0 : size <= 128 ? 1 : size <= 512 ? 2 : size <= 4096 ? 3 : 4;
-		stats.dma_copy_sizes[direction][bucket]++;
-		const u32 leading = std::min(size, (0u - ea) & 127);
-		const u32 remaining = size - leading;
-		stats.dma_full_lines[direction] += remaining / 128;
-		stats.dma_partial_lines[direction] += static_cast<u64>((leading != 0) + ((remaining & 127) != 0));
+		spu_web_note_dma_copy(stats, direction, ea, size);
 		// Sample the copy itself, excluding hashing and counter publication.
 		// Worker elapsed times include preemption and are not additive wall time.
 		static thread_local u32 clock = 0;

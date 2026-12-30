@@ -14,6 +14,18 @@ namespace vm::web_dma_page
 	constexpr std::uint64_t reservation_mask = 0xfffu << 12;
 	constexpr std::uint64_t epoch = 1u << 24;
 
+	// The destination is the issuing SPU's private LS. A failed check
+	// requires a complete replay through the ordinary line transfer.
+	template <typename T, typename Copy>
+	inline bool try_get(const std::atomic<T>& state, Copy&& copy) noexcept
+	{
+		const T before = state.load(std::memory_order_acquire);
+		if (before & (exclusive | shared_mask | reservation_mask)) return false;
+		copy();
+		std::atomic_thread_fence(std::memory_order_acquire);
+		return state.load(std::memory_order_acquire) == before;
+	}
+
 	template <typename T>
 	inline bool try_put(std::atomic<T>& state) noexcept
 	{
