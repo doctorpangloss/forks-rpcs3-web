@@ -167,9 +167,79 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
   if (lbp2 && options.strictAot && options.suspending && options.directRenderer) {
     options.directSubmitDraws ??= 512;
     options.accurateSpuDma ??= true;
+    if (!/\.SAVESTAT(?:\.zst)?$/i.test(target ?? "")) options.introProfile = "lbp2";
   }
   options.coreUrl ??= options.suspending ? "./core/jspi/rpcs3-web.mjs" : "./core/rpcs3-web.mjs";
   return options;
+}
+
+// A cold launch can spend an arbitrary number of guest flips loading. Watch
+// for the transition from the loading screen to sustained movie playback.
+// This is a controller action only. It neither alters emulated time nor
+// declares the subsequent frames to be gameplay.
+export function createIntroStart(profile, scheduled = false, confirmSetup = false) {
+  if (profile !== "lbp2" || scheduled) return undefined;
+  let previousFlip = 0, previousDraws = 0, loading = 0, movie = 0;
+  let armed = false, setup = 0;
+  const state = { phase: "loading", press: null, release: null };
+  return {
+    state,
+    cancel() {
+      state.phase = "cancelled";
+    },
+    update(flip, draws) {
+      if (state.phase === "done" || state.phase === "cancelled" ||
+          !Number.isFinite(draws) || flip <= previousFlip) return;
+      const elapsed = flip - previousFlip;
+      const rate = (draws - previousDraws) / elapsed;
+      previousFlip = flip;
+      previousDraws = draws;
+      if (state.phase === "held") {
+        if (flip - state.press < 40) return;
+        state.phase = "done";
+        state.release = flip;
+        return false;
+      }
+      if (state.phase === "setup") {
+        if (flip - state.setup < 8) return;
+        state.phase = "waiting";
+        return false;
+      }
+      if (rate >= 200) {
+        state.phase = "cancelled";
+        return;
+      }
+      if (elapsed > 12) {
+        loading = movie = setup = 0;
+        return;
+      }
+      if (!armed) {
+        if (rate >= 8 && rate <= 32) loading += elapsed;
+        else loading = 0;
+        if (loading >= 90) {
+          armed = true;
+          state.phase = "waiting";
+        }
+        return;
+      }
+      // A fresh test profile can stop at screen calibration indefinitely.
+      // Only scripted runs that request the default size confirm that prompt.
+      if (confirmSetup && state.setup === undefined) {
+        setup = rate === 18 ? setup + elapsed : 0;
+        if (setup >= 30) {
+          state.setup = flip;
+          state.phase = "setup";
+          return true;
+        }
+      }
+      if (rate >= 0.5 && rate < 1.5) movie += elapsed;
+      else movie = 0;
+      if (movie < 90) return;
+      state.phase = "held";
+      state.press = flip;
+      return true;
+    },
+  };
 }
 
 // A standalone canvas publishes only the explicitly copied ImageBitmaps.

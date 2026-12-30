@@ -52,6 +52,7 @@ function parseArgs(argv) {
     trace: "",
     traceOffset: 0,
     traceUntil: 0,
+    skipMovie: "",
     traceOut: "",
     livePad: "",
     spuDecoder: "static",
@@ -159,6 +160,10 @@ function parseArgs(argv) {
     throw new Error("Invalid duration, capture interval or probe length");
   }
   if (opts.trace && opts.autoDrive) throw new Error("Scheduled replay owns the pad. Choose --trace or --autoDrive.");
+  if (opts.skipMovie && (!["0", "1"].includes(opts.skipMovie) || opts.attach ||
+      (opts.skipMovie === "1" && (opts.trace || opts.autoDrive || /\.SAVESTAT(?:\.zst)?$/i.test(opts.boot))))) {
+    throw new Error("--skipMovie 1 requires a cold boot without another source of scripted inputs");
+  }
   if (!Number.isSafeInteger(opts.traceUntil) || opts.traceUntil < 0 || (opts.traceUntil && !opts.trace)) {
     throw new Error("--traceUntil requires a trace and a nonnegative guest flip");
   }
@@ -499,6 +504,7 @@ async function main() {
   if (opts.watchSpuAtomics) query.set("watchSpuAtomics", opts.watchSpuAtomics.join(","));
   if (opts.watchPpuLoad) query.set("watchPpuLoad", opts.watchPpuLoad.join(":"));
   if (opts.watchPpuDescriptorPublish) query.set("watchPpuDescriptorPublish", opts.watchPpuDescriptorPublish.join(":"));
+  if (opts.skipMovie) query.set("skipMovie", opts.skipMovie);
   if (opts.descriptorWatchStartFlip) query.set("descriptorWatchStartFlip", opts.descriptorWatchStartFlip);
   if (opts.phaseOut) query.set("surfaceTiming", "1");
   if (opts.spuProfileOut) {

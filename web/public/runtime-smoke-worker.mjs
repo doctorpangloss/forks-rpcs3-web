@@ -1,6 +1,6 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
 import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
-import { ppuCodegenPolicies, spuMlaaModes, spursSelectorModes } from "./rpcs3-runtime-session.mjs";
+import { createIntroStart, ppuCodegenPolicies, spuMlaaModes, spursSelectorModes } from "./rpcs3-runtime-session.mjs";
 import { readJobQueueSnapshot } from "./rpcs3-job-queue-snapshot.mjs";
 import { startAtomicTrace } from "./rpcs3-atomic-trace.mjs";
 import { collectSpuWaitSamples } from "./rpcs3-spu-wait-samples.mjs";
@@ -68,6 +68,7 @@ let spuDispatcher;
 let padState = { digital1: 0, digital2: 0, leftX: 128, leftY: 128, rightX: 128, rightY: 128 };
 let moduleCreateMs = 0;
 let recordInputs = false;
+let introStart;
 const inputTrace = [];
 const pendingScheduledInput = [];
 let inputScheduleReady = false;
@@ -529,6 +530,11 @@ function debugRead32(address) {
   return module.ccall("rpcs3_web_debug_read32", "number", ["number"], [address]) >>> 0;
 }
 
+function effectivePad() {
+  if (introStart?.state.phase === "setup") return { ...padState, digital2: padState.digital2 | 64 };
+  return introStart?.state.phase === "held" ? { ...padState, digital1: padState.digital1 | 8 } : padState;
+}
+
 function applyPadState(next = {}) {
   padState = {
     digital1: Number(next.digital1 ?? padState.digital1) >>> 0,
@@ -538,9 +544,11 @@ function applyPadState(next = {}) {
     rightX: Math.max(0, Math.min(255, Number(next.rightX ?? padState.rightX))) >>> 0,
     rightY: Math.max(0, Math.min(255, Number(next.rightY ?? padState.rightY))) >>> 0,
   };
+  if (padState.digital1 & 8) introStart?.cancel();
+  const pad = effectivePad();
   module?.ccall("rpcs3_web_set_pad", null,
     ["number", "number", "number", "number", "number", "number"],
-    [padState.digital1, padState.digital2, padState.leftX, padState.leftY, padState.rightX, padState.rightY]);
+    [pad.digital1, pad.digital2, pad.leftX, pad.leftY, pad.rightX, pad.rightY]);
 }
 
 function autoAdvanceEntries(delaySec, untilFrame = 1_500, intervalFrames = 60) {
@@ -703,6 +711,10 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   const drawRequired = untilDraw;
   const frameOk = initialized === 1 && bootResult === 0 && flipPacketCount === 1 && (!drawRequired || drawPacketCount > 0);
   const emuFlipId = module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0;
+  if (introStart && introStart.update(emuFlipId, directStats?.draws) !== undefined) {
+    applyPadState();
+    if (recordInputs) inputTrace.push({ frame: emuFlipId, ...effectivePad() });
+  }
   const hostTimeMs = workerEpochMs + performance.now();
   if (pendingDescriptorWatch && emuFlipId >= pendingDescriptorWatch.startFlip) {
     pendingDescriptorWatch.arm();
@@ -783,6 +795,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     presentedSkips,
     skippedFrames,
     padScheduleApplied: module.ccall("rpcs3_web_pad_schedule_applied", "number", [], []) >>> 0,
+    introStart: introStart?.state,
     descriptorWatchActualFlip,
     captureMs,
     workingSet: workingSet(),
@@ -862,11 +875,16 @@ scope.addEventListener("message", async (event) => {
       const frame = module._rpcs3_web_pad_schedule_frame
         ? (module.ccall("rpcs3_web_pad_schedule_frame", "number", [], []) >>> 0)
         : (module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0);
-      inputTrace.push({ frame, ...padState });
+      inputTrace.push({ frame, ...effectivePad() });
     }
     return;
   }
   if (event.data?.type === "schedule-input") {
+    if (introStart) {
+      const held = introStart.state.phase === "held" || introStart.state.phase === "setup";
+      introStart.cancel();
+      if (held) applyPadState();
+    }
     if (inputScheduleReady) {
       appendScheduledInput(event.data.entries);
     } else {
@@ -1142,6 +1160,7 @@ scope.addEventListener("message", async (event) => {
   diagnostics = event.data.diagnostics === true;
   presentLatestOnly = event.data.presentLatestOnly === true;
   recordInputs = event.data.recordInputs === true;
+  introStart = undefined;
   inputTrace.length = 0;
   pendingScheduledInput.length = 0;
   inputScheduleReady = false;
@@ -1524,6 +1543,7 @@ scope.addEventListener("message", async (event) => {
       ...pendingScheduledInput.splice(0),
     ];
     module.ccall("rpcs3_web_pad_schedule_clear", null, [], []);
+    introStart = createIntroStart(event.data.introProfile, scheduledInput.length > 0, event.data.confirmSetup === true);
     padDeliveryTraceEnabled = event.data.tracePadDelivery === true;
     if (padDeliveryTraceEnabled && !module._rpcs3_web_trace_pad_delivery) {
       throw new Error("This core does not support controller delivery tracing");

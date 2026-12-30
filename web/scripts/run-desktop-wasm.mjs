@@ -148,6 +148,7 @@ function parseArgs(argv) {
     else if (a === "--packet-webgpu") opts.directRenderer = false;
     else if (a === "--read-color-buffers") opts.readColorBuffers = true;
     else if (a === "--save-state") opts.saveState = true;
+    else if (a === "--skip-movie") opts.skipMovie = true;
     else if (a === "--png" && argv[i + 1]) opts.pngPath = path.resolve(argv[++i]);
     else if (a === "--json" && argv[i + 1]) opts.jsonPath = path.resolve(argv[++i]);
     else if (a === "--opfs" && argv[i + 1]) opts.opfsDir = path.resolve(argv[++i]);
@@ -714,6 +715,8 @@ async function main() {
       spuBlockSize: opts.spuBlockSize,
       clockScale: bundleOptions.clockScale,
       accurateSpuDma: bundleOptions.accurateSpuDma,
+      introProfile: opts.skipMovie ? bundleOptions.introProfile : undefined,
+      confirmSetup: opts.skipMovie,
       inputTrace,
       tracePadDelivery: process.env.RPCS3_TRACE_PAD_DELIVERY === "1",
       tracePc: opts.tracePc,
@@ -967,6 +970,7 @@ async function main() {
       presentationHash,
       emuFlipId: lastFrameResult.emuFlipId,
       padScheduleApplied: inputEntriesApplied,
+      introStart: lastFrameResult.introStart,
       inputEntriesDue,
       inputEntriesApplied,
       replayInputVerified,

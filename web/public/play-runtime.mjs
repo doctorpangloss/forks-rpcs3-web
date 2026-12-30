@@ -283,6 +283,7 @@ function updateStatus(frame) {
     threads: frame.threads,
     droppedPackets: frame.droppedPackets,
     padScheduleApplied: frame.padScheduleApplied,
+    introStart: frame.introStart,
     // Whether a title's compiled blocks are in play, which is the difference between a title
     // running and a title crawling through the interpreter
     ppuAotBlocks: frame.ppuAotTable?.blocks,
@@ -588,6 +589,8 @@ async function start() {
     inputTrace: trace && checkpointInputs(trace.entries, Number(search.get("traceOffset") ?? 0))
       .filter(({ frame }) => !traceUntil || frame < traceUntil),
     pad: controlState(),
+    introProfile: trace || search.get("skipMovie") === "0" || introSkip ? undefined : options.introProfile,
+    confirmSetup: search.get("skipMovie") === "1",
     autoStartSec: Number(search.get("autoStartSec")) || 0,
     autoStartUntilFrame: Number(search.get("autoStartUntilFrame")) || undefined,
     autoStartIntervalFrames: Number(search.get("autoStartIntervalFrames")) || undefined,

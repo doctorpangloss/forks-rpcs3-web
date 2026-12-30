@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createDisplayPacer, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { createDisplayPacer, createIntroStart, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
 
 it("distinguishes verified guest SPURS reservations from host dispatches", () => {
   const stats = { mode: "verify", guestStores: 32, verified: 29, retries: 3, mismatches: 0, calls: 0 };
@@ -167,11 +167,59 @@ it("uses the LBP2 defaults for its strict JSPI bundle and honors overrides", asy
   ] }) })));
   const options = await runtimeOptions(target);
   expect(options).toMatchObject({ strictAot: true, suspending: true, directSubmitDraws: 512, accurateSpuDma: true, clockScale: 100 });
+  expect(options.introProfile).toBeUndefined();
+  expect((await runtimeOptions("/opfs/games/BCUS98372.iso")).introProfile).toBe("lbp2");
   expect(options.spuMlaaMode).toBeUndefined();
   expect((await runtimeOptions(target, { spuMlaaMode: "hle" })).spuMlaaMode).toBe("hle");
   expect(await runtimeOptions(target, { spuMlaaMode: "off", directSubmitDraws: 0, clockScale: 50 }))
     .toMatchObject({ spuMlaaMode: "off", directSubmitDraws: 0, clockScale: 50 });
   expect((await runtimeOptions(target, { suspending: false })).spuMlaaMode).toBeUndefined();
+});
+
+it.each([900, 3900])("sends Start once at the movie after %d loading flips", loading => {
+  const gate = createIntroStart("lbp2");
+  const edges = [];
+  let draws = 0;
+  for (let flip = 3; flip <= loading + 900; flip += 3) {
+    draws += flip <= loading ? 51 : 3;
+    const edge = gate.update(flip, draws);
+    if (edge !== undefined) edges.push([flip, edge]);
+    expect(gate.update(flip, draws)).toBeUndefined();
+  }
+  expect(edges).toEqual([[loading + 90, true], [loading + 132, false]]);
+  expect(gate.state.phase).toBe("done");
+});
+
+it("does not send Start during a replay, a short transition or a movie after gameplay", () => {
+  expect(createIntroStart("lbp2", true)).toBeUndefined();
+  expect(createIntroStart(undefined)).toBeUndefined();
+  const gate = createIntroStart("lbp2");
+  let flip = 0, draws = 0;
+  function advance(n, dpf) {
+    for (let i = 0; i < n; ++i) expect(gate.update(++flip, draws += dpf)).toBeUndefined();
+  }
+  advance(300, 1);
+  advance(200, 17);
+  advance(60, 1);
+  advance(100, 450);
+  advance(180, 17);
+  advance(300, 1);
+  expect(gate.state.phase).toBe("cancelled");
+});
+
+it("accepts calibration only on request and stops if the player takes over", () => {
+  for (const confirm of [false, true]) {
+    const gate = createIntroStart("lbp2", false, confirm);
+    const changes = [];
+    let draws = 0;
+    for (let f = 1; f <= 400; ++f) {
+      const changed = gate.update(f, draws += f <= 160 ? 19 : 18);
+      if (changed !== undefined) changes.push([f, changed]);
+    }
+    expect(changes).toEqual(confirm ? [[190, true], [198, false]] : []);
+    gate.cancel();
+    for (let f = 401; f < 590; ++f) expect(gate.update(f, ++draws)).toBeUndefined();
+  }
 });
 
 it("preserves an explicit disabled bundle while supplying the other title default", async () => {
