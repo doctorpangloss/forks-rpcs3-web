@@ -1000,6 +1000,13 @@ struct alignas(128) spu_web_dispatch_stats
 	std::array<atomic_t<u64>, 2> dma_partial_lines{};
 	std::array<atomic_t<u64>, 2> dma_reservation_slow_paths{};
 	atomic_t<u64> dma_locked_list_batches{0};
+	struct dma_site
+	{
+		atomic_t<u64> key{0};
+		atomic_t<u64> calls{0}, bytes{0}, elapsed_ns{0}, contended{0};
+	};
+	std::array<std::array<dma_site, 256>, 2> dma_sites{};
+	atomic_t<u64> dma_site_drops{0};
 };
 
 static std::array<spu_web_dispatch_stats, 8> g_spu_web_stats{};
@@ -1117,6 +1124,46 @@ void spu_web_dispatch_profile_enable()
 static void spu_web_append_descriptor_timeline(std::string& report);
 #endif
 
+// The same LS address can host many overlays. Keep the caller and a
+// fingerprint of the aligned instruction group alongside the PC. These
+// are profiling labels, never dispatch identities.
+static void spu_web_append_dma_sites(std::string& report)
+{
+	fmt::append(report, R"(,"dmaSites":{"period":256,"sites":[)");
+	u64 dropped = 0;
+	bool first = true;
+	for (const auto& stats : g_spu_web_stats)
+		dropped += stats.dma_site_drops.load();
+	for (u32 direction = 0; direction < 2; ++direction)
+	{
+		struct totals { u64 calls = 0, bytes = 0, ns = 0, contended = 0; };
+		std::unordered_map<u64, totals> sites;
+		for (const auto& stats : g_spu_web_stats)
+		{
+			for (const auto& entry : stats.dma_sites[direction])
+			{
+				const u64 key = entry.key.load(), count = entry.calls.load();
+				if (!key || !count)
+					continue;
+				auto& site = sites[key];
+				site.calls += count;
+				site.bytes += entry.bytes.load();
+				site.ns += entry.elapsed_ns.load();
+				site.contended += entry.contended.load();
+			}
+		}
+		for (const auto& [key, site] : sites)
+		{
+			fmt::append(report, R"(%s{"direction":"%s","pc":"0x%05x","lr":"0x%05x","codeTag":"%08x","samples":%u,"sampleBytes":%u,"sampleNs":%u,"contended":%u})",
+				first ? "" : ",", direction ? "PUT" : "GET", static_cast<u32>(key & 65535) << 2,
+				static_cast<u32>((key >> 16) & 65535) << 2, static_cast<u32>(key >> 32),
+				site.calls, site.bytes, site.ns, site.contended);
+			first = false;
+		}
+	}
+	fmt::append(report, R"(],"dropped":%u})", dropped);
+}
+
 std::string spu_web_dispatch_profile_report()
 {
 	u64 attempts = 0, rejected = 0, syncs = 0, interpreted = 0, same_pc = 0, chain_calls = 0, chain_blocks = 0, region_calls = 0, region_blocks = 0;
@@ -1187,6 +1234,7 @@ std::string spu_web_dispatch_profile_report()
 		full_lines[0], partial_lines[0], full_lines[1], partial_lines[1]);
 	fmt::append(report, R"(,"dmaReservationSlowPaths":{"get":%u,"put":%u})", slow_paths[0], slow_paths[1]);
 	fmt::append(report, R"(,"dmaLockedListBatches":%u)", locked_list_batches);
+	spu_web_append_dma_sites(report);
 	if constexpr (g_spu_web_cache_profile_enabled)
 	{
 		u64 cold = 0, generation_misses = 0, hits = 0, cache_rejections = 0;
@@ -2913,6 +2961,37 @@ static u32 spu_web_copy_dma_lines(const spu_thread* spu, u32 ea, u32 lsa, u8* de
 	return slow_paths;
 }
 
+static u64 spu_web_dma_site_key(const spu_thread& spu)
+{
+	const u32 pc = spu.pc & 0x3fffc;
+	const auto* group = spu._ptr<u8>(pc & -16);
+	u32 tag = 2166136261u;
+	for (u32 i = 0; i < 16; i++)
+		tag = (tag ^ group[i]) * 16777619u;
+	return (static_cast<u64>(tag) << 32) | ((spu.gpr[0]._u32[3] & 0x3fffc) << 14) | (pc >> 2);
+}
+
+static void spu_web_record_dma_site(spu_web_dispatch_stats& stats, u32 direction, u64 key, u32 bytes, u64 elapsed_ns, u32 slow_paths)
+{
+	auto& table = stats.dma_sites[direction];
+	const u32 hash = static_cast<u32>((key ^ (key >> 32)) * 2654435761u) >> 24;
+	for (u32 i = 0; i < 16; ++i)
+	{
+		auto& entry = table[(hash + i) % table.size()];
+		const u64 found = entry.key.load();
+		if (found == key || (!found && entry.key.compare_and_swap_test(0, key)))
+		{
+			entry.bytes += bytes;
+			entry.elapsed_ns += elapsed_ns;
+			if (slow_paths)
+				entry.contended++;
+			entry.calls++;
+			return;
+		}
+	}
+	stats.dma_site_drops++;
+}
+
 template <bool IsGet>
 static void spu_web_copy_dma(const spu_thread* spu, u32 ea, u32 lsa, u8* destination, const u8* source, u32 size)
 {
@@ -2954,7 +3033,15 @@ static void spu_web_copy_dma(const spu_thread* spu, u32 ea, u32 lsa, u8* destina
 		const u32 remaining = size - leading;
 		stats.dma_full_lines[direction] += remaining / 128;
 		stats.dma_partial_lines[direction] += static_cast<u64>((leading != 0) + ((remaining & 127) != 0));
+		// Sample the copy itself, excluding hashing and counter publication.
+		// Worker elapsed times include preemption and are not additive wall time.
+		static thread_local u32 clock = 0;
+		clock = clock * 1664525u + 1013904223u;
+		const u64 site = spu && (clock >> 24) == (index & 255) ? spu_web_dma_site_key(*spu) : 0;
+		const double begin = site ? emscripten_get_now() : 0;
 		const u32 slow_paths = spu_web_copy_dma_lines<IsGet, true>(spu, ea, lsa, destination, source, size, watch_descriptor);
+		if (site)
+			spu_web_record_dma_site(stats, direction, site, size, static_cast<u64>((emscripten_get_now() - begin) * 1e6), slow_paths);
 		if (slow_paths)
 		{
 			stats.dma_reservation_slow_paths[direction] += slow_paths;
@@ -4938,7 +5025,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 #ifdef RPCS3_WEB_JSPI
 						const bool mlaa_needs_wgsl_breakout =
 #ifdef RPCS3_STATIC_SPU_LINK
-							(mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact || mlaa_mode == spu_web_mlaa_mode::verify_transpose);
+							(mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact ||
+								mlaa_mode == spu_web_mlaa_mode::verify_transpose || mlaa_mode == spu_web_mlaa_mode::verify_pairs);
 #else
 							(mlaa_mode != spu_web_mlaa_mode::disabled);
 #endif

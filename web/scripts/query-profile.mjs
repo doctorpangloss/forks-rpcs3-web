@@ -37,12 +37,14 @@
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call --registers 3,7,8,10
 //   node web/scripts/query-profile.mjs fault.ls.atomics.json --atomic-trace --search 0x000025e8 --top 5
+//   node web/scripts/query-profile.mjs active.spu.json --dma-sites --top 5
 //   node web/scripts/query-profile.mjs fault.ls --spu-snapshot --ls-range 0x200:0x240 --registers 0,1,3
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
 import { snapshotJobQueues } from "../public/rpcs3-job-queue-snapshot.mjs";
 import { summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
+import { summarizeDmaSites } from "./dma-sites.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { summarizeRsxTimings } from "./rsx-frame-budget.mjs";
@@ -159,6 +161,7 @@ function parseArgs(argv) {
     else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
     else if (a === "--spu-call") opts.spuCall = true;
     else if (a === "--atomic-trace") opts.atomicTrace = true;
+    else if (a === "--dma-sites") opts.dmaSites = true;
     else if (a === "--queue-progress") opts.queueProgress = true;
     else if (a === "--ls-hash-ranges") opts.lsHashRanges = argv[++i];
     else if (a === "--spu-snapshot") opts.spuSnapshot = true;
@@ -1173,6 +1176,10 @@ if (opts.watchWriters) {
   process.exit(0);
 }
 let raw = JSON.parse(fs.readFileSync(targetFile, "utf8"));
+if (opts.dmaSites) {
+  console.log(JSON.stringify(summarizeDmaSites(raw, opts), null, 2));
+  process.exit(0);
+}
 if (opts.descriptorTimeline && Number.isInteger(raw?.descriptorRecords) && typeof raw.report === "string") {
   const reportPath = path.resolve(path.dirname(targetFile), raw.report);
   const siblingReport = path.join(path.dirname(targetFile), path.basename(reportPath));
