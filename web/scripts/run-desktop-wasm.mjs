@@ -1114,6 +1114,7 @@ async function main() {
     }
     report.shutdown = {
       stoppedCleanly: shutdown?.stoppedCleanly === true,
+      detail: shutdown?.detail,
       stopMs: shutdown?.stopMs,
       padDelivery: shutdown?.padDelivery,
       descriptorTimeline: shutdown?.descriptorTimeline,
@@ -1267,7 +1268,8 @@ async function main() {
 
   function stopRuntime(saveState = false) {
     shutdownRequested = true;
-    const result = waitNextResult("runtime-shutdown", saveState ? 90_000 : 10_000).catch(() => null);
+    const result = waitNextResult("runtime-shutdown", saveState ? 90_000 : 10_000)
+      .catch(error => ({ ok: false, detail: String(error?.message ?? error) }));
     worker.postMessage({ type: "shutdown", saveState });
     return result;
   }

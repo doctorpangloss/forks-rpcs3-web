@@ -2447,9 +2447,34 @@ namespace vm
 			// Map the memory through the same method as alloc() and falloc()
 			// Copy the shared handle unconditionally
 #ifdef RPCS3_WEB
-			ensure(try_alloc(addr0, pflags, size0, ::as_rvalue(flags & preallocated
-				? std::make_shared<utils::shm>(this->addr == rsx::constants::local_mem_base ? this->size : size0)
-				: shared[ar.pop<usz>()])));
+			if (flags & preallocated)
+			{
+				ensure(try_alloc(addr0, pflags, size0, std::make_shared<utils::shm>(
+					this->addr == rsx::constants::local_mem_base ? this->size : size0)));
+			}
+			else
+			{
+				auto& block = shared.at(ar.pop<usz>());
+#ifdef RPCS3_WEB_MEMORY64
+				// vm::load decodes the bytes before the guest addresses are known.
+				// Recreate the first full mapping just like a cold allocation so
+				// flat AOT loads and the page table see the same bytes. During
+				// single-threaded load every earlier mapping owns a handle too.
+				std::shared_ptr<utils::shm> decoded;
+				if (g_web_flat_guest_base && u64{addr0} + size0 <= g_web_flat_guest_size &&
+					block.use_count() == 1 && block->size() == size0)
+				{
+					decoded = std::exchange(block, std::make_shared<utils::shm>(size0, block->flags()));
+				}
+#endif
+				ensure(try_alloc(addr0, pflags, size0, ::as_rvalue(block)));
+#ifdef RPCS3_WEB_MEMORY64
+				if (decoded)
+				{
+					std::memcpy(block->get(), decoded->get(), size0);
+				}
+#endif
+			}
 #else
 			ensure(try_alloc(addr0, pflags, size0, ::as_rvalue(flags & preallocated ? null_shm : shared[ar.pop<usz>()])));
 #endif

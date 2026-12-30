@@ -62,6 +62,12 @@ Module["rpcs3PopulatePpuAot"] = (load) => {
         guestPages.__rpcs3_guest_flat_base = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
         continue;
       }
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_flat_fast_write_4k") {
+        const address = wasmExports["rpcs3_web_flat_fast_write_4k_address"]?.();
+        if (!address) throw new Error("PPU module requires flat write tracking from the runtime");
+        guestPages.__rpcs3_flat_fast_write_4k = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(address));
+        continue;
+      }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_web_store_metadata") {
         const address = wasmExports["rpcs3_web_vm_store_metadata_address"]?.();
         if (!address) throw new Error("PPU module requires inline guest-store metadata from the runtime");

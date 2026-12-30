@@ -174,6 +174,23 @@ it("applies inline stores only to the indexed PPU bundle that requires them", as
   expect((await runtimeOptions(target, { suspending: false, ppuInlineWrites: false })).ppuInlineWrites).toBe(false);
 });
 
+it("restores the indexed game at the same clock as a disc, even with multiple installed titles", async () => {
+  const target = "/opfs/rpcs3//savestates/BLES00875/BLES00875_1_0.SAVESTAT.zst";
+  const disc = "/opfs/games/3ddot.iso";
+  const titles = [{ serial: "BCUS98372", ppu: "other.json" },
+    { disc, serial: "BLES00875", ppu: "dot.json", spu: "spu.json", strictAot: true }];
+  vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ titles }) })));
+  const opts = { suspending: false };
+  expect(await runtimeOptions(target, opts)).toEqual(await runtimeOptions(disc, opts));
+  expect(await runtimeOptions(target.toLowerCase(), opts))
+    .toMatchObject({ clockScale: 100, ppuAotBundle: "dot.json", strictAot: true });
+  expect(await runtimeOptions(target, { ...opts, clockScale: 80 })).toMatchObject({ clockScale: 80 });
+  titles.pop();
+  expect((await runtimeOptions(target, opts)).ppuAotBundle).toBeUndefined();
+  expect(await runtimeOptions("/opfs/quick.SAVESTAT", { ...opts, strictAot: true }))
+    .toMatchObject({ clockScale: 100 });
+});
+
 it("uses the LBP2 defaults for its strict JSPI bundle and honors overrides", async () => {
   const target = "/opfs/rpcs3/savestates/BCUS98372/BCUS98372_1_4.SAVESTAT.zst";
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ titles: [

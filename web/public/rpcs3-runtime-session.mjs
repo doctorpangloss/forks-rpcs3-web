@@ -95,9 +95,11 @@ export function ppuCodegenPolicies(request, { strictAot, autoRecomp, semanticsVe
 }
 
 export async function runtimeOptions(target, overrides = {}, assetBase = import.meta.url) {
+  const checkpoint = /\.SAVESTAT(?:\.zst)?$/i.test(target ?? "");
+  const checkpointSerial = checkpoint && target.match(/\/([a-z]{4}\d{5})(?=[_/.])/i)?.[1].toUpperCase();
   const commercial = Boolean(
     target?.startsWith("/opfs/games/") ||
-    (target?.startsWith("/opfs/") && (/lbp|littlebigplanet|BCUS98245|BCUS98372/i.test(target) || /\.iso(?:\/|$)/i.test(target)))
+    (target?.startsWith("/opfs/") && (checkpointSerial || /lbp|littlebigplanet|BCUS98245|BCUS98372/i.test(target) || /\.iso(?:\/|$)/i.test(target)))
   );
   let bundles = {};
   let titleSerial;
@@ -108,8 +110,9 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
       if (response.ok && (!contentType || contentType.includes("json"))) {
         const titles = (await response.json()).titles ?? [];
         const entry = titles.find((title) => title.disc === target)
-          ?? titles.find((title) => title.serial && target.includes(title.serial))
-          ?? (/\.SAVESTAT(?:\.zst)?$/i.test(target) && titles.length === 1 ? titles[0] : undefined);
+          ?? titles.find((title) => title.serial && (checkpointSerial
+            ? title.serial.toUpperCase() === checkpointSerial : target.includes(title.serial)))
+          ?? (checkpoint && !checkpointSerial && titles.length === 1 ? titles[0] : undefined);
         if (entry) {
           titleSerial = entry.serial;
           bundles = { ppuAotBundle: entry.ppu, spuAotBundle: entry.spu, prxAotIndex: entry.prx, strictAot: entry.strictAot === true };
@@ -140,6 +143,9 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
     ...Object.fromEntries(Object.entries(overrides).filter(([, value]) => value !== undefined)),
   };
   if (options.strictAot) {
+    // Also cover explicitly supplied bundles and arbitrarily named save
+    // files. Otherwise a restore silently falls back to the test clock.
+    if (checkpoint) options.clockScale ??= 100;
     Object.assign(options, {
       autoRecomp: false,
       ppuBackend: "aot",
@@ -167,7 +173,7 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
   if (lbp2 && options.strictAot && options.suspending && options.directRenderer) {
     options.directSubmitDraws ??= 512;
     options.accurateSpuDma ??= true;
-    if (!/\.SAVESTAT(?:\.zst)?$/i.test(target ?? "")) options.introProfile = "lbp2";
+    if (!checkpoint) options.introProfile = "lbp2";
   }
   options.coreUrl ??= options.suspending ? "./core/jspi/rpcs3-web.mjs" : "./core/rpcs3-web.mjs";
   return options;

@@ -315,8 +315,35 @@ void sys_ppu_thread_exit(ppu_thread& ppu, u64 val)
 {
 	sysPrxForUser.trace("sys_ppu_thread_exit(val=0x%llx)", val);
 
+#ifdef RPCS3_WEB
+	// A joinable PPU can sleep in LV2 long after releasing its TLS slot.
+	// Re-entering the whole PRX function would call the destructors twice
+	// and can release a different thread's TLS. Prior to recording lock
+	// retries the only suspension that returned from this wrapper was
+	// the join wait in _sys_ppu_thread_exit.
+	auto& saved = *ppu.optional_savestate_state;
+	if (ppu.loaded_from_savestate && saved.data.empty())
+	{
+		_sys_ppu_thread_exit(ppu, val);
+		return;
+	}
+#endif
+
 	// Call registered atexit functions
 	ensure(!sys_lwmutex_lock(ppu, g_ppu_atexit_lwm, 0));
+#ifdef RPCS3_WEB
+	if (ppu.state & cpu_flag::again)
+	{
+		// The full lwmutex path writes its own retry record. The alternate
+		// mutex implementation needs a marker to retry before cleanup.
+		if (saved.data.empty())
+		{
+			saved.clear();
+			saved(false);
+		}
+		return;
+	}
+#endif
 
 	for (auto ptr : *g_ppu_atexit)
 	{
@@ -333,6 +360,10 @@ void sys_ppu_thread_exit(ppu_thread& ppu, u64 val)
 
 	// Call the syscall
 	_sys_ppu_thread_exit(ppu, val);
+#ifdef RPCS3_WEB
+	if (ppu.state & cpu_flag::again)
+		saved.clear();
+#endif
 }
 
 error_code sys_ppu_thread_register_atexit(ppu_thread& ppu, vm::ptr<void()> func)

@@ -136,6 +136,12 @@ export async function loadPpuAotBundle({
         }
         continue;
       }
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_flat_fast_write_4k") {
+        if (typeof module._rpcs3_web_flat_fast_write_4k_address !== "function") {
+          throw new Error("PPU bundle requires flat write tracking unsupported by this runtime");
+        }
+        continue;
+      }
       if (imported.module !== "env") throw new Error(`unsupported PPU AOT import module ${imported.module}.${imported.name}`);
       if (imported.kind !== "function") continue;
       if (imported.name.startsWith("rpcs3_web_vm_") || imported.name.startsWith("rpcs3_direct_hle_")) {
