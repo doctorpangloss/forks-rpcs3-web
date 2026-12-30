@@ -15,6 +15,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
+import { encodePresentationPpm } from "./presentation-ppm.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { replayTitleBundles } from "./replay-checkpoint.mjs";
 import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
@@ -116,7 +117,12 @@ function parseArgs(argv) {
     else if (a === "--completion" && argv[i + 1]) opts.completion = argv[++i];
     else if (a === "--expected-verdict" && argv[i + 1]) opts.expectedVerdict = argv[++i];
     else if (a === "--frames" && argv[i + 1]) opts.frames = Math.max(1, Number(argv[++i]));
+    else if (a === "--presentation-yield" && argv[i + 1]) {
+      opts.presentationYield = argv[++i];
+      if (!["timer", "message", "queue"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+    }
     else if (a === "--presentation-hash-frame" && argv[i + 1]) opts.presentationHashFrame = Number(argv[++i]);
+    else if (a === "--presentation-image" && argv[i + 1]) opts.presentationImage = path.resolve(argv[++i]);
     else if (a === "--render-every" && argv[i + 1]) opts.renderEvery = Math.max(1, Number(argv[++i]));
     else if (a === "--until-draw") opts.untilDraw = true;
     else if (a === "--jspi") opts.jspi = true;
@@ -240,6 +246,7 @@ function parseArgs(argv) {
   opts.directRenderer ??= opts.jspi && opts.strictAot && opts.completion === "frame" && opts.renderer === "webgpu" && !opts.pngPath;
   if (opts.readColorBuffers && !opts.directRenderer)
     throw new Error("--read-color-buffers requires direct WebGPU");
+  if (opts.presentationImage && !opts.presentationHashFrame) throw new Error("--presentation-image requires --presentation-hash-frame");
   if (opts.presentationHashFrame !== undefined && (!opts.directRenderer || !Number.isInteger(opts.presentationHashFrame) ||
     opts.presentationHashFrame < 1 || opts.presentationHashFrame > opts.frames)) {
     throw new Error("--presentation-hash-frame requires a direct WebGPU frame within the replay window");
@@ -532,6 +539,18 @@ async function main() {
     }
     if (msg.type === "runtime-frame-hash") {
       presentationHash = msg.hash;
+      if (opts.presentationImage && presentationHash?.frame === opts.presentationHashFrame) {
+        // Keep the matched frame even when a later guest job stalls or faults.
+        try {
+          fs.writeFileSync(opts.presentationImage, encodePresentationPpm(presentationHash));
+          presentationHash.path = opts.presentationImage;
+        } catch (error) {
+          fatalError ??= error;
+          pendingReject?.(fatalError);
+        } finally {
+          delete presentationHash.pixels;
+        }
+      }
       return;
     }
     if (msg.type === "runtime-progress") {
@@ -609,6 +628,7 @@ async function main() {
       fixtureUrl: fixtureUrl ? new URL(fixtureUrl, originUrl).href : undefined,
       path: opts.bootPath ?? undefined,
       strictAot: bundleOptions.strictAot,
+      presentationYield: opts.presentationYield,
       ppuInlineWrites: bundleOptions.ppuInlineWrites === true,
       spuWgsl: opts.spuWgsl,
       spuExecutionSlices: opts.spuExecutionSlices,
@@ -637,7 +657,7 @@ async function main() {
       directRenderer: opts.directRenderer,
       directSubmitDraws: bundleOptions.directSubmitDraws,
       frameTiming: opts.frameTiming === "detailed" ? true : opts.frameTiming,
-      capture: opts.presentationHashFrame ? { hashFrame: opts.presentationHashFrame } : undefined,
+      capture: opts.presentationHashFrame ? { hashFrame: opts.presentationHashFrame, image: !!opts.presentationImage } : undefined,
       gpuCanvas: opts.directRenderer ? { width: opts.width, height: opts.height, headless: true } : undefined,
       readColorBuffers: opts.readColorBuffers,
       saveState: opts.saveState,
@@ -690,6 +710,9 @@ async function main() {
       throw new Error(`Runtime failed: ${lastFrameResult.detail}\n${lastFrameResult.rpcs3Log ?? ""}\n${(lastFrameResult.logs ?? []).slice(-40).join("\n")}`);
     }
 
+    if (opts.presentationYield && lastFrameResult.directGpu?.presentationYield !== opts.presentationYield) {
+      throw new Error(`Requested presentation yield ${opts.presentationYield}, got ${lastFrameResult.directGpu?.presentationYield ?? "no direct renderer"}`);
+    }
     let lastRenderSummary = null;
     const renderFrame = async (frameMsg, wantRgba) => {
       if (!gpuHost) return null;
@@ -1046,6 +1069,13 @@ async function main() {
     if (mlaaError) throw new Error(mlaaError);
   } catch (error) {
     if (!reportWritten) {
+      let stall;
+      if (!fatalError && !shutdownRequested && worker.threadId !== -1 && error.message.startsWith("Timed out after ")) {
+        const snapshot = waitNextResult("runtime-stall-snapshot", 3000).catch(() => null);
+        worker.postMessage({ type: "stall-snapshot" });
+        stall = await snapshot;
+        faultTimeline ??= stall?.descriptorTimeline;
+      }
       writeReport({
         host: "desktop-node-wasm-dawn-webgpu",
         nodeVersion: process.version,
@@ -1061,6 +1091,9 @@ async function main() {
         spursJobChainHleCreations: lastCompletedFrame?.spursJobChainHleCreations,
         spursHandlerHleEntries: lastCompletedFrame?.spursHandlerHleEntries,
         descriptorWatchActualFlip: lastCompletedFrame?.descriptorWatchActualFlip,
+        presentationHash,
+        threads: stall?.threads,
+        workingSet: stall?.workingSet,
         detail: error.message.split("\n", 1)[0],
         lastProgress,
         faultCapture,

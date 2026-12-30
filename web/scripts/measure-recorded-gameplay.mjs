@@ -74,7 +74,7 @@ async function decode(input, crop) {
   // Grayscale at quarter resolution suppresses HEVC noise. Pass through
   // timestamps, including repeated pictures. Never convert to constant FPS.
   const proc = spawn("ffmpeg", [
-    "-nostdin", "-hide_banner", "-nostats", "-threads", "8", "-i", input, "-map", "0:v:0",
+    "-nostdin", "-hide_banner", "-nostats", "-threads", "4", "-filter_threads", "2", "-i", input, "-map", "0:v:0",
     "-vf", `crop=${crop},scale=${width}:${height}:flags=area,format=gray,showinfo=checksum=0`,
     "-fps_mode", "passthrough", "-f", "rawvideo", "pipe:1",
   ], { stdio: ["ignore", "pipe", "pipe"] });

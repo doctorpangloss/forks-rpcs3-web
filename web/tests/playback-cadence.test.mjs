@@ -1,8 +1,74 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { playbackPlan, presentationCanvas } from "../public/rpcs3-runtime-session.mjs";
+import { playbackPlan, playbackSize, presentationCanvas } from "../public/rpcs3-runtime-session.mjs";
 import { createFpsMeter, formatHudStatus } from "../public/rpcs3-fps-meter.mjs";
-import { emulationRate, playbackCadence, probeCanvas, sampleTouch } from "../scripts/playback-cadence.mjs";
+import { emulationRate, playbackCadence, probeCanvas, probeGuestThreads, sampleTouch } from "../scripts/playback-cadence.mjs";
+import { summarizeRsxTimings } from "../scripts/rsx-frame-budget.mjs";
+
+test("measuring mobile play uses the regular backing store unless explicitly overridden", () => {
+  const size = params => playbackSize(new URLSearchParams(params), { width: 1376, height: 946 }, 2);
+  assert.deepEqual(size("benchmark=ipad&telemetry=timing"), size(""));
+  assert.deepEqual(size("benchmark=ipad"), { width: 1571, height: 1080 });
+  assert.deepEqual(size("surface=720p"), { width: 1280, height: 720 });
+  assert.throws(() => size("surface=nope"), /surface/);
+});
+
+test("thread sampling separates running guest work from sleeping service threads", async t => {
+  const doc = globalThis.document;
+  globalThis.document = { hidden: false };
+  t.after(() => { if (!doc) delete globalThis.document; else globalThis.document = doc; });
+  const api = {
+    status: () => ({ state: "running", frames: 1234 }),
+    threadSnapshot: async () => ({ threads: [
+      "RSX running=1 dma-get=0x2000 dma-put=0x2000 wait-line=0x4000",
+      "PPU id=0x00000001 name=Main thread pc=0x0040 lr=0x10 ctr=0x80 state=0x100 current= last=sys_timer_usleep",
+      "SPU id=0x00000002 name=service pc=0x1234 state=0x24 current=wait reservation=0x4",
+    ].join("\n") }),
+  };
+  const result = await probeGuestThreads(0, api);
+  assert.equal(result.empty, 1);
+  assert.equal(result.waitingForPut, 1);
+  assert.deepEqual(result.threads[0].runningPc, { "0x0040": 1 });
+  assert.deepEqual(result.threads[1].waitingCalls, { wait: 1 });
+  assert.equal(result.threads[1].runnableWhileEmpty, 0);
+  globalThis.document.hidden = true;
+  await assert.rejects(probeGuestThreads(0, api), /Foreground/);
+});
+
+test("active SPU profile has one independent window without per-frame reports", () => {
+  const plan = params => playbackPlan(new URLSearchParams(params), true);
+  const opts = plan("benchmark=1&telemetry=timing&spuProfileStartFlip=3000&spuProfileEndFlip=3600");
+  assert.equal(opts.spuProfileStartFlip, 3000);
+  assert.equal(opts.spuProfileEndFlip, 3600);
+  assert.equal(opts.profile, false);
+  assert.equal(opts.transfer, true);
+  assert.equal(plan("spuProfileStartFlip=0").spuProfileStartFlip, 0);
+  assert.equal(plan("").spuProfileStartFlip, undefined);
+  for (const invalid of ["spuProfileEndFlip=4", "spuProfileStartFlip=1&spuProfileEndFlip=1",
+    "spuProfileStartFlip=1.2", "spuProfileStartFlip=-1", "benchmark=1&spuProfileStartFlip=2"]) {
+    assert.throws(() => plan(invalid), /SPU profiling/);
+  }
+});
+
+test("RSX wall times use the opening boundary, include long holds and report negative phases", () => {
+  const timings = [
+    { emuFlipId: 8, monotonicUs: 8000, vblankCount: 12 },
+    { emuFlipId: 9, monotonicUs: 41000, vblankCount: 14, phasesUs: { submit: 1100, draw: -42 } },
+    { emuFlipId: 10, monotonicUs: 141000, vblankCount: 20, phasesUs: { fifoIdle: 68000, fifoPutWait: 60000 } },
+  ];
+  const summarize = samples => summarizeRsxTimings({ firstFlip: 8, lastFlip: 10, timings: samples }, 1);
+  const result = summarize(timings);
+  assert.deepEqual(result.intervalMs, { mean: 66.5, p50: 33, p95: 100, p99: 100, max: 100 });
+  assert.deepEqual(result.vblanks, { 2: 1, 6: 1 });
+  assert.equal(result.phaseMs.submit.mean, 0.55);
+  assert.equal(result.over40ms, 1);
+  assert.equal(result.phaseMs.fifoIdle.over40msMean, 68);
+  assert.deepEqual(result.clockRegressions, { draw: { samples: 1, minUs: -42, first: 9 } });
+  assert.deepEqual(result.worst, [{ flip: 10, elapsedMs: 100, vblanks: 6, phasesMs: { fifoIdle: 68, fifoPutWait: 60 } }]);
+  assert.throws(() => summarize(timings.slice(1)), /boundaries/);
+  assert.throws(() => summarize([timings[0], timings[0], timings[2]]), /consecutive/);
+  assert.throws(() => summarize([{ ...timings[0], monotonicUs: 41001 }, ...timings.slice(1)]), /clock/);
+});
 
 test("USB tap calibration reports the viewport and releases its listener on tap or timeout", async () => {
   let listener;

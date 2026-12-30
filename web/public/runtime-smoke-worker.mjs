@@ -1,11 +1,13 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
 import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
+import { ppuCodegenPolicies } from "./rpcs3-runtime-session.mjs";
 // RPCS3 surface store effects carried by packets discarded without rendering; the next rendered frame applies them first
 let carriedSurfaceOps = [];
 import { createPpuDispatcher } from "./rpcs3-ppu-dispatcher.mjs";
 import { createSpuDispatcher } from "./rpcs3-spu-dispatcher.mjs";
 
 const scope = self;
+const workerEpochMs = performance.timeOrigin;
 let module;
 let persistentMainInstance;
 let persistentMainMemory;
@@ -83,6 +85,16 @@ let frameCounterAddress = 0;
 let benchmark = false;
 let spuProfileStartFlip;
 let spuProfileActualFlip;
+let spuProfileEndFlip;
+let spuProfileSnapshot;
+
+function readSpuProfile(endFlip) {
+  if (spuProfileActualFlip === undefined || !module) return;
+  return {
+    startFlip: spuProfileActualFlip, endFlip, reservationTraceUs: spuReservationTraceUs,
+    ...JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])),
+  };
+}
 let spuReservationTraceUs;
 
 function startSpuProfile() {
@@ -122,7 +134,7 @@ function spuAotStats() {
 function frameTimings() {
   if (!collectFrameTiming) return undefined;
   const batch = JSON.parse(module.ccall("rpcs3_web_frame_timing_drain", "string", [], []));
-  const hostTimeMs = performance.timeOrigin + performance.now();
+  const hostTimeMs = workerEpochMs + performance.now();
   return { dropped: batch.dropped, frames: batch.frames.map(({ timeUs, ...frame }) => ({
     ...frame, monotonicUs: timeUs, hostTimeMs: hostTimeMs + (timeUs - batch.nowUs) / 1000,
   })) };
@@ -191,7 +203,8 @@ function recordLog(line) {
         console.error("RPCS3 Web RPCS3.log tail:\n" + rpcs3Log.slice(-1500));
       }
     } catch {}
-    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), rpcs3Log, descriptorLogs,
+    const setup = logs.filter(line => /^(?:PPU AOT bundle:|RPCS3 Web: registered|direct WebGPU device ready)/.test(line));
+    scope.postMessage({ type: "runtime-fatal", detail: text, logs: logs.slice(-30), rpcs3Log, setup: setup.slice(-15), descriptorLogs,
       descriptorTimeline: collectDescriptorHistory ? [...descriptorHistory.values()] : undefined, spuDmaCapture: readSpuDmaCapture(),
       spuFallbackReport: spuFallbackHistogram && module?._rpcs3_web_spu_aot_fallback_report
         ? module.ccall("rpcs3_web_spu_aot_fallback_report", "string", ["number"], [48]) : undefined });
@@ -369,6 +382,7 @@ function workingSet({ arena = false } = {}) {
   const poolIdle = module.PThread?.unusedWorkers?.length ?? 0;
   return {
     heapBytes: module.HEAPU8?.byteLength ?? 0,
+    pagedMemory: !!module._rpcs3_web_is_paged_memory?.(),
     mallocBytes: arena ? u64("rpcs3_web_malloc_bytes") : undefined,
     mallocArenaBytes: arena ? u64("rpcs3_web_malloc_arena_bytes") : undefined,
     vmMappedPages: u32("rpcs3_web_vm_mapped_pages"),
@@ -657,7 +671,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   const drawRequired = untilDraw;
   const frameOk = initialized === 1 && bootResult === 0 && flipPacketCount === 1 && (!drawRequired || drawPacketCount > 0);
   const emuFlipId = module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0;
-  const hostTimeMs = performance.timeOrigin + performance.now();
+  const hostTimeMs = workerEpochMs + performance.now();
   if (pendingDescriptorWatch && emuFlipId >= pendingDescriptorWatch.startFlip) {
     pendingDescriptorWatch.arm();
     pendingDescriptorWatch = undefined;
@@ -675,6 +689,11 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   if (spuProfileStartFlip !== undefined && spuProfileActualFlip === undefined && emuFlipId >= spuProfileStartFlip) {
     startSpuProfile();
     spuProfileActualFlip = emuFlipId;
+  }
+  // Snapshot here so inspector latency does not extend the workload. A single
+  // snapshot also keeps profile serialization out of the gameplay loop.
+  if (spuProfileEndFlip !== undefined && !spuProfileSnapshot && emuFlipId >= spuProfileEndFlip) {
+    spuProfileSnapshot = readSpuProfile(emuFlipId);
   }
   const ppuInstructions = Number(module.ccall("rpcs3_web_ppu_instruction_count", "bigint", [], []));
   const spuInstructions = Number(module.ccall("rpcs3_web_spu_instruction_count", "bigint", [], []));
@@ -859,10 +878,8 @@ scope.addEventListener("message", async (event) => {
     return;
   }
   if (event.data?.type === "spu-dispatch-profile") {
-    const report = spuProfileActualFlip !== undefined && module
-      ? { startFlip: spuProfileActualFlip, reservationTraceUs: spuReservationTraceUs,
-        ...JSON.parse(module.ccall("rpcs3_web_spu_dispatch_profile_report", "string", [], [])) }
-      : undefined;
+    const report = spuProfileSnapshot ?? (module && spuProfileActualFlip !== undefined
+      ? readSpuProfile(module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0) : undefined);
     scope.postMessage({ type: "spu-dispatch-profile", report });
     return;
   }
@@ -1196,7 +1213,8 @@ scope.addEventListener("message", async (event) => {
       const flagAddress = Number(module.ccall("rpcs3_web_rsx_spawn_flag_address", "number", [], []));
       module.rpcs3OnPresent = (data) => scope.postMessage({ type: "runtime-present", frame: data.frame, bitmap: data.rpcs3Present }, [data.rpcs3Present]);
       module.rpcs3OnCapture = (data) => scope.postMessage({ type: "runtime-capture", frame: data.frame, bitmap: data.rpcs3Capture }, [data.rpcs3Capture]);
-      module.rpcs3OnFrameHash = (hash) => scope.postMessage({ type: "runtime-frame-hash", hash });
+      module.rpcs3OnFrameHash = (hash) => scope.postMessage({ type: "runtime-frame-hash", hash },
+        hash.pixels ? [hash.pixels.buffer] : []);
       module.rpcs3OnPresented = (frame) => scope.postMessage({ type: "runtime-presented", frame });
       module.rpcs3OnGpuDone = (info) => scope.postMessage({ type: "runtime-gpu-done", frame: info.frame, doneMs: info.doneMs, submitMs: info.submitMs });
       module.rpcs3OnWorkerError = (err) => {
@@ -1209,7 +1227,8 @@ scope.addEventListener("message", async (event) => {
         scope.postMessage({ type: "worker-error", error: msg });
       };
       if (!module.__rpcs3GpuWorker) {
-        directGpu = await module.rpcs3PrepareGpu(event.data.gpuCanvas, flagAddress, event.data.capture, event.data.presentationYield, event.data.bindGroupCache);
+        directGpu = await module.rpcs3PrepareGpu(event.data.gpuCanvas, flagAddress, event.data.capture,
+          event.data.presentationYield, event.data.bindGroupCache, event.data.preferGpuCompletion === true);
         module.__rpcs3GpuWorker?.addEventListener("message", (gpuEvent) => {
           const err = gpuEvent.data?.rpcs3WorkerError;
           if (typeof err === "string") module.rpcs3OnWorkerError?.(err);
@@ -1474,21 +1493,14 @@ scope.addEventListener("message", async (event) => {
         if (resp.ok) prebuiltCodegen = (await resp.json())?.codegen ?? null;
       } catch {}
     }
-    const expectedPpuPolicy = prebuiltCodegen ? {
-      semanticsVersion: ppuSemanticsVersion,
-      returnDispatch: prebuiltCodegen.returnDispatch === true,
-      inlineReads: prebuiltCodegen.inlineReads === true,
-      inlineWrites: prebuiltCodegen.inlineWrites === true,
-      ...(prebuiltCodegen.inlineWrites === true ? { inlineStoreAbi: prebuiltCodegen.inlineStoreAbi ?? 1 } : {}),
-      wasmRegions: prebuiltCodegen.wasmRegions === true,
-    } : {
-      semanticsVersion: ppuSemanticsVersion,
-      ...(event.data.ppuReturnDispatch === true ? { returnDispatch: true } : {}),
-      inlineReads: strictAot || (autoRecomp ? event.data.ppuInlineReads !== false : event.data.ppuInlineReads === true),
-      inlineWrites: event.data.ppuInlineWrites === true,
-      ...(event.data.ppuInlineWrites === true ? { inlineStoreAbi: 1 } : {}),
-      wasmRegions: (strictAot || autoRecomp) ? event.data.wasmRegions !== false : event.data.wasmRegions === true,
-    };
+    // A flat PRX uses the guest address as an offset into a contiguous
+    // reservation. Reject it before linking any code into a sparse VM.
+    if (linkPrebuiltPrx && !!module._rpcs3_web_is_paged_memory?.() !== (prebuiltCodegen?.pagedMemory === true)) {
+      throw new Error("Firmware and runtime use different PPU memory layouts. Select a matching PRX index.");
+    }
+    const { executable: executablePolicy, firmware: firmwarePolicy } = ppuCodegenPolicies(event.data, {
+      strictAot, autoRecomp, semanticsVersion: ppuSemanticsVersion, firmware: prebuiltCodegen,
+    });
     if (spuBundle) {
       const { loadSpuAotBundle } = await import("./rpcs3-spu-aot-table.mjs");
       spuAotTable = await loadSpuAotBundle({
@@ -1523,7 +1535,7 @@ scope.addEventListener("message", async (event) => {
         mainInstance,
         mainMemory,
         ...ppuBundle,
-        expectedPolicy: expectedPpuPolicy,
+        expectedPolicy: executablePolicy,
         log: (line) => { recordLog(line); console.log(line); },
       });
       // Declare which exec module the startup bundle placed so a later exec
@@ -1591,11 +1603,11 @@ scope.addEventListener("message", async (event) => {
           firmwareWasmIndexUrl: linkPrebuiltPrx ? new URL(event.data.prxAotIndex, scope.location.href).href : undefined,
           titleInventoryUrl: typeof event.data.ppuExecInventory === "string"
             ? new URL(event.data.ppuExecInventory, scope.location.href).href : undefined,
-          ppuReturnDispatch: expectedPpuPolicy.returnDispatch,
-          ppuInlineReads: expectedPpuPolicy.inlineReads,
-          ppuInlineWrites: expectedPpuPolicy.inlineWrites,
+          ppuReturnDispatch: firmwarePolicy.returnDispatch,
+          ppuInlineReads: firmwarePolicy.inlineReads,
+          ppuInlineWrites: firmwarePolicy.inlineWrites,
           spuPortableCalls: event.data.spuPortableCalls === true,
-          wasmRegions: expectedPpuPolicy.wasmRegions,
+          wasmRegions: firmwarePolicy.wasmRegions,
         });
         } catch (error) {
           // Prebuilt firmware linking is the only firmware path in this mode;
@@ -1631,6 +1643,8 @@ scope.addEventListener("message", async (event) => {
     spuProfileStartFlip = Number.isSafeInteger(event.data.spuProfileStartFlip) && event.data.spuProfileStartFlip >= 0
       ? event.data.spuProfileStartFlip : undefined;
     spuProfileActualFlip = undefined;
+    spuProfileSnapshot = undefined;
+    spuProfileEndFlip = event.data.spuProfileEndFlip;
     module._rpcs3_web_set_spu_reservation_trace_us?.(0);
     spuReservationTraceUs = event.data.spuReservationTraceUs;
     if (spuReservationTraceUs !== undefined) {

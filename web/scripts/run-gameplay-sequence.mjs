@@ -17,6 +17,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { percentile } from "./performance-metrics.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
+import { lbp2Inputs } from "./write-lbp2-trace.mjs";
 import { fileURLToPath } from "node:url";
 import { matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
@@ -137,44 +138,16 @@ if (!process.env.RPCS3_TITLE_AOT_DIR && !process.env.RPCS3_CORE_URL) {
 }
 process.env.RPCS3_STRICT_AOT ??= "1";
 
-// Deterministic, frame-indexed intro skip. Cross (digital2 0x40) pulses through the
-// movie/menu; a single START (digital1 0x08) confirms the level. All pad fields are 0..255 so the
-// input protocol stays valid, and the whole trace is replayed on exact guest frames.
-const entries = [];
-const cross = 0x40;
-const start = 0x08;
-const neutral = 128;
-const padAt = (frame, digital1 = 0, digital2 = 0) =>
-  ({ frame, digital1, digital2, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral });
-for (let frame = 20; frame < 3000; frame += 90) {
-  entries.push(padAt(frame, 0, cross), padAt(frame + 8));
-}
-entries.push(padAt(3300, start), padAt(3340));
-for (let frame = 3380; frame + 48 <= menuRetryUntil; frame += 90) {
-  entries.push(padAt(frame + 40, 0, cross), padAt(frame + 48));
-}
-// Opt-in active-play extension: after the level starts, keep the
-// character moving (stick sweeps and jump pulses) so the 3D scene
-// stays in active play instead of idling at neutral sticks. This is
-// what lets a run reach thousands of active 3D flips; the default
-// trace above is unchanged for comparability with older runs.
-const activeUntil = Number(process.env.RPCS3_TRACE_ACTIVE_UNTIL ?? 0);
-for (let frame = 3400; frame + 60 <= activeUntil; frame += 120) {
-  entries.push(
-    { frame, digital1: 0, digital2: 0, leftX: 255, leftY: neutral, rightX: neutral, rightY: neutral },
-    { frame: frame + 30, digital1: 0, digital2: cross, leftX: 255, leftY: neutral, rightX: neutral, rightY: neutral },
-    { frame: frame + 38, digital1: 0, digital2: 0, leftX: 255, leftY: neutral, rightX: neutral, rightY: neutral },
-    { frame: frame + 60, digital1: 0, digital2: 0, leftX: 0, leftY: neutral, rightX: neutral, rightY: neutral },
-    { frame: frame + 90, digital1: 0, digital2: 0, leftX: neutral, leftY: neutral, rightX: neutral, rightY: neutral },
-  );
-}
+const entries = lbp2Inputs({ activeUntil: Number(process.env.RPCS3_TRACE_ACTIVE_UNTIL ?? 0), menuRetryUntil });
 
 const tracePath = path.join(out, "trace.json");
 const explicitTrace = process.env.RPCS3_INPUT_TRACE;
-const replayInputs = explicitTrace ? JSON.parse(await readFile(explicitTrace, "utf8")).entries
+const trace = explicitTrace ? JSON.parse(await readFile(explicitTrace, "utf8")) : undefined;
+const replayInputs = trace ? trace.entries
   : restoring ? (checkpointInput ?? []) : entries;
+if (!Array.isArray(replayInputs)) throw new Error("Expected an input trace with an entries array");
 await mkdir(out, { recursive: true });
-await writeFile(tracePath, JSON.stringify({ schema: 1, target: "LittleBigPlanet 2 - Special Edition", entries: replayInputs }) + "\n");
+await writeFile(tracePath, JSON.stringify({ schema: 1, target: trace?.target ?? game, entries: replayInputs }) + "\n");
 
 const env = {
   ...process.env,

@@ -28,6 +28,8 @@ const outputIndex = join(output, "prx.json");
 if (existsSync(outputIndex)) throw new Error("Choose an output directory without an existing PRX index");
 const base = JSON.parse(readFileSync(baseIndex, "utf8"));
 const policy = base.codegen;
+// Flat-only indexes predate the explicit memory layout field.
+const policyKey = (value) => JSON.stringify(Object.entries({ pagedMemory: false, ...value }).sort());
 if (base.version !== 1 || !base.modules || Array.isArray(base.modules) || policy?.returnDispatch !== true ||
     typeof policy.inlineReads !== "boolean" || typeof policy.inlineWrites !== "boolean" || typeof policy.wasmRegions !== "boolean") {
   throw new Error("Base index must contain a relocatable return-dispatch PPU bundle");
@@ -48,6 +50,7 @@ try {
   mkdirSync(input);
   symlinkSync(source, join(input, basename(source)));
   execFileSync(compiler, ["firmware", input, "-o", bundle, "--return-dispatch", "--link-hle-exports",
+    ...(policy.pagedMemory ? ["--paged-memory"] : []),
     ...(policy.inlineReads ? [] : ["--no-inline-reads"]),
     ...(policy.inlineWrites ? ["--inline-writes"] : []),
     ...(policy.wasmRegions ? [] : ["--no-regions"]),
@@ -55,7 +58,7 @@ try {
   const rebuilt = JSON.parse(readFileSync(join(bundle, "index.json"), "utf8"));
   const [[, candidate] = []] = Object.entries(rebuilt.modules ?? {});
   if (Object.keys(rebuilt.modules ?? {}).length !== 1 || !/^[a-f0-9]{40}$/.test(candidate?.sha1 ?? "") ||
-      !candidate.parts?.length || JSON.stringify(Object.entries(policy).sort()) !== JSON.stringify(Object.entries(rebuilt.codegen ?? {}).sort())) {
+      !candidate.parts?.length || policyKey(policy) !== policyKey(rebuilt.codegen)) {
     throw new Error("Rebuilt firmware does not match the base PPU codegen policy");
   }
   const matches = Object.entries(base.modules).filter(([key, entry]) => (entry.sha1 ?? key) === candidate.sha1);

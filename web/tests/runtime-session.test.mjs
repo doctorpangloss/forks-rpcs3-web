@@ -1,9 +1,45 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+
+it("validates the executable independently of firmware inlining", () => {
+  const options = { strictAot: true, autoRecomp: false, semanticsVersion: 5 };
+  const firmware = { inlineReads: true, inlineWrites: true, returnDispatch: true, wasmRegions: false };
+  const policies = ppuCodegenPolicies({}, { ...options, firmware });
+  expect(policies.executable).toEqual({
+    semanticsVersion: 5, returnDispatch: true, inlineReads: true, inlineWrites: false, wasmRegions: true,
+  });
+  expect(policies.firmware).toEqual({ ...firmware, semanticsVersion: 5, inlineStoreAbi: 1 });
+  const stores = ppuCodegenPolicies({ ppuInlineWrites: true }, options);
+  expect(stores.executable.inlineStoreAbi).toBe(1);
+  expect(stores.firmware).toEqual(stores.executable);
+});
+
+it("prefers GPU completion on a displayed iPad or iPhone canvas", () => {
+  const ipad = { userAgent: "Macintosh AppleWebKit Safari", maxTouchPoints: 5 };
+  expect(preferGpuCompletion(ipad, true)).toBe(true);
+  expect(preferGpuCompletion({ userAgent: "iPhone AppleWebKit Safari" }, true)).toBe(true);
+  expect(preferGpuCompletion(ipad, false)).toBe(false);
+  expect(preferGpuCompletion({ ...ipad, maxTouchPoints: 0 }, true)).toBe(false);
+  expect(preferGpuCompletion({ userAgent: "Android AppleWebKit Chrome", maxTouchPoints: 5 }, true)).toBe(false);
+});
 
 vi.mock("../public/rpcs3-suspending.mjs", () => ({ supportsSuspending: async () => true }));
 
 afterEach(() => vi.unstubAllGlobals());
+
+it("preserves terminal AOT failures without confusing a long load for a stopped guest", () => {
+  const running = { type: "runtime-frame", ok: false, bootResult: 0, status: 1 };
+  expect(playbackFailure(running)).toBeUndefined();
+  expect(playbackFailure({ ...running, status: 0, detail: "stopped", rpcs3Log: "final line" }))
+    .toEqual({ detail: "stopped", runtimeLog: "final line" });
+  expect(playbackFailure({ type: "runtime-fatal", detail: "AOT miss", logs: ["fault"] }))
+    .toEqual({ detail: "AOT miss", runtimeLog: "fault" });
+  const { runtimeLog } = playbackFailure({ type: "runtime-fatal", setup: ["loaded 12 parts"], rpcs3Log: "x".repeat(20000) + "fault" });
+  expect(runtimeLog).toHaveLength(16000);
+  expect(runtimeLog.startsWith("loaded 12 parts\n")).toBe(true);
+  expect(runtimeLog.endsWith("fault")).toBe(true);
+  expect(playbackFailure({ type: "runtime-progress" })).toBeUndefined();
+});
 
 it("selects an exact strict bundle alias before a serial fallback", async () => {
   vi.stubGlobal("fetch", vi.fn(async () => ({ ok: true, json: async () => ({ titles: [

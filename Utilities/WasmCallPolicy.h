@@ -1556,9 +1556,10 @@ namespace wasm_codegen
 
 	// Expand rpcs3_web_vm_read{8,16,32,64}_raw calls into inline guest-page table lookups
 	// over @__rpcs3_guest_pages with fallback to the helper for unmapped or page-straddling reads.
-	inline unsigned inline_vm_reads(llvm::Module& module)
+	inline unsigned inline_vm_reads(llvm::Module& module, bool paged_memory = false)
 	{
-		if (module.getTargetTriple().isArch64Bit())
+		const bool memory64 = module.getTargetTriple().isArch64Bit();
+		if (memory64 && !paged_memory)
 		{
 			// Memory64 (wasm64, Safari 27.3+ / Chrome): flat 4 GiB guest window via
 			// @__rpcs3_guest_flat_base eliminates the 4 KiB page-table shift, load,
@@ -1657,7 +1658,11 @@ namespace wasm_codegen
 		auto& ctx = module.getContext();
 		auto* i32_ty = llvm::Type::getInt32Ty(ctx);
 		auto* i64_ty = llvm::Type::getInt64Ty(ctx);
-		auto* pages_ty = llvm::ArrayType::get(i32_ty, 0x100000);
+		// Guest arithmetic still wraps at 32 bits. Widen only the final byte
+		// offset when adding it to the host pointer stored in vm::g_web_pages.
+		auto* host_ty = memory64 ? i64_ty : i32_ty;
+		const auto host_align = llvm::Align(memory64 ? 8 : 4);
+		auto* pages_ty = llvm::ArrayType::get(host_ty, 0x100000);
 		auto* pages = module.getOrInsertGlobal("__rpcs3_guest_pages", pages_ty);
 		// Disjoint TBAA hierarchy so post-inline EarlyCSE can merge adjacent
 		// page-table lookups without aliasing guest RAM or ppu_thread state.
@@ -1697,7 +1702,7 @@ namespace wasm_codegen
 							addr_hi->moveBefore(call->getIterator());
 						}
 						auto* vec_cast = match_lvx_vec_cast(call, next_call);
-						if (mod16 == 0 && is_ppu_stack_const_offset(guest_addr, func) && vec_cast)
+						if (!memory64 && mod16 == 0 && is_ppu_stack_const_offset(guest_addr, func) && vec_cast)
 						{
 							auto* host_ptr = emit_branchless_stack_host_ptr(call, guest_addr, 0, pages_ty, pages, quad_cache);
 							llvm::IRBuilder<> ir(call);
@@ -1717,10 +1722,10 @@ namespace wasm_codegen
 						llvm::IRBuilder<> ir(orig_bb);
 						auto* page_idx = ir.CreateLShr(guest_addr, 12, "vmrpi");
 						auto* page_ptr = ir.CreateInBoundsGEP(pages_ty, pages, {ir.getInt32(0), page_idx}, "vmrp");
-						auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), false, "vmrpv");
+						auto* page_val = ir.CreateAlignedLoad(host_ty, page_ptr, host_align, false, "vmrpv");
 						page_val->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_page_table_tag);
 						auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmro");
-						auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmrm");
+						auto* mapped = ir.CreateIsNotNull(page_val, "vmrm");
 						llvm::Value* go = mapped;
 						if (mod16 != 0)
 						{
@@ -1735,7 +1740,7 @@ namespace wasm_codegen
 						}));
 
 						llvm::IRBuilder<> ir_d(direct_bb);
-						auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmra");
+						auto* host_addr = ir_d.CreateAdd(page_val, ir_d.CreateZExtOrTrunc(offset, host_ty), "vmra");
 						auto* host_ptr_lo = ir_d.CreateIntToPtr(host_addr, llvm::PointerType::getUnqual(ctx), "vmrpt0");
 
 						if (vec_cast)
@@ -1762,7 +1767,7 @@ namespace wasm_codegen
 						else
 						{
 							auto* loaded_lo = ir_d.CreateAlignedLoad(val_ty, host_ptr_lo, llvm::Align(1), true, "vmrv0");
-							auto* host_addr_hi = ir_d.CreateAdd(host_addr, ir_d.getInt32(8), "vmra1");
+							auto* host_addr_hi = ir_d.CreateAdd(host_addr, llvm::ConstantInt::get(host_ty, 8), "vmra1");
 							auto* host_ptr_hi = ir_d.CreateIntToPtr(host_addr_hi, llvm::PointerType::getUnqual(ctx), "vmrpt1");
 							auto* loaded_hi = ir_d.CreateAlignedLoad(val_ty, host_ptr_hi, llvm::Align(1), true, "vmrv1");
 							ir_d.CreateBr(merge_bb);
@@ -1790,7 +1795,7 @@ namespace wasm_codegen
 				}
 			}
 
-			if (mod16 >= 0 && mod16 + static_cast<int>(byte_width) <= 16
+			if (!memory64 && mod16 >= 0 && mod16 + static_cast<int>(byte_width) <= 16
 				&& is_ppu_stack_const_offset(guest_addr, func))
 			{
 				auto* host_ptr = emit_branchless_stack_host_ptr(call, guest_addr, mod16, pages_ty, pages, quad_cache);
@@ -1810,16 +1815,20 @@ namespace wasm_codegen
 			llvm::IRBuilder<> ir(orig_bb);
 			auto* page_idx = ir.CreateLShr(guest_addr, 12, "vmrpi");
 			auto* page_ptr = ir.CreateInBoundsGEP(pages_ty, pages, {ir.getInt32(0), page_idx}, "vmrp");
-			auto* page_val = ir.CreateAlignedLoad(i32_ty, page_ptr, llvm::Align(4), false, "vmrpv");
+			auto* page_val = ir.CreateAlignedLoad(host_ty, page_ptr, host_align, false, "vmrpv");
 			page_val->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_page_table_tag);
 			auto* offset = ir.CreateAnd(guest_addr, 0xfff, "vmro");
-			auto* mapped = ir.CreateICmpNE(page_val, ir.getInt32(0), "vmrm");
+			auto* mapped = ir.CreateIsNotNull(page_val, "vmrm");
 			llvm::Value* go = mapped;
 			if (byte_width > 1 && !(mod16 >= 0 && mod16 + static_cast<int>(byte_width) <= 16))
 			{
 				auto* in_page = ir.CreateICmpULE(offset, ir.getInt32(0x1000 - byte_width), "vmrin");
 				go = ir.CreateAnd(in_page, mapped, "vmrgo");
 			}
+			// read32_raw checks RawSPU problem-state registers before memory.
+			// Delegate this range even if local-store pages are mapped here.
+			if (memory64 && byte_width == 4)
+				go = ir.CreateAnd(go, ir.CreateICmpULT(guest_addr, ir.getInt32(0xe0000000u)), "vmr.ram");
 			auto* br = ir.CreateCondBr(go, direct_bb, fallback_bb);
 			br->setMetadata(llvm::LLVMContext::MD_prof, llvm::MDNode::get(ctx, {
 				llvm::MDString::get(ctx, "branch_weights"),
@@ -1828,7 +1837,7 @@ namespace wasm_codegen
 			}));
 
 			llvm::IRBuilder<> ir_d(direct_bb);
-			auto* host_addr = ir_d.CreateAdd(page_val, offset, "vmra");
+			auto* host_addr = ir_d.CreateAdd(page_val, ir_d.CreateZExtOrTrunc(offset, host_ty), "vmra");
 			auto* host_ptr = ir_d.CreateIntToPtr(host_addr, llvm::PointerType::getUnqual(ctx), "vmrpt");
 			auto* loaded = ir_d.CreateAlignedLoad(val_ty, host_ptr, llvm::Align(1), true, "vmrv");
 			loaded->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_guest_ram_tag);
@@ -2024,7 +2033,7 @@ namespace wasm_codegen
 		}
 	}
 
-	inline unsigned inline_vm_writes(llvm::Module& module)
+	inline unsigned inline_vm_writes(llvm::Module& module, bool paged_memory = false)
 	{
 		if (module.getTargetTriple().isArch64Bit())
 		{
@@ -2036,9 +2045,11 @@ namespace wasm_codegen
 			auto* i32_ty = llvm::Type::getInt32Ty(ctx);
 			auto* i64_ty = llvm::Type::getInt64Ty(ctx);
 			auto* v2i64_ty = llvm::FixedVectorType::get(i64_ty, 2);
-			auto* flat_base_global = module.getOrInsertGlobal("__rpcs3_guest_flat_base", i64_ty);
+			auto* flat_base_global = paged_memory ? nullptr : module.getOrInsertGlobal("__rpcs3_guest_flat_base", i64_ty);
 			auto* bitmap_arr_ty = llvm::ArrayType::get(i64_ty, 16384);
-			auto* bitmap_global = module.getOrInsertGlobal("__rpcs3_flat_fast_write_4k", bitmap_arr_ty);
+			auto* bitmap_global = paged_memory ? nullptr : module.getOrInsertGlobal("__rpcs3_flat_fast_write_4k", bitmap_arr_ty);
+			auto* page_table_ty = llvm::ArrayType::get(i64_ty, 0x100000);
+			auto* write_pages = paged_memory ? module.getOrInsertGlobal("__rpcs3_guest_write_pages", page_table_ty) : nullptr;
 			auto* empty_md = llvm::MDNode::get(ctx, {});
 			auto* tbaa_root = llvm::MDNode::get(ctx, llvm::MDString::get(ctx, "rpcs3.tbaa"));
 			auto* tbaa_pt_type = llvm::MDNode::get(ctx, {llvm::MDString::get(ctx, "rpcs3.page_table"), tbaa_root, llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(i64_ty, 0))});
@@ -2075,12 +2086,28 @@ namespace wasm_codegen
 				orig_bb->getTerminator()->eraseFromParent();
 				llvm::IRBuilder<> ir(orig_bb);
 				auto* ea32 = call->getArgOperand(0);
-				auto* word_idx = ir.CreateZExt(ir.CreateLShr(ea32, ir.getInt32(18)), i64_ty, "vmwidx");
-				auto* bit_idx = ir.CreateZExt(ir.CreateAnd(ir.CreateLShr(ea32, ir.getInt32(12)), ir.getInt32(63)), i64_ty, "vmwbidx");
-				auto* mask_ptr = ir.CreateInBoundsGEP(bitmap_arr_ty, bitmap_global, {ir.getInt64(0), word_idx}, "vmwmptr");
-				auto* mask_word = ir.CreateAlignedLoad(i64_ty, mask_ptr, llvm::Align(8), false, "vmwmask");
-				mask_word->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_pt_tag);
-				llvm::Value* fast_ok = ir.CreateICmpNE(ir.CreateAnd(ir.CreateLShr(mask_word, bit_idx), ir.getInt64(1)), ir.getInt64(0), "vmwok");
+				llvm::Value* fast_ok = nullptr;
+				llvm::Value* page = nullptr;
+				if (paged_memory)
+				{
+					// A null slot routes aliases with watches, executable pages,
+					// reservation owners, MMIO and tracked RSX data to the helper.
+					auto* entry = ir.CreateInBoundsGEP(page_table_ty, write_pages, {ir.getInt64(0), ir.CreateLShr(ea32, 12)});
+					auto* host = ir.CreateAlignedLoad(i64_ty, entry, llvm::Align(8), false, "vmwpagebase");
+					host->setAtomic(llvm::AtomicOrdering::Acquire);
+					page = host;
+					fast_ok = ir.CreateIsNotNull(page);
+				}
+				else
+				{
+					auto* word_idx = ir.CreateZExt(ir.CreateLShr(ea32, ir.getInt32(18)), i64_ty, "vmwidx");
+					auto* bit_idx = ir.CreateZExt(ir.CreateAnd(ir.CreateLShr(ea32, ir.getInt32(12)), ir.getInt32(63)), i64_ty, "vmwbidx");
+					auto* mask_ptr = ir.CreateInBoundsGEP(bitmap_arr_ty, bitmap_global, {ir.getInt64(0), word_idx}, "vmwmptr");
+					auto* mask_word = ir.CreateAlignedLoad(i64_ty, mask_ptr, llvm::Align(8), false, "vmwmask");
+					mask_word->setAtomic(llvm::AtomicOrdering::Acquire);
+					mask_word->setMetadata(llvm::LLVMContext::MD_tbaa, tbaa_pt_tag);
+					fast_ok = ir.CreateICmpNE(ir.CreateAnd(ir.CreateLShr(mask_word, bit_idx), ir.getInt64(1)), ir.getInt64(0), "vmwok");
+				}
 				if (width > 1)
 				{
 					auto* in_page = ir.CreateICmpULE(ir.CreateAnd(ea32, ir.getInt32(0xfff)), ir.getInt32(0x1000 - width), "vmwpage");
@@ -2090,9 +2117,14 @@ namespace wasm_codegen
 				br->setMetadata(llvm::LLVMContext::MD_prof, prof_likely);
 
 				ir.SetInsertPoint(fast_bb);
-				auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatwbase");
-				base->setMetadata(llvm::LLVMContext::MD_invariant_load, empty_md);
-				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(base, ir.CreateZExt(ea32, i64_ty), "vmflatwaddr"), llvm::PointerType::getUnqual(ctx), "vmflatwptr");
+				if (!paged_memory)
+				{
+					auto* base = ir.CreateAlignedLoad(i64_ty, flat_base_global, llvm::Align(8), false, "vmflatwbase");
+					base->setMetadata(llvm::LLVMContext::MD_invariant_load, empty_md);
+					page = base;
+				}
+				auto* offset = paged_memory ? ir.CreateAnd(ea32, 0xfff) : ea32;
+				auto* ptr = ir.CreateIntToPtr(ir.CreateAdd(page, ir.CreateZExt(offset, i64_ty), "vmwaddr"), llvm::PointerType::getUnqual(ctx), "vmwptr");
 				if (is_vec128)
 				{
 					llvm::Value* vec = llvm::PoisonValue::get(v2i64_ty);

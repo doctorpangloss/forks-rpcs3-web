@@ -1,6 +1,6 @@
 import { readGamepad, samePadState } from "./rpcs3-gamepad.mjs";
 import { createFpsMeter, formatHudStatus } from "./rpcs3-fps-meter.mjs";
-import { runtimeOptions, playbackPlan, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
+import { runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
 import { existsInOPFS, importFromLibrary, listOPFS } from "./rpcs3-storage.mjs";
 
 const Digital1 = Object.freeze({ select: 0x01, l3: 0x02, r3: 0x04, start: 0x08, up: 0x10, right: 0x20, down: 0x40, left: 0x80 });
@@ -24,6 +24,7 @@ const canvas = document.querySelector("#gpu-output");
 const statusElement = document.querySelector("#status");
 const detailElement = document.querySelector("#detail");
 const search = new URLSearchParams(location.search);
+const pageEpochMs = performance.timeOrigin;
 const bootPath = search.get("boot");
 const keys = new Set();
 const touches = new Map();
@@ -158,7 +159,7 @@ function updateStatus(frame) {
   const now = performance.now();
   // Count emulated RSX flips, never the number of worker messages or paints.
   const flipId = frame.emuFlipId;
-  const t = frame.hostTimeMs - performance.timeOrigin;
+  const t = frame.hostTimeMs - pageEpochMs;
   fpsMeter.onGuestFlip(flipId, t);
   if (search.has("benchmark") && Number.isFinite(t) && flipId > (flipSamples.at(-1)?.flipId ?? 0)) {
     if (flipSamples.length < benchmarkLimit) flipSamples.push({ flipId, t });
@@ -229,6 +230,11 @@ function updateStatus(frame) {
     state: draws > 0 ? "running" : "starting",
     frames: frameCount,
     presentationMode,
+    presentationYield: frame.directGpu?.presentationYield,
+    surfaceWidth: frame.directGpu?.width,
+    surfaceHeight: frame.directGpu?.height,
+    sparseVmProbe: frame.sparseVmProbe,
+    workingSet: frame.workingSet,
     presented: presentedFrames,
     fps: snap.fps,
     surfaceHz: snap.surfaceHz,
@@ -371,11 +377,7 @@ async function start() {
   suspending = options.suspending;
   // Render at the size the canvas is actually displayed at. A backing store smaller than the display
   // is upscaled, and a thin outline that falls between samples disappears rather than blurring.
-  const bounds = canvas.getBoundingClientRect();
-  const scale = Math.min(devicePixelRatio || 1, 1920 / Math.max(1, bounds.width), 1080 / Math.max(1, bounds.height));
-  canvas.width = Math.max(768, Math.round(bounds.width * scale));
-  canvas.height = Math.max(432, Math.round(bounds.height * scale));
-  if (search.has("benchmark")) { canvas.width = 1280; canvas.height = 720; }
+  Object.assign(canvas, playbackSize(search, canvas.getBoundingClientRect(), devicePixelRatio));
   // Keep diagnostic bitmap capture explicit. Transferring the surface to the
   // renderer is what makes every frame eligible for display during timing.
   const plan = playbackPlan(search, suspending);
@@ -391,7 +393,7 @@ async function start() {
   workerErrors.length = 0;
   worker = new Worker("./runtime-smoke-worker.mjs", { type: "module" });
   worker.addEventListener("message", (event) => {
-    if (stopped) return;
+    if (stopped || currentStatus.state === "failed") return;
     if (event.data?.type === "worker-error") {
       workerErrors.push(event.data.error);
       console.error(`[rpcs3 worker error] ${event.data.error}`);
@@ -433,14 +435,14 @@ async function start() {
       fpsMeter.onGpuDone(event.data.doneMs ?? performance.now(), event.data.submitMs);
       return;
     }
-    if (event.data?.type !== "runtime-result" && event.data?.type !== "runtime-frame") return;
-    // A frame that took too long is not a failed session: a title can go a long time between flips
-    // while it loads. Only a runtime that has actually stopped ends the run.
-    if (!event.data.ok && (event.data.bootResult !== 0 || event.data.status === 0)) {
-      if (event.data.rpcs3Log) console.error(`[rpcs3 runtime stopped]\n${event.data.rpcs3Log}`);
-      fail(event.data.detail);
+    const failure = playbackFailure(event.data);
+    if (failure) {
+      if (failure.runtimeLog) console.error(`[rpcs3 runtime stopped]\n${failure.runtimeLog}`);
+      currentStatus = { ...currentStatus, runtimeLog: failure.runtimeLog };
+      fail(failure.detail);
       return;
     }
+    if (event.data?.type !== "runtime-result" && event.data?.type !== "runtime-frame") return;
     updateStatus(event.data);
     worker.postMessage({ type: "next-frame", discardPackets: true });
   });
@@ -472,6 +474,8 @@ async function start() {
     recordInputs: true,
     benchmark: plan.profile,
     frameTiming: plan.frameTiming,
+    spuProfileStartFlip: plan.spuProfileStartFlip,
+    spuProfileEndFlip: plan.spuProfileEndFlip,
     spuDispatchCache: search.get("spuDispatchCache") !== "0",
     spuExecutionSlices: search.get("spuExecutionSlices") !== "0",
     spuAotRegions: search.get("spuAotRegions") !== "0",
@@ -484,7 +488,8 @@ async function start() {
     ppuInlineReads: search.get("ppuInlineReads") === "1",
     ppuInlineWrites: options.ppuInlineWrites === true,
     bindGroupCache: search.get("bindGroupCache") !== "0",
-    presentationYield: search.get("presentationYield") ?? "message",
+    presentationYield: search.get("presentationYield") ?? undefined,
+    preferGpuCompletion: preferGpuCompletion(navigator, plan.transfer),
     capture: plan.capture,
     llvmCompilerUrl: search.get("llvmCompiler") || undefined,
     spuBlockSize: ["safe", "mega", "giga"].includes(search.get("spuBlockSize")) ? search.get("spuBlockSize") : undefined,
@@ -612,10 +617,11 @@ window.__rpcs3Playable = {
   setPad: (state) => worker?.postMessage({ type: "pad", state }),
   setClockScale: (percent) => worker?.postMessage({ type: "set-clock-scale", percent }),
   exportInputTrace,
+  exportSpuProfile: async () => worker ? (await requestRuntime(worker, { type: "spu-dispatch-profile" }, "spu-dispatch-profile")).report : undefined,
   exportSpuChainEdges: () => worker ? requestRuntime(worker, { type: "spu-chain-edges" }, "spu-chain-edges") : Promise.resolve(undefined),
   exportSpuMisses: () => worker ? requestRuntime(worker, { type: "spu-misses" }, "spu-misses") : Promise.resolve(undefined),
   exportPpuProfile: () => worker ? requestRuntime(worker, { type: "ppu-profile" }, "ppu-profile") : Promise.resolve(undefined),
-  threadSnapshot: () => worker ? requestRuntime(worker, { type: "snapshot" }, "progress") : Promise.resolve(undefined),
+  threadSnapshot: () => worker ? requestRuntime(worker, { type: "thread-snapshot" }, "thread-snapshot") : Promise.resolve(undefined),
   // Read back only on an explicit request, outside the measurement window.
   capturePng: () => {
     if (scratch) return scratch.toDataURL("image/png");

@@ -5,7 +5,31 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadPpuAotBundle } from '../public/rpcs3-ppu-aot-table.mjs';
 import { loadSpuAotBundle } from '../public/rpcs3-spu-aot-table.mjs';
-import { openAotBundle } from '../public/rpcs3-aot-workers.mjs';
+import { broadcastAotLoad, openAotBundle } from '../public/rpcs3-aot-workers.mjs';
+
+test('a growing pthread pool queues both layouts before running a new thread', async () => {
+  const messages = [];
+  const worker = new class extends EventTarget {
+    postMessage(message) { messages.push(Object.keys(message)[0]); }
+  }();
+  let finish;
+  const loading = new Promise(resolve => { finish = resolve; });
+  const pool = {
+    unusedWorkers: [], pthreads: {},
+    getNewWorker() { this.loadWasmModuleToWorker(worker); return worker; },
+    loadWasmModuleToWorker() { worker.postMessage({ load: true }); return loading; },
+    returnWorkerToPool() {},
+  };
+  for (const key of ['rpcs3SpuAot', 'rpcs3PpuAot']) {
+    await broadcastAotLoad({ module: { PThread: pool }, key, load: {}, readyTimeoutMs: 5 });
+  }
+  const next = pool.getNewWorker();
+  next.postMessage({ run: true });
+  finish();
+  await loading;
+  pool.returnWorkerToPool(next);
+  assert.deepEqual(messages, ['load', 'rpcs3SpuAot', 'rpcs3PpuAot', 'run']);
+});
 
 const repoRoot = fileURLToPath(new URL('../../', import.meta.url));
 const fixtureFile = rel => resolve(repoRoot, 'web/public', rel);
@@ -86,7 +110,8 @@ test('prebuilt PPU ownership survives later SPU placement and worker role change
     }();
     const memory = new WebAssembly.Memory({ initial: 256, maximum: 32768, shared: true });
     const table = new WebAssembly.Table({ initial: 16, element: 'anyfunc' });
-    const exports = new Proxy({ __indirect_function_table: table }, { get: (target, name) => target[name] ?? (() => 1024) });
+    const exports = new Proxy({ __indirect_function_table: table, rpcs3_web_is_memory64: () => 0 },
+      { get: (target, name) => target[name] ?? (() => 1024) });
     let heap = 1 << 20;
     const module = { _malloc(size) { const result = heap; heap = (heap + size + 15) & ~15; return result; }, _free() {},
       ccall() { return 1; }, PThread: { unusedWorkers: [worker], pthreads: {}, loadWasmModuleToWorker() {}, returnWorkerToPool() {} } };
@@ -107,6 +132,18 @@ test('prebuilt PPU ownership survives later SPU placement and worker role change
     assert.deepEqual(Array.from({ length: ppu.tableSize }, (_, i) => table.get(ppu.tableBase + i)), ppuReferences);
   } finally {
     globalThis.fetch = originalFetch;
+  }
+});
+
+test('flat and paged PPU bundles cannot cross memory layouts', async () => {
+  const manifestUrl = 'https://rpcs3.test/layout.json';
+  for (const [runtime, manifest] of [[true, undefined], [false, true]]) {
+    await assert.rejects(() => loadPpuAotBundle({
+      module: { _rpcs3_web_is_paged_memory: () => Number(runtime) },
+      mainMemory: new WebAssembly.Memory({ initial: 1 }),
+      manifestUrl,
+      bundle: { kind: "PPU", manifestUrl, manifest: { codegen: { pagedMemory: manifest } } },
+    }), /different guest memory layouts/);
   }
 });
 

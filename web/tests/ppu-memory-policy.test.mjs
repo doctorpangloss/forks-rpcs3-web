@@ -1,0 +1,89 @@
+// Run with Node 24+ and LLVM 22. This exercises the actual optimized Wasm
+// instructions, including 64-bit offsets that would truncate in a wasm32 ABI.
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const root = fileURLToPath(new URL("../../", import.meta.url));
+const haveToolchain = Number(process.versions.node.split(".")[0]) >= 24 &&
+  ["clang++-22", "llc-22", "wasm-ld-22", "llvm-config-22"].every(bin => spawnSync(bin, ["--version"]).status === 0);
+
+function compileFixture(dir) {
+  const flags = execFileSync("llvm-config-22", ["--cxxflags", "--ldflags", "--libs", "core", "--system-libs"],
+    { encoding: "utf8" }).trim().split(/\s+/);
+  const run = (bin, args) => execFileSync(bin, args, { cwd: dir });
+  run("clang++-22", ["-I", root, join(root, "web/tests/ppu-memory-policy.cpp"), ...flags, "-std=c++20", "-o", "lift"]);
+  const ir = openSync(join(dir, "fixture.ll"), "w");
+  try {
+    execFileSync(join(dir, "lift"), [], { stdio: ["ignore", ir, "inherit"] });
+  } finally {
+    closeSync(ir);
+  }
+  run("llc-22", ["-O3", "-filetype=obj", "-mattr=+atomics,+bulk-memory,+simd128", "fixture.ll", "-o", "fixture.o"]);
+  run("wasm-ld-22", ["-mwasm64", "--no-entry", "--allow-undefined", "--export-all", "--shared-memory",
+    "--max-memory=4295098368", "fixture.o", "-o", "fixture.wasm"]);
+  return new WebAssembly.Module(readFileSync(join(dir, "fixture.wasm")));
+}
+
+test("paged wasm64 guest uses 32-bit EAs, 64-bit host pages, and precise slow paths",
+  { skip: !haveToolchain && "requires Node 24+ and LLVM 22 with Wasm" }, () => {
+    const dir = mkdtempSync(join(tmpdir(), "rpcs3-lowering-"));
+    let mod;
+    try {
+      mod = compileFixture(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const calls = [];
+    const env = {};
+    for (const { name } of WebAssembly.Module.imports(mod)) {
+      env[name] = (ea, ...args) => {
+        calls.push([name, ea >>> 0, ...args]);
+        return name.includes("read64") ? 123n : 123;
+      };
+    }
+    const w = new WebAssembly.Instance(mod, { env }).exports;
+    const base = 2 ** 32 + 0x1000;
+    w.memory.grow(65538n - BigInt(w.memory.buffer.byteLength / 65536));
+    const data = new DataView(w.memory.buffer);
+    const slot = (table, ea, host) => data.setBigUint64(Number(w[table].value) + (ea >>> 12) * 8, BigInt(host), true);
+    const ea = 0xc0010000;
+    const alias = 0x40010000;
+    slot("__rpcs3_guest_pages", ea, base);
+    slot("__rpcs3_guest_pages", alias, base);
+    slot("__rpcs3_guest_write_pages", ea, base);
+    for (const width of [8, 16, 32, 64]) {
+      const bytes = width / 8;
+      const value = width === 64 ? 0x1122334455667788n : 97;
+      const at = ea + 4096 - bytes;
+      w["write" + width](at, value);
+      assert.equal(w["read" + width](alias + 4096 - bytes), value);
+      assert.equal(calls.length, 0, "in-page scalar access");
+      w["write" + width](at + 1, value);
+      assert.equal(w["read" + width](at + 1), width === 64 ? 123n : 123);
+      assert.deepEqual(calls.splice(0), [
+        ["rpcs3_web_vm_write" + width + "_raw", at + 1, value],
+        ["rpcs3_web_vm_read" + width + "_raw", at + 1],
+      ]);
+    }
+    w.write128(ea + 4080, 11n, 22n);
+    assert.equal(w.readLane(ea + 4080, 0), 11n);
+    assert.equal(w.readLane(ea + 4080, 1), 22n);
+    assert.equal(data.getBigUint64(base + 4088, true), 22n);
+    w.write128(ea + 4081, 33n, 44n);
+    assert.deepEqual(calls.splice(0), [["rpcs3_web_vm_write128_parts", ea + 4081, 33n, 44n]]);
+    assert.equal(w.readLane(ea + 4088, 1), 123n);
+    assert.deepEqual(calls.splice(0), [["rpcs3_web_vm_read64_raw", ea + 4088], ["rpcs3_web_vm_read64_raw", ea + 4096]]);
+    // A mapped alias with no write capability must still visit the helper.
+    w.write32(alias, 52);
+    slot("__rpcs3_guest_write_pages", ea, 0);
+    w.write64(ea + 3, 41n);
+    slot("__rpcs3_guest_pages", 0xe0040000, base);
+    assert.equal(w.read32(0xe0040000), 123);
+    assert.deepEqual(calls, [["rpcs3_web_vm_write32_raw", alias, 52], ["rpcs3_web_vm_write64_raw", ea + 3, 41n],
+      ["rpcs3_web_vm_read32_raw", 0xe0040000]]);
+  });

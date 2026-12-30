@@ -238,11 +238,11 @@ namespace ps3recomp
 				}
 				if (opts.inline_reads)
 				{
-					wasm_codegen::inline_vm_reads(mod);
+					wasm_codegen::inline_vm_reads(mod, opts.paged_memory);
 				}
 				if (opts.inline_writes)
 				{
-					out_obj.inline_vm_stores = wasm_codegen::inline_vm_writes(mod);
+					out_obj.inline_vm_stores = wasm_codegen::inline_vm_writes(mod, opts.paged_memory);
 				}
 				if (opts.unary_swizzles)
 				{
@@ -258,11 +258,11 @@ namespace ps3recomp
 				}
 				if (opts.inline_reads)
 				{
-					wasm_codegen::inline_vm_reads(mod);
+					wasm_codegen::inline_vm_reads(mod, opts.paged_memory);
 				}
 				if (opts.inline_writes)
 				{
-					out_obj.inline_vm_stores = wasm_codegen::inline_vm_writes(mod);
+					out_obj.inline_vm_stores = wasm_codegen::inline_vm_writes(mod, opts.paged_memory);
 				}
 			}
 
@@ -723,6 +723,12 @@ namespace ps3recomp
 				reg << "extern const ppu_shard_block_table __ppu_blocks_" << suf << ";\n"
 				    << "extern uint32_t __ppu_block_index_" << suf << "(uint32_t i);\n";
 			}
+			if (opts.paged_memory)
+			{
+				// Require the matching memory ABI at link time. The runtime can
+				// safely omit the flat arena only if every PPU module is paged.
+				reg << "uint32_t rpcs3_web_paged_ppu_abi() { return 1; }\n";
+			}
 			reg << "uint32_t rpcs3_web_register_static_title_blocks() {\n"
 			    << "  static uint32_t pairs[16384];\n"
 			    << "  uint32_t total = 0;\n";
@@ -748,6 +754,7 @@ namespace ps3recomp
 			   << "  \"archive\": \"lib" << clean_base << "_static.a\",\n"
 			   << "  \"registerCpp\": \"" << clean_base << "_static_register.cpp\",\n"
 			   << "  \"blocks\": " << out.total_blocks << ",\n"
+			   << "  \"pagedMemory\": " << std::boolalpha << opts.paged_memory << ",\n"
 			   << "  \"archiveBytes\": " << out.static_archive_bytes.size() << ",\n"
 			   << "  \"hleCalls\": " << out.total_hle_calls << ",\n"
 			   << "  \"inlineVmStores\": " << out.total_inline_vm_stores << "\n}\n";
@@ -800,6 +807,7 @@ namespace ps3recomp
 			   << "  \"codegen\": { \"semanticsVersion\": " << ppu_codegen_policy::semantics_version
 			   << ", \"returnDispatch\": " << *lifted.return_dispatch
 			   << ", \"inlineReads\": " << opts.inline_reads
+			   << ", \"pagedMemory\": " << opts.paged_memory
 			   << ", \"inlineWrites\": " << opts.inline_writes
 			   << (opts.inline_writes && std::all_of(lifted.ppu_shards.begin(), lifted.ppu_shards.end(),
 					[](const auto& shard) { return shard.frontend == LiftFrontend::LlvmIr; }) ? ", \"inlineStoreAbi\": 1" : "")

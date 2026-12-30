@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { firmwareOperation } from "./firmware-operations.mjs";
+import { ensureStaticPpu } from "./static-ppu-archive.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -20,15 +21,24 @@ const spuCatalogOnly = args.includes("--spu-catalog-only");
 const spuCatalogSource = option("spu-catalog-source");
 const spuOnly = spuCatalogOnly || args.includes("--spu-only");
 const spuLiftCache = option("spu-lift-cache");
-const ppuOnly = args.includes("--ppu-only");
+// A split title can reuse its independently built firmware index and static
+// SPU archive. Still extract PRX exports for the normal link audit.
+const ppuBootOnly = args.includes("--ppu-boot-only");
+const ppuOnly = ppuBootOnly || args.includes("--ppu-only");
+if (ppuBootOnly && option("game-data")) throw new Error("--ppu-boot-only requires a stock disc");
 const adoptExistingPpu = args.includes("--adopt-existing-ppu");
 const spuChain = args.includes("--spu-chain");
 const spuStaticLib = args.includes("--spu-static-lib");
+const staticPpuOut = option("static-ppu-out");
+const staticPpuOnly = args.includes("--static-ppu-only");
+if (staticPpuOnly && !staticPpuOut) throw new Error("--static-ppu-only requires --static-ppu-out");
+const pagedMemory = args.includes("--paged-memory");
 const scanSpu = args.includes("--scan-spu");
 const memory64 = args.includes("--memory64") || process.env.RPCS3_WASM64 === "1";
 // ps3recomp picks its IR target triple from this variable; the bundler and the
 // lift cache below key on the same mode so wasm32 and wasm64 lifts never mix.
 if (memory64) process.env.RPCS3_WASM64 = "1";
+if (pagedMemory && !memory64) throw new Error("--paged-memory requires --memory64");
 const spuPruneUnused = args.includes("--spu-prune-unused");
 // Firmware SPU modules never used by PS3 game gameplay (Blu-ray players, PS2/PSP
 // emulators, video/audio encoders, and HLE-replaced media decoders).
@@ -61,6 +71,9 @@ if (spuRegionSymbol !== undefined && (!spuRegionSymbol || !spuEdgeProfile)) {
   throw new Error("--spu-region-symbol requires a nonempty pattern and --spu-edge-profile");
 }
 if (spuOnly && linkReportOnly) throw new Error("--spu-only cannot be combined with PPU link reporting");
+if (staticPpuOut && (!spuOnly || !spuStaticLib || spuCatalogOnly || option("game-data"))) {
+  throw new Error("--static-ppu-out requires --spu-only --spu-static-lib and a stock disc");
+}
 if (ppuOnly && (spuOnly || linkReportOnly || profileSpuEdges || spuEdgeProfile)) throw new Error("--ppu-only requires a PPU build without SPU profiling");
 if (keepSpuLinkInputs && (linkReportOnly || ppuOnly)) {
   throw new Error("--keep-spu-link-inputs requires an SPU build");
@@ -72,6 +85,7 @@ const spuBundler = fileURLToPath(new URL("./build-spu-aot-bundle.mjs", import.me
 const output = resolve(outputArg);
 const ppuRegions = args.includes("--no-ppu-regions") ? ["--no-regions"] : [];
 const ppuStores = args.includes("--inline-ppu-writes") ? ["--inline-writes"] : [];
+const ppuMemory = pagedMemory ? ["--paged-memory"] : [];
 // The web core only registers bundles built with return dispatch
 // (the worker rejects returnDispatch=false), so it is the default;
 // RPCS3_RETURN_DISPATCH=0 opts out for non-web experiments.
@@ -282,6 +296,7 @@ function readCachedPpu(moduleDir, sha1, relocatable, sourceHash, expectReturnDis
     const policy = manifest.codegen;
     if (manifest.version !== 2 || manifest.sha1 !== sha1 || policy?.returnDispatch !== expectReturnDispatch ||
       policy.inlineReads !== true || policy.inlineWrites !== Boolean(ppuStores.length) ||
+      (policy.pagedMemory === true) !== pagedMemory ||
       policy.wasmRegions !== !ppuRegions.length || (policy.inlineWrites && policy.inlineStoreAbi !== 1) ||
       !Array.isArray(manifest.parts) || !manifest.parts.length ||
       !manifest.parts.every(part => {
@@ -326,6 +341,13 @@ function buildTitle(scratch) {
   const overlayModules = new Map();
   let ppuPolicy;
   const { size: compilerSize, mtimeMs: compilerModified } = statSync(compiler);
+  let staticBoot;
+  function ppuSourceHash(hash, sha1, relocatable, codegenArgs) {
+    return createHash("sha256").update(JSON.stringify({
+      hash, sha1, relocatable, compiler, compilerSize, compilerModified, codegenArgs, memory64,
+      environment: Object.keys(ppuCodegenEnvironment).length ? ppuCodegenEnvironment : undefined,
+    })).digest("hex");
+  }
 
   function liftSpuImage(image, sha256, entries, mode, label, relocatable) {
     function paths(directory, programs) {
@@ -500,7 +522,7 @@ function buildTitle(scratch) {
     return files;
   };
   const firmware = resolve(firmwareArg);
-  const firmwareFiles = discoverRequired("firmware", firmware);
+  const firmwareFiles = staticPpuOnly ? [] : discoverRequired("firmware", firmware);
   const gameDirectory = gameData && resolve(gameData);
   const gameFiles = gameDirectory && discoverRequired("game-data", gameDirectory);
   const archives = extractDisc(resolve(discArg), disc);
@@ -510,6 +532,8 @@ function buildTitle(scratch) {
     const catalogSourceSelected = !spuCatalogSource || kind === spuCatalogSource;
     for (const input of files) {
       const file = relative(directory, input);
+      const discBoot = kind === "disc" && /(?:^|\/)USRDIR\/EBOOT\.BIN$/i.test(file);
+      if (staticPpuOnly && !discBoot) continue;
       if (kind === "firmware" && gameRuntimeFirmware && /\.self$/i.test(file) && standaloneFirmwareApps.has(file.split(sep)[0])) {
         continue;
       }
@@ -531,7 +555,7 @@ function buildTitle(scratch) {
         inventory.push({ ...previous, kind, file });
         continue;
       }
-      const moduleDir = join(output, "ppu", `module-${modules.size}`);
+      const moduleDir = join(output, "ppu", ppuBootOnly && discBoot ? "eboot" : `module-${modules.size}`);
       const inputDir = join(scratch, `module-${modules.size}`);
       const imageDir = join(inputDir, "spu");
       mkdirSync(linkReportOnly ? inputDir : imageDir, { recursive: true });
@@ -539,11 +563,23 @@ function buildTitle(scratch) {
       const relocation = relocatable ? ["--relocatable"] : [];
       const descriptor = join(inputDir, "module.ps3r");
       const summary = join(inputDir, "input.json");
-      const spuImages = linkReportOnly || ppuOnly ||
+      const spuImages = linkReportOnly || ppuOnly || staticPpuOnly ||
         (spuPruneUnused && kind === "firmware" && unusedFirmwareSpuModules.has(basename(input).toLowerCase()))
         ? [] : ["--spu-ls-dir", imageDir];
       run(compiler, ["extract", input, "-o", descriptor, "--json", summary, ...spuImages, ...relocation], `Extract ${label}`);
       const { sha1, hasPpuCode, prxBaseAddr, stubs, functionExports, firmwareResources } = JSON.parse(readFileSync(summary, "utf8"));
+      if (staticPpuOut && discBoot) {
+        if (!hasPpuCode || relocatable || staticBoot) throw new Error(`Expected one executable disc EBOOT, found ${file} after ${staticBoot ?? "none"}`);
+        staticBoot = file;
+        const destination = resolve(staticPpuOut);
+        const codegenArgs = ["--static-lib", ...(args.includes("--return-dispatch") ? ["--return-dispatch"] : []), ...ppuRegions, ...ppuStores, ...ppuMemory];
+        const sourceHash = ppuSourceHash(hash, sha1, false, codegenArgs);
+        const built = ensureStaticPpu(destination, { sourceHash, sha1, memory64, codegenArgs }, staging => {
+          run(compiler, ["build", descriptor, "-o", staging, ...codegenArgs, "-j", String(jobs)], `Static PPU ${label}`);
+        });
+        console.error(`[title AOT] ${built ? "built" : "reused"} static PPU ${label} (${codegenArgs.join(" ")})`);
+        if (staticPpuOnly) continue;
+      }
       const hasFirmwareResources = kind === "firmware" && (firmwareResources?.spursTaskset || firmwareResources?.fiberScheduler);
       const taskset = kind === "firmware" && firmwareResources?.spursTaskset;
       if (kind === "firmware" && hash === libsreSha256 && (!taskset || !firmwareResources?.spursJobChain)) {
@@ -567,15 +603,12 @@ function buildTitle(scratch) {
         inventory.push(entry);
         continue;
       }
-      const manifestPath = hasPpuCode && !spuOnly ? join(moduleDir, "manifest.json") : null;
+      const manifestPath = hasPpuCode && !spuOnly && (!ppuBootOnly || discBoot) ? join(moduleDir, "manifest.json") : null;
       if (manifestPath) {
         const hleExports = kind === "firmware" && relocatable ? ["--link-hle-exports"] : [];
         const dispatchArgs = (kind === "firmware" && relocatable) ? ["--return-dispatch"] : ppuReturnDispatch;
-        const codegenArgs = [...dispatchArgs, ...hleExports, ...ppuRegions, ...ppuStores];
-        const sourceHash = createHash("sha256").update(JSON.stringify({
-          hash, sha1, relocatable, compiler, compilerSize, compilerModified, codegenArgs,
-          environment: Object.keys(ppuCodegenEnvironment).length ? ppuCodegenEnvironment : undefined,
-        })).digest("hex");
+        const codegenArgs = [...dispatchArgs, ...hleExports, ...ppuRegions, ...ppuStores, ...ppuMemory];
+        const sourceHash = ppuSourceHash(hash, sha1, relocatable, codegenArgs);
         let manifest = readCachedPpu(moduleDir, sha1, relocatable, sourceHash, dispatchArgs.length > 0);
         if (!manifest) {
           mkdirSync(moduleDir, { recursive: true });
@@ -623,6 +656,8 @@ function buildTitle(scratch) {
       inventory.push(entry);
     }
   }
+  if (staticPpuOut && !staticBoot) throw new Error("No static disc EBOOT found");
+  if (staticPpuOnly) return;
   if (linkReportOnly) {
     const boot = relinkHle ? existingBootManifest(inventory) : null;
     const requiredHle = writeLinkReport(linkReport, registeredHle, guestProviders);
@@ -733,6 +768,10 @@ function buildTitle(scratch) {
     const bootPath = join(output, boot.manifest);
     const bootManifest = JSON.parse(readFileSync(bootPath, "utf8"));
     writeLinkJson(bootPath, { ...bootManifest, hle: { version: 1, required: requiredHle } });
+    if (ppuBootOnly) {
+      console.log(`Prebuilt ${boot.manifest} with ${requiredHle.length} required HLE symbols. Supply a separate PRX index and SPU bundle.`);
+      return;
+    }
   }
   if (spuCatalogOnly && !spuPrograms.size) throw new Error("No SPU programs found for catalog");
   if (spu) {

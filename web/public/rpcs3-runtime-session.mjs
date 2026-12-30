@@ -1,5 +1,27 @@
 import { supportsSuspending } from "./rpcs3-suspending.mjs";
 
+// The executable and the relocatable firmware are compiled independently.
+// They share the runtime's semantics version and memory layout. Inlining and
+// region formation are local to each build, including the inline store ABI.
+export function ppuCodegenPolicies(request, { strictAot, autoRecomp, semanticsVersion, firmware }) {
+  const executable = {
+    semanticsVersion,
+    ...(strictAot || request.ppuReturnDispatch === true ? { returnDispatch: true } : {}),
+    inlineReads: strictAot || (autoRecomp ? request.ppuInlineReads !== false : request.ppuInlineReads === true),
+    inlineWrites: request.ppuInlineWrites === true,
+    ...(request.ppuInlineWrites === true ? { inlineStoreAbi: 1 } : {}),
+    wasmRegions: (strictAot || autoRecomp) ? request.wasmRegions !== false : request.wasmRegions === true,
+  };
+  return { executable, firmware: firmware ? {
+    semanticsVersion,
+    returnDispatch: firmware.returnDispatch === true,
+    inlineReads: firmware.inlineReads === true,
+    inlineWrites: firmware.inlineWrites === true,
+    ...(firmware.inlineWrites === true ? { inlineStoreAbi: firmware.inlineStoreAbi ?? 1 } : {}),
+    wasmRegions: firmware.wasmRegions === true,
+  } : executable };
+}
+
 export async function runtimeOptions(target, overrides = {}, assetBase = import.meta.url) {
   const commercial = Boolean(
     target?.startsWith("/opfs/games/") ||
@@ -78,11 +100,24 @@ export function playbackPlan(search, suspending) {
   const capture = search.has("capture");
   const every = Number(search.get("captureEvery") ?? 1);
   const timing = search.get("frameTiming");
+  const profile = search.has("benchmark") && search.get("telemetry") !== "timing";
+  const window = {};
+  if (search.has("spuProfileStartFlip") || search.has("spuProfileEndFlip")) {
+    const start = search.get("spuProfileStartFlip");
+    const end = search.get("spuProfileEndFlip");
+    if (profile || !/^\d+$/.test(start) || !Number.isSafeInteger(Number(start)) ||
+        (end !== null && (!/^\d+$/.test(end) || !Number.isSafeInteger(Number(end)) || Number(end) <= Number(start)))) {
+      throw new Error("SPU profiling requires an increasing flip window and timing telemetry");
+    }
+    window.spuProfileStartFlip = Number(start);
+    if (end !== null) window.spuProfileEndFlip = Number(end);
+  }
   if (capture && (!Number.isSafeInteger(every) || every < 1)) throw new Error("Invalid captureEvery");
   return {
     transfer: suspending && !capture,
     capture: capture ? { frame: 0, every } : undefined,
-    profile: search.has("benchmark") && search.get("telemetry") !== "timing",
+    profile,
+    ...window,
     frameTiming: ["waits", "readback"].includes(timing) ? timing : timing === "1",
   };
 }
@@ -91,6 +126,37 @@ export function presentationCanvas(canvas, suspending) {
   return {
     gpuCanvas: suspending ? canvas.transferControlToOffscreen() : new OffscreenCanvas(canvas.width, canvas.height),
     view: suspending ? undefined : canvas.getContext("bitmaprenderer"),
+  };
+}
+
+// iPad Safari in desktop mode identifies as a Mac. Keep explicit overrides
+// and bitmap capture independent of the displayed WebKit canvas.
+export function preferGpuCompletion({ userAgent = "", maxTouchPoints = 0 }, transfer) {
+  return transfer && /AppleWebKit/i.test(userAgent) &&
+    (/iPhone|iPod|iPad/i.test(userAgent) || (/Macintosh/i.test(userAgent) && maxTouchPoints > 1));
+}
+
+// Turning on telemetry must not change the resolution or the work that the
+// browser's compositor has to do. 720p is an explicit cross-device control.
+export function playbackSize(search, { width, height }, pixelRatio) {
+  const preset = search.get("surface") ?? "display";
+  if (preset === "720p") return { width: 1280, height: 720 };
+  if (preset !== "display") throw new Error("Invalid playback surface");
+  const scale = Math.min(pixelRatio || 1, 1920 / Math.max(1, width), 1080 / Math.max(1, height));
+  return { width: Math.max(768, Math.round(width * scale)), height: Math.max(432, Math.round(height * scale)) };
+}
+
+// A worker can report a strict AOT fault before it can deliver another flip.
+// A single timed-out frame during a load is recoverable while the guest runs.
+export function playbackFailure(message) {
+  if (!message) return;
+  const frame = message.type === "runtime-frame" || message.type === "runtime-result";
+  if (message.type !== "runtime-fatal" && !(frame && !message.ok && (message.bootResult !== 0 || message.status === 0))) return;
+  const tail = message.rpcs3Log || message.logs?.slice(-30).join("\n");
+  const setup = message.setup?.join("\n").slice(-3000);
+  return {
+    detail: message.detail || "The emulation worker stopped",
+    runtimeLog: setup ? `${setup}\n${tail?.slice(setup.length - 15999) ?? ""}` : tail?.slice(-16000),
   };
 }
 

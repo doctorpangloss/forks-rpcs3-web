@@ -13,6 +13,7 @@ namespace ps3recomp
 		bool form_regions = true;
 		bool inline_reads = true;
 		bool inline_writes = false;
+		bool paged_memory = false;
 		bool unary_swizzles = true;
 		bool optimize_ir = true;
 		bool static_lib = false;

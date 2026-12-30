@@ -27,10 +27,12 @@
 
 extern volatile u32 g_rpcs3_web_spawn_pending[3];
 
-// The high-resolution clock has a different origin in each worker.
-EM_JS(double, rpcs3_web_frame_clock_us, (), {
-	return (performance.timeOrigin + performance.now()) * 1000;
-});
+// Use the same pinned worker epoch as guest timebase reads. Re-reading
+// performance.timeOrigin per phase can round in either direction in Safari.
+extern "C" double rpcs3_web_frame_clock_us()
+{
+	return emscripten_get_now() * 1000.;
+}
 
 static std::mutex g_web_state_probe_mutex;
 static std::string g_web_state_probe_result;
@@ -613,8 +615,9 @@ EM_JS(void, rpcs3_web_direct_copy_color_snapshot, (u8* dst, u32 row_bytes, u32 r
 	}
 });
 
-// A canvas whose control the page transferred presents what was drawn into it when this worker's
-// event loop turns, so the frame is released by suspending here rather than by copying it out.
+// Let the transferred canvas publish by returning to the worker event loop.
+// In queue mode use the actual GPU callback as this boundary. This also keeps
+// outstanding completion promises from accumulating while the RSX is busy.
 EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUTexture target), {
 	if (!self.__rpcs3GpuCanvas) return;
 	const capture = self.__rpcs3GpuCapture;
@@ -637,7 +640,12 @@ EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUT
 			buffer.unmap();
 			const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", pixels));
 			const sha256 = Array.from(digest, byte => byte.toString(16).padStart(2, "0")).join("");
-			self.postMessage({ rpcs3FrameHash: { frame: frame + 1, width: texture.width, height: texture.height, sha256 } });
+			const result = { frame: frame + 1, width: texture.width, height: texture.height, sha256 };
+			if (capture.image) {
+				result.format = texture.format;
+				result.pixels = pixels;
+			}
+			self.postMessage({ rpcs3FrameHash: result }, capture.image ? [pixels.buffer] : []);
 		} finally {
 			buffer.destroy();
 		}
@@ -655,13 +663,14 @@ EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUT
 	}
 	const gpuForDone = WebGPU.getJsObject(device);
 	const submitMs = performance.now();
+	let completion;
 	if (gpuForDone?.queue?.onSubmittedWorkDone) {
-		gpuForDone.queue.onSubmittedWorkDone().then(() => {
+		completion = gpuForDone.queue.onSubmittedWorkDone().then(() => {
 			self.postMessage({ rpcs3GpuDone: { frame, submitMs, doneMs: performance.now() } });
 		}, () => {});
 	}
 	self.postMessage({ rpcs3Presented: frame });
-	await self.__rpcs3YieldPresentation();
+	await (completion && self.__rpcs3PresentationYield === "queue" ? completion : self.__rpcs3YieldPresentation());
 });
 #else
 // Without a suspending stack this thread never returns to its event loop, so the canvas would never

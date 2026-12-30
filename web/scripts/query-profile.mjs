@@ -40,6 +40,7 @@ import fs from "node:fs";
 import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { percentile } from "./performance-metrics.mjs";
+import { summarizeRsxTimings } from "./rsx-frame-budget.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -1233,6 +1234,8 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   }
 } else if (raw?.version === 1 && Array.isArray(raw.modules) && raw.modules.every((module) => Array.isArray(module.imports))) {
   console.log(JSON.stringify(summarizeLinkReport(raw, opts), null, 2));
+} else if (Array.isArray(raw?.timings) && raw.firstFlip != null && raw.lastFlip != null) {
+  console.log(JSON.stringify(summarizeRsxTimings(raw, opts.top), null, 2));
 } else if (opts.reservationWaits) {
   const log = fs.readFileSync(opts.reservationWaits, "utf8");
   console.log(JSON.stringify(summarizeReservationWaits(raw.result ?? raw, log, opts), null, 2));

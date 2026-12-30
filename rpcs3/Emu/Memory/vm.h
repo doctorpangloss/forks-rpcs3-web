@@ -57,6 +57,7 @@ namespace vm
 	// address a flat sparse 4 GiB window directly with zero 4 KiB page-table lookup.
 	extern u8* g_web_flat_guest_base;
 	extern u64 g_web_flat_guest_size;
+	extern bool g_web_paged_memory;
 #endif
 	// Soft write-watch page table mirroring g_web_pages. Non-null only for writable,
 	// non-executable pages with no active RSX cache watch or SPU/RSX reservation waiter.

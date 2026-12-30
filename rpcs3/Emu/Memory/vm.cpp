@@ -81,6 +81,7 @@ namespace vm
 #ifdef RPCS3_WEB_MEMORY64
 	u8* g_web_flat_guest_base = nullptr;
 	u64 g_web_flat_guest_size = 0;
+	bool g_web_paged_memory = false;
 	extern "C" u8* __rpcs3_guest_flat_base __attribute__((alias("_ZN2vm21g_web_flat_guest_baseE")));
 #endif
 #ifdef RPCS3_STATIC_TITLE_LINK
@@ -245,7 +246,7 @@ namespace vm
 		for (u32 page = first; page <= last && page < 0x100000; ++page)
 		{
 			g_web_write_page_watches[page].fetch_or(0x8000u, std::memory_order_seq_cst);
-			__atomic_store_n(&g_web_write_pages[page], nullptr, __ATOMIC_SEQ_CST);
+			web_refresh_write_page(page);
 		}
 	}
 
@@ -270,17 +271,24 @@ namespace vm
 	void web_refresh_write_page(u32 page) noexcept
 	{
 		if (page >= 0x100000) return;
+		// Only mapping, tracking and waiter transitions publish eligibility.
+		// Serialize publication so a departing waiter cannot restore a stale
+		// writable slot after a new reservation has already revoked it.
+		static std::array<std::atomic_flag, 4096> publishing{};
+		auto& locked = publishing[page % publishing.size()];
+		while (locked.test_and_set(std::memory_order_acquire)) {}
 		u8* const host_page = g_web_pages[page];
 		const u32 flags = g_pages[page].load();
 		const bool watched = g_web_write_page_watches[page].load(std::memory_order_acquire) != 0;
 		const bool reserved = page < web_page_rsrv_pages
 			&& (g_web_page_rsrv_state[page].load(std::memory_order_acquire) & web_page_rsrv_waiter_mask) != 0;
-		const bool fast_w32 = host_page && !(flags & page_executable) && !watched && !reserved;
-		__atomic_store_n(&g_web_write_pages[page], fast_w32 ? host_page : nullptr, __ATOMIC_RELEASE);
+		const bool writable = host_page && (flags & page_writable) && !(flags & page_executable) && !watched && !reserved;
 #ifdef RPCS3_WEB_MEMORY64
 		const bool tracked = ((g_web_version_tracked[page >> 5].load(std::memory_order_acquire)
 			| g_web_stream_version_tracked[page >> 5].load(std::memory_order_acquire)) & (1u << (page & 31))) != 0;
-		const bool flat_ok = fast_w32 && !tracked && page < 0xe0000u && g_web_flat_guest_base
+		const bool fast_store = writable && !tracked && page < 0xe0000u;
+		__atomic_store_n(&g_web_write_pages[page], fast_store ? host_page : nullptr, __ATOMIC_RELEASE);
+		const bool flat_ok = fast_store && g_web_flat_guest_base && (static_cast<u64>(page) << 12) < g_web_flat_guest_size
 			&& host_page == g_web_flat_guest_base + (static_cast<u64>(page) << 12);
 		const u64 bit = 1ull << (page & 63);
 		auto& word = g_web_flat_fast_write_4k[page >> 6];
@@ -288,7 +296,10 @@ namespace vm
 			word.fetch_or(bit, std::memory_order_release);
 		else
 			word.fetch_and(~bit, std::memory_order_seq_cst);
+#else
+		__atomic_store_n(&g_web_write_pages[page], writable ? host_page : nullptr, __ATOMIC_RELEASE);
 #endif
+		locked.clear(std::memory_order_release);
 	}
 
 	void web_note_write_slow(u32 addr, u32 size) noexcept
@@ -438,7 +449,6 @@ namespace vm
 				g_web_mapped_pages++;
 			}
 			g_web_pages[guest_page] = host_page;
-			web_refresh_write_page(guest_page);
 			g_web_page_versions[guest_page].fetch_add(1, std::memory_order_relaxed);
 
 			// Shared guest aliases can point at the same backing. Keep the first
@@ -458,8 +468,8 @@ namespace vm
 		{
 			const u32 guest_page = (addr + offset) >> 12;
 			u8* host_page = std::exchange(g_web_pages[guest_page], nullptr);
-			__atomic_store_n(&g_web_write_pages[guest_page], nullptr, __ATOMIC_RELEASE);
 			g_web_write_page_watches[guest_page].fetch_and(0x7fffu, std::memory_order_relaxed);
+			web_refresh_write_page(guest_page);
 
 			if (!host_page)
 			{
@@ -1412,6 +1422,10 @@ namespace vm
 			{
 				fmt::throw_exception("Concurrent access (addr=0x%x, size=0x%x, flags=0x%x, current_addr=0x%x)", addr, size, flags, i * 4096);
 			}
+#ifdef RPCS3_WEB
+			// web_map installs the backing before permissions become visible.
+			web_refresh_write_page(i);
+#endif
 		}
 
 		range_lock->release(0);
@@ -1477,6 +1491,9 @@ namespace vm
 					for (u32 j = start; j < i; j++)
 					{
 						g_pages[j].release(start_value);
+#ifdef RPCS3_WEB
+						web_refresh_write_page(j);
+#endif
 					}
 
 					if ((old_val ^ start_value) & (page_readable | page_writable))
@@ -2809,7 +2826,7 @@ namespace vm
 		void init()
 		{
 #ifdef RPCS3_WEB_MEMORY64
-			if (!g_web_flat_guest_base)
+			if (!g_web_paged_memory && !g_web_flat_guest_base)
 			{
 				// Reserve one contiguous flat guest address space directly via sbrk
 				// (bypasses mimalloc's single-object cap; Wasm64 linear memory is zero-initialized
@@ -2855,9 +2872,14 @@ namespace vm
 				}
 				ensure(g_web_flat_guest_base);
 			}
-			vm_log.notice("Guest memory uses flat %.2f GiB Memory64 arena at %p (end=%p)",
-				static_cast<double>(g_web_flat_guest_size) / 1073741824.0,
-				g_web_flat_guest_base, sbrk(0));
+			if (g_web_paged_memory)
+				vm_log.notice("Guest memory uses sparse 4 KiB Memory64 translation tables");
+			else
+				vm_log.notice("Guest memory uses flat %.2f GiB Memory64 arena at %p (end=%p)",
+					static_cast<double>(g_web_flat_guest_size) / 1073741824.0,
+					g_web_flat_guest_base, sbrk(0));
+			for (auto& word : g_web_flat_fast_write_4k)
+				word.store(0, std::memory_order_relaxed);
 			std::memset(&g_web_pages, 0, sizeof(g_web_pages));
 			std::memset(&g_web_write_pages, 0, sizeof(g_web_write_pages));
 			std::memset(&g_web_reverse_pages, 0, sizeof(g_web_reverse_pages));

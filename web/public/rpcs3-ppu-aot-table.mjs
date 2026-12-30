@@ -46,6 +46,11 @@ export async function loadPpuAotBundle({
   if (bundle.kind !== "PPU" || bundle.manifestUrl !== manifestUrl) throw new Error("Mismatched PPU AOT bundle");
   const { startedAt } = bundle;
   const manifest = await bundle.manifest;
+  // Older bundles only support the flat memory64 ABI. A paged module
+  // requires the same layout as its runtime, including for lazy loads.
+  if ((manifest.codegen?.pagedMemory === true) !== !!module?._rpcs3_web_is_paged_memory?.()) {
+    throw new Error("PPU AOT bundle and runtime use different guest memory layouts");
+  }
   if (expectedPolicy) {
     const mismatched = Object.entries(expectedPolicy)
       .filter(([key, value]) => manifest.codegen?.[key] !== value)
@@ -78,13 +83,40 @@ export async function loadPpuAotBundle({
 
   const table = mainInstance.exports.__indirect_function_table;
   if (!(table instanceof WebAssembly.Table)) throw new Error("the runtime did not export its function table");
-  const tableBase = table.length;
+  const tableBase = Number(table.length);
+  const memory64 = !!module._rpcs3_web_is_memory64?.();
+  const pointer = (n) => memory64 ? BigInt(n) : n;
+  const allocate = (bytes) => {
+    const address = Number(module._malloc(pointer(bytes)));
+    if (!Number.isSafeInteger(address) || address <= 0) throw new Error(`Cannot allocate ${bytes} bytes for PPU AOT`);
+    return address;
+  };
+  function registerPairs(words, fill) {
+    const address = allocate(words * 4);
+    try {
+      fill(new Uint32Array(mainMemory.buffer, address, words));
+      if (module._rpcs3_web_ppu_aot_register_native) {
+        module._rpcs3_web_ppu_aot_register_native(pointer(address), words / 2);
+      } else {
+        if (address > 0xffff_ffff) throw new Error("PPU AOT registration above 4 GiB requires a newer runtime");
+        module.ccall("rpcs3_web_ppu_aot_register_many", null, ["number", "number"], [address, words / 2]);
+      }
+    } finally {
+      module._free(pointer(address));
+    }
+  }
   let cursor = tableBase;
   const parts = [];
   for (let index = 0; index < compiled.length; index += 1) {
     const wasm = compiled[index];
     const info = dylinkInfo(wasm);
     for (const imported of WebAssembly.Module.imports(wasm)) {
+      if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_flat_base") {
+        if (!module._rpcs3_web_guest_flat_base_address?.()) {
+          throw new Error("PPU bundle requires a flat guest memory reservation");
+        }
+        continue;
+      }
       if (imported.module === "GOT.mem" && imported.kind === "global" && imported.name === "__rpcs3_guest_pages") {
         if (typeof module._rpcs3_web_vm_page_table_address !== "function") {
           throw new Error("PPU bundle requires direct guest-page reads unsupported by this runtime");
@@ -125,8 +157,8 @@ export async function loadPpuAotBundle({
     const align = Math.max(1, 1 << info.memoryAlign);
     let memoryBase = 0;
     if (info.memorySize > 0) {
-      const allocation = module._malloc(info.memorySize + align) >>> 0;
-      memoryBase = (allocation + align - 1) & ~(align - 1);
+      const allocation = allocate(info.memorySize + align);
+      memoryBase = Math.ceil(allocation / align) * align;
       // __wasm_init_memory copies the passive data segments only when its flag word in this area is
       // zero; reused heap memory is not.
       new Uint8Array(mainMemory.buffer, memoryBase, info.memorySize).fill(0);
@@ -136,10 +168,11 @@ export async function loadPpuAotBundle({
     // A worker must not call malloc before its thread runtime is initialized, so any side stack the
     // part still imports comes from a pool reserved here; workers claim slots with an atomic counter.
     let stackPool = null;
-    if (WebAssembly.Module.imports(wasm).some((entry) => entry.kind === "global" && entry.name === "__stack_pointer")) {
+    if (!(mainInstance.exports.__stack_pointer instanceof WebAssembly.Global) &&
+        WebAssembly.Module.imports(wasm).some((entry) => entry.kind === "global" && entry.name === "__stack_pointer")) {
       const slots = 64;
       const bytes = 65536;
-      const base = module._malloc(16 + slots * bytes) >>> 0;
+      const base = allocate(16 + slots * bytes);
       new Uint8Array(mainMemory.buffer, base, 16).fill(0);
       stackPool = { base, slots, bytes };
     }
@@ -204,17 +237,16 @@ export async function loadPpuAotBundle({
     // Registration without instantiation still owns these indices. Otherwise a
     // later SPU bundle starts at the same table.length and a worker changing
     // roles overwrites one layout with the other while retaining both ready flags.
-    if (table.length < cursor) table.grow(cursor - table.length);
-    const pairBytes = module._malloc(totalWords * 4) >>> 0;
-    const heapWords = new Uint32Array(mainMemory.buffer, pairBytes, totalWords);
-    let wordOffset = 0;
-    for (const partWords of decodedParts) {
-      heapWords.set(partWords, wordOffset);
-      wordOffset += partWords.length;
-    }
+    const delta = cursor - Number(table.length);
+    if (delta > 0) table.grow(typeof table.length === "bigint" ? BigInt(delta) : delta);
+    registerPairs(totalWords, (heapWords) => {
+      let wordOffset = 0;
+      for (const partWords of decodedParts) {
+        heapWords.set(partWords, wordOffset);
+        wordOffset += partWords.length;
+      }
+    });
     const blockCount = totalWords >>> 1;
-    module.ccall("rpcs3_web_ppu_aot_register_many", null, ["number", "number"], [pairBytes, blockCount]);
-    module._free(pairBytes);
     module.ccall("rpcs3_web_ppu_set_block_base", null, ["number"], [tableBase]);
     const registerMs = performance.now() - populateStartedAt;
     log(`PPU AOT bundle: registered ${blockCount} blocks from the manifest in ${Math.round(registerMs)} ms`);
@@ -244,11 +276,11 @@ export async function loadPpuAotBundle({
       if (!name.startsWith("__ppu_blocks_") || !(value instanceof WebAssembly.Global)) continue;
       const indexOf = part.instance.exports[`__ppu_block_index_${name.slice("__ppu_blocks_".length)}`];
       if (typeof indexOf !== "function") throw new Error(`${name} has no index function`);
-      const address = (memoryBase + (value.value >>> 0)) >>> 0;
-      const count = heap[address >>> 2];
+      const address = memoryBase + Number(value.value);
+      const count = heap[address / 4];
       for (let entry = 0; entry < count; entry += 1) {
-        const guest = heap[(address >>> 2) + 1 + entry];
-        const index = indexOf(entry) >>> 0;
+        const guest = heap[address / 4 + 1 + entry];
+        const index = Number(indexOf(entry));
         if (index < part.elemBase || index >= part.elemBase + part.tableSize) {
           throw new Error(`block 0x${guest.toString(16)} placed at table index ${index} outside ${part.elemBase}+${part.tableSize}`);
         }
@@ -257,10 +289,13 @@ export async function loadPpuAotBundle({
     }
   }
   if (!pairs.length) throw new Error("PPU AOT bundle has no blocks");
-  const pairBytes = module._malloc(pairs.length * 4) >>> 0;
-  new Uint32Array(mainMemory.buffer, pairBytes, pairs.length).set(pairs);
-  module.ccall("rpcs3_web_ppu_aot_register_many", null, ["number", "number"], [pairBytes, pairs.length / 2]);
-  module._free(pairBytes);
+  registerPairs(pairs.length, (words) => words.set(pairs));
+  module.ccall("rpcs3_web_ppu_set_block_base", null, ["number"], [tableBase]);
+  if (module._rpcs3_web_ppu_aot_registered) {
+    const guest = pairs[0];
+    const registered = module._rpcs3_web_ppu_aot_registered(guest);
+    log(`PPU AOT bundle: first block 0x${guest.toString(16)} at table ${registered}, expected ${pairs[1]}`);
+  }
   const populateMs = performance.now() - populateStartedAt;
   log(`PPU AOT bundle: module worker populated and registered ${pairs.length / 2} blocks in ${Math.round(populateMs)} ms`);
 

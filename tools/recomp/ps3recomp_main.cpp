@@ -601,6 +601,7 @@ namespace
 			"  ps3recomp compile  <lifted_dir>  -o <wasm_dir> [-j <threads>] [--shard-filter <text>] [--no-inline-reads] [--no-regions]\n"
 			"  ps3recomp build    <elf_or_self> -o <wasm_dir> [--frontend llvm-ir|ghidra-cpp] [-j <threads>] [--prx-base 0x28000000] [--relocatable]\n"
 			"  ps3recomp firmware <dev_flash_external_dir> -o <firmware_wasm_dir> [-j <threads>] [--shard-blocks 4096]\n"
+			"    --paged-memory  Use mapped host pages for wasm64 PPU reads and stores (build or firmware).\n"
 			"    --return-dispatch --link-hle-exports  Link audited same-module PRX branches to the HLE bridge in the LLVM frontend.\n";
 	}
 }
@@ -760,6 +761,7 @@ int main(int argc, char** argv)
 		else if (arg == "--shard-filter" && i + 1 < argc) shard_filter = argv[++i];
 		else if (arg == "--no-inline-reads") comp_opts.inline_reads = false;
 		else if (arg == "--inline-writes") comp_opts.inline_writes = true;
+		else if (arg == "--paged-memory") comp_opts.paged_memory = true;
 		else if (arg == "--static-lib") comp_opts.static_lib = true;
 		else if (arg == "--no-regions") comp_opts.form_regions = false;
 		else if (arg == "--no-opt") comp_opts.optimize_ir = false;
@@ -787,6 +789,13 @@ int main(int argc, char** argv)
 	}
 
 	lift_opts.ranges = plan_ranges;
+	const auto* memory_env = std::getenv("RPCS3_WASM64");
+	const bool memory64 = memory_env && std::string_view(memory_env) == "1";
+	if (comp_opts.paged_memory && (!memory64 || (cmd != "build" && cmd != "firmware")))
+	{
+		std::cerr << "--paged-memory requires RPCS3_WASM64=1 with build or firmware\n";
+		clean_exit(2);
+	}
 	if (lift_opts.link_hle_exports)
 	{
 		if ((cmd != "build" && cmd != "lift" && cmd != "firmware") || !lift_opts.return_to_dispatcher || lift_opts.frontend != ps3recomp::LiftFrontend::LlvmIr)
@@ -1845,6 +1854,9 @@ int main(int argc, char** argv)
 			hash_bytes(&comp_opts.form_regions, sizeof(comp_opts.form_regions));
 			hash_bytes(&comp_opts.inline_reads, sizeof(comp_opts.inline_reads));
 			hash_bytes(&comp_opts.inline_writes, sizeof(comp_opts.inline_writes));
+			hash_bytes(&memory64, sizeof(memory64));
+			hash_bytes(&comp_opts.paged_memory, sizeof(comp_opts.paged_memory));
+			hash_bytes(&comp_opts.unary_swizzles, sizeof(comp_opts.unary_swizzles));
 			hash_bytes(&comp_opts.optimize_ir, sizeof(comp_opts.optimize_ir));
 			for (const auto& sh : item.lifted.ppu_shards)
 			{
@@ -1969,6 +1981,7 @@ int main(int argc, char** argv)
 		           << "  \"codegen\": { \"semanticsVersion\": " << ppu_codegen_policy::semantics_version
 		           << ", \"returnDispatch\": " << lift_opts.return_to_dispatcher
 		           << ", \"inlineReads\": " << comp_opts.inline_reads
+		           << ", \"pagedMemory\": " << comp_opts.paged_memory
 		           << ", \"inlineWrites\": " << comp_opts.inline_writes
 		           << (comp_opts.inline_writes && lift_opts.frontend == ps3recomp::LiftFrontend::LlvmIr ? ", \"inlineStoreAbi\": 1" : "")
 		           << ", \"wasmRegions\": " << comp_opts.form_regions << " },\n"

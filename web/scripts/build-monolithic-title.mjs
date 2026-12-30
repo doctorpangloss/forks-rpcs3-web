@@ -5,11 +5,12 @@
 // (skips whole-module Binaryen wasm-opt -O3).
 //
 // Usage:
-//   node web/scripts/build-monolithic-title.mjs --disc=ISO --firmware=DEV_FLASH --out=DIR --name=TITLE [--spu-lift-cache=DIR] [--fast-link] [--jobs=N]
+//   node web/scripts/build-monolithic-title.mjs --disc=ISO --firmware=DEV_FLASH --out=DIR --name=TITLE [--memory64] [--game-runtime-firmware] [--archives-only] [--size-link] [--jobs=N]
 import { execFileSync } from "node:child_process";
 import { mkdirSync } from "node:fs";
 import { resolve, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { hasStaticPpu } from "./static-ppu-archive.mjs";
 
 const args = process.argv.slice(2);
 const opt = (name) => args.find((a) => a.startsWith(`--${name}=`))?.slice(name.length + 3);
@@ -21,9 +22,12 @@ const outDir = opt("out") || join(repoRoot, ".cache", "monolithic", name);
 const jobs = opt("jobs") || "16";
 const fastLink = args.includes("--fast-link");
 const lto = args.includes("--lto");
-const memory64 = args.includes("--memory64");
+const memory64 = args.includes("--memory64") || process.env.RPCS3_WASM64 === "1";
+const pagedMemory = args.includes("--paged-memory");
+const staticPpuOnly = args.includes("--static-ppu-only");
+if (staticPpuOnly && opt("ppu-dir")) throw new Error("--static-ppu-only cannot overwrite a supplied --ppu-dir");
+if (pagedMemory && !memory64) throw new Error("--paged-memory requires --memory64");
 const noMemoryGrowth = args.includes("--no-memory-growth");
-const returnDispatch = args.includes("--return-dispatch");
 const prxLibs = opt("prx-libs") || "";
 const spuLiftCache = opt("spu-lift-cache") || join(outDir, "spu-lift-cache");
 const pruneUnused = !args.includes("--no-spu-prune-unused");
@@ -35,18 +39,30 @@ if (!disc || !firmware) {
 const buildRoot = resolve(outDir);
 const spuOut = join(buildRoot, "spu");
 const ppuOut = opt("ppu-dir") ? resolve(opt("ppu-dir")) : join(buildRoot, "ppu");
+if (opt("ppu-dir") && !hasStaticPpu(ppuOut)) {
+  throw new Error("--ppu-dir must contain an existing static PPU archive and registrar");
+}
+if (opt("ppu-dir") && args.some(a => ["--return-dispatch", "--inline-ppu-writes", "--no-ppu-regions"].includes(a))) {
+  throw new Error("PPU code generation flags are incompatible with a supplied --ppu-dir");
+}
 const wasmBuildDir = join(repoRoot, `build-rpcs3-web-static-${name}`);
 mkdirSync(spuOut, { recursive: true });
 mkdirSync(ppuOut, { recursive: true });
 
-// 1. Build pruned SPU static archive with persistent lift cache.
+// 1. Generate both archives from the same disc extraction. An explicit
+// --ppu-dir is a caller-supplied archive and must never be overwritten.
 const spuArgs = [
   join(repoRoot, "web/scripts/build-title-aot.mjs"),
   `--firmware=${resolve(firmware)}`,
   `--disc=${resolve(disc)}`,
   `--out=${spuOut}`,
   "--spu-only",
+  ...(staticPpuOnly ? ["--static-ppu-only"] : []),
+  ...(!opt("ppu-dir") ? [`--static-ppu-out=${ppuOut}`] : []),
+  ...args.filter(a => ["--return-dispatch", "--no-ppu-regions", "--inline-ppu-writes"].includes(a)),
   "--spu-static-lib",
+  ...(pagedMemory ? ["--paged-memory"] : []),
+  ...(args.includes("--game-runtime-firmware") ? ["--game-runtime-firmware"] : []),
   "--spu-chain",
   "--spu-shard-by-image",
   `--spu-lift-cache=${resolve(spuLiftCache)}`,
@@ -57,6 +73,7 @@ const spuArgs = [
   ...args.filter((a) => a.startsWith("--spu-misses=")),
 ];
 execFileSync(process.execPath, spuArgs, { cwd: repoRoot, stdio: "inherit" });
+if (staticPpuOnly || args.includes("--archives-only")) process.exit(0);
 
 // 2. Configure and link single monolithic rpcs3-<name>.wasm.
 const cmakeArgs = [
@@ -69,14 +86,16 @@ const cmakeArgs = [
   "-DRPCS3_WEB_JSPI=ON",
   "-DRPCS3_WEB_SIMD=ON",
   `-DRPCS3_WEB_FAST_LINK=${fastLink ? "ON" : "OFF"}`,
+  `-DRPCS3_WEB_SIZE_LINK=${args.includes("--size-link") ? "ON" : "OFF"}`,
   `-DRPCS3_WEB_LTO=${lto ? "ON" : "OFF"}`,
   `-DRPCS3_WEB_MEMORY64=${memory64 ? "ON" : "OFF"}`,
+  `-DRPCS3_WEB_PAGED_MEMORY=${pagedMemory ? "ON" : "OFF"}`,
   `-DRPCS3_WEB_ALLOW_MEMORY_GROWTH=${noMemoryGrowth ? "OFF" : "ON"}`,
   `-DRPCS3_STATIC_TITLE_LIB=${join(ppuOut, "libEBOOT_BIN_static.a")}`,
   `-DRPCS3_STATIC_TITLE_REGISTER_CPP=${join(ppuOut, "EBOOT_BIN_static_register.cpp")}`,
   `-DRPCS3_STATIC_SPU_LIB=${join(spuOut, "spu/libspu_static.a")}`,
   `-DRPCS3_STATIC_SPU_REGISTER_CPP=${join(spuOut, "spu/spu_static_register.cpp")}`,
-  ...(prxLibs ? [`-DRPCS3_STATIC_PRX_LIBS=${prxLibs}`] : []),
+  `-DRPCS3_STATIC_PRX_LIBS=${prxLibs}`,
   `-DRPCS3_STATIC_OUTPUT_NAME=rpcs3-${name}`,
   "-DCMAKE_CXX_SCAN_FOR_MODULES=OFF",
   "-DCMAKE_BUILD_TYPE=Release",

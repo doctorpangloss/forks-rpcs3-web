@@ -42,9 +42,11 @@ export function openAotBundle(kind, manifestUrl, { eager = false } = {}) {
 export function broadcastAotLoad({ module, key, load, readyTimeoutMs = 60_000 }) {
   const PThread = module.PThread;
   const populated = new WeakSet();
-  const pending = new Map();
-  const status = new Map();
-  const ready = { workersReady: 0, errors: [] };
+  // Mobile WebKit retires idle workers aggressively. A title can create
+  // thousands over its lifetime. Retain counts, never retired workers.
+  const pending = new WeakMap();
+  const status = new WeakMap();
+  const ready = { workersReady: 0, workersSent: 0, errors: [] };
   const readyKey = `${key}Ready`;
   const errorKey = `${key}Error`;
   const send = (worker) => {
@@ -53,6 +55,11 @@ export function broadcastAotLoad({ module, key, load, readyTimeoutMs = 60_000 })
     // Uncaught errors forwarded by the worker hook (stays registered for the worker's lifetime)
     worker.addEventListener("message", (event) => {
       const data = event.data;
+      if (data?.[errorKey] && status.get(worker) === "ready") {
+        // The initial ACK only confirms receipt. Instantiation occurs later
+        // on the worker's first guest dispatch, after the ACK listener left.
+        self.postMessage({ type: "runtime-fatal", detail: `${key} placement failed: ${data[errorKey]}` });
+      }
       if (data && typeof data.rpcs3WorkerError === "string") {
         console.log(`[rpcs3 worker error] ${data.rpcs3WorkerError}`);
         // An uncaught error in a pthread worker reaches the page as an opaque ErrorEvent, so the
@@ -76,6 +83,7 @@ export function broadcastAotLoad({ module, key, load, readyTimeoutMs = 60_000 })
       });
     });
     pending.set(worker, promise);
+    ready.workersSent += 1;
     worker.postMessage({ [key]: load });
   };
   PThread.__rpcs3AotSenders ??= {};
@@ -100,6 +108,17 @@ export function broadcastAotLoad({ module, key, load, readyTimeoutMs = 60_000 })
     idle.push(...PThread.unusedWorkers);
     for (const worker of idle) send(worker);
     for (const worker of Object.values(PThread.pthreads ?? {})) if (worker && typeof worker.postMessage === "function") send(worker);
+  }
+  // A dynamically created pthread can receive "run" before the module's
+  // load promise resolves. That run occupies the worker until thread exit.
+  // Queue its AOT layout ahead of run, including on small unpinned pools.
+  const originalGet = PThread.getNewWorker;
+  if (originalGet) {
+    PThread.getNewWorker = () => {
+      const worker = originalGet.call(PThread);
+      if (worker && (!PThread.__rpcs3RoleScoped || !roleName || worker.__rpcs3Role === roleName)) send(worker);
+      return worker;
+    };
   }
   const originalLoad = PThread.loadWasmModuleToWorker;
   PThread.loadWasmModuleToWorker = (worker) => {
@@ -126,7 +145,7 @@ export function broadcastAotLoad({ module, key, load, readyTimeoutMs = 60_000 })
     idleWorkers: idle.length,
     idleWorkersReady: idle.filter((worker) => status.get(worker) === "ready").length,
     workersReady: ready.workersReady,
-    workersSent: pending.size,
+    workersSent: ready.workersSent,
     errors: ready.errors,
   }));
 }

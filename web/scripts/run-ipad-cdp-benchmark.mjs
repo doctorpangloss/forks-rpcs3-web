@@ -22,7 +22,7 @@
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { emulationRate, playbackCadence, probeCanvas, sampleTouch } from "./playback-cadence.mjs";
+import { emulationRate, playbackCadence, probeCanvas, probeGuestThreads, probeWorkerClock, sampleTouch } from "./playback-cadence.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -31,6 +31,9 @@ function parseArgs(argv) {
     boot: "",
     coreUrl: "",
     prxAotIndex: "firmware-wasm-m64/index.json",
+    ppuAot: "",
+    spuAot: "",
+    ppuInlineWrites: "",
     trace: "",
     traceOut: "",
     livePad: "",
@@ -46,11 +49,19 @@ function parseArgs(argv) {
     autoDrive: "",
     listOpfs: false,
     inspect: false,
+    stop: false,
     attach: false,
     snapshotDir: "",
     touchProbeSeconds: 0,
+    threadProbeSeconds: 0,
+    clockProbe: 0,
     probeSeconds: 0,
     telemetry: "timing",
+    surface: "display",
+    frameTiming: "",
+    presentationYield: "",
+    timingOut: "",
+    spuProfileOut: "",
     captureEvery: 0,
     fromFlip: 0,
     toFlip: Infinity,
@@ -59,6 +70,7 @@ function parseArgs(argv) {
     const a = argv[i];
     if (a === "--listOpfs") { opts.listOpfs = true; continue; }
     if (a === "--inspect") { opts.inspect = true; continue; }
+    if (a === "--stop") { opts.stop = true; continue; }
     if (a === "--attach") { opts.attach = true; continue; }
     if (!a.startsWith("--")) throw new Error(`Unexpected argument ${a}`);
     const key = a.slice(2);
@@ -69,6 +81,13 @@ function parseArgs(argv) {
   if (!Number.isSafeInteger(opts.fromFlip) || opts.fromFlip < 0 || opts.toFlip <= opts.fromFlip ||
       !(opts.toFlip === Infinity || Number.isSafeInteger(opts.toFlip))) throw new Error("Invalid flip window");
   if (!["timing", "profile"].includes(opts.telemetry)) throw new Error("Expected --telemetry timing or profile");
+  if (!["display", "720p"].includes(opts.surface)) throw new Error("Expected --surface display or 720p");
+  if (!["", "timer", "message", "queue"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+  if (opts.spuProfileOut && opts.telemetry !== "timing") throw new Error("Use timing telemetry with --spuProfileOut");
+  if (!["", "1", "waits", "readback"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
+  if (opts.timingOut && !opts.attach && !opts.frameTiming && opts.telemetry !== "profile") {
+    throw new Error("Use --frameTiming 1 or --frameTiming waits to capture RSX timings");
+  }
   if (!Number.isFinite(opts.duration) || opts.duration <= 0 || !Number.isSafeInteger(opts.captureEvery) ||
       opts.captureEvery < 0 || !Number.isFinite(opts.probeSeconds) || opts.probeSeconds < 0 || opts.probeSeconds > 120) {
     throw new Error("Invalid duration, capture interval or probe length");
@@ -78,7 +97,10 @@ function parseArgs(argv) {
   if (!Number.isFinite(opts.touchProbeSeconds) || opts.touchProbeSeconds < 0 || opts.touchProbeSeconds > 30) {
     throw new Error("Touch calibration must be between 0 and 30 seconds");
   }
-  if (opts.touchProbeSeconds && opts.probeSeconds) throw new Error("Choose one probe at a time");
+  if (!Number.isSafeInteger(opts.clockProbe) || opts.clockProbe < 0 || opts.clockProbe > 5_000_000) throw new Error("Invalid clock probe length");
+  if (!Number.isFinite(opts.threadProbeSeconds) || opts.threadProbeSeconds < 0 || opts.threadProbeSeconds > 120 ||
+      (opts.threadProbeSeconds && !opts.attach)) throw new Error("Use --attach --threadProbeSeconds 1..120");
+  if ([opts.touchProbeSeconds, opts.probeSeconds, opts.clockProbe, opts.threadProbeSeconds].filter(Boolean).length > 1) throw new Error("Choose one probe at a time");
   if (opts.touchProbeSeconds && opts.livePad) throw new Error("Calibrate touch separately from pad replay");
   return opts;
 }
@@ -208,6 +230,7 @@ function inspectPlayback() {
   return {
     state: s?.state, frames: s?.frames, visible: document.visibilityState,
     runtimeDetail: s?.detail?.slice(-1024), padScheduleApplied: s?.padScheduleApplied,
+    runtimeLog: s?.runtimeLog?.slice(-16000),
     detail: document.querySelector("#detail")?.textContent?.slice(-1024),
     status: document.querySelector("#status")?.textContent?.slice(-1024),
     errors: b?.workerErrors?.slice(-3), lastEvent: b?.notificationSamples?.at(-1),
@@ -220,7 +243,7 @@ const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  for (const output of [opts.summaryOut, opts.traceOut]) {
+  for (const output of [opts.summaryOut, opts.traceOut, opts.timingOut, opts.spuProfileOut]) {
     if (output) await mkdir(path.dirname(path.resolve(output)), { recursive: true });
   }
   const target = await discoverTarget(opts.cdpUrl, opts.origin);
@@ -228,11 +251,26 @@ async function main() {
   await cdp.connect();
   await cdp.send("Runtime.enable");
   await cdp.send("Page.enable");
+  const stopPlayback = () => cdp.evalJson(`(async () => {
+    const player = window.__rpcs3Playable;
+    const before = player?.status?.().workingSet;
+    const r = await player?.stop?.();
+    if (!r) return null;
+    return { ok: r.ok, timedOut: r.timedOut, stopMs: r.stopMs, before, after: r.workingSet };
+  })()`, true, 12000).catch(error => ({ error: error.message }));
+  if (opts.stop) {
+    const result = await stopPlayback();
+    cdp.close();
+    if (opts.summaryOut) await writeFile(opts.summaryOut, JSON.stringify(result, null, 2) + "\n");
+    console.log(JSON.stringify(result));
+    if (result && !result.ok) process.exitCode = 1;
+    return;
+  }
   async function runProbe() {
-    const probe = opts.touchProbeSeconds ? sampleTouch : probeCanvas;
-    const seconds = opts.touchProbeSeconds || opts.probeSeconds;
+    const probe = opts.clockProbe ? probeWorkerClock : opts.touchProbeSeconds ? sampleTouch : opts.threadProbeSeconds ? probeGuestThreads : probeCanvas;
+    const seconds = opts.touchProbeSeconds || opts.probeSeconds || opts.threadProbeSeconds;
     try {
-      const result = await cdp.evalJson(`(${probe})(${seconds})`, true, 15000 + seconds * 1000);
+      const result = await cdp.evalJson(`(${probe})(${opts.clockProbe || seconds})`, true, 15000 + seconds * 1000);
       const summary = JSON.stringify(result, null, 2);
       if (opts.summaryOut) await writeFile(opts.summaryOut, summary + "\n");
       console.log(summary);
@@ -240,7 +278,7 @@ async function main() {
       cdp.close();
     }
   }
-  if (opts.touchProbeSeconds || (opts.probeSeconds && !opts.livePad)) return runProbe();
+  if (opts.clockProbe || opts.touchProbeSeconds || ((opts.probeSeconds || opts.threadProbeSeconds) && !opts.livePad)) return runProbe();
   if (opts.inspect) {
     if (opts.traceOut) {
       const trace = await cdp.evalJson("window.__rpcs3Playable.exportInputTrace()");
@@ -278,9 +316,12 @@ async function main() {
   if (opts.attach) {
     const params = new URL(target.url).searchParams;
     opts.telemetry = params.get("telemetry") ?? "profile";
+    opts.surface = params.get("surface") ?? "display";
+    opts.frameTiming = params.get("frameTiming") ?? "";
+    opts.presentationYield = params.get("presentationYield") ?? "";
     opts.captureEvery = params.has("capture") ? Number(params.get("captureEvery") ?? 1) : 0;
     if (!opts.fromFlip) opts.fromFlip = await cdp.evalJson("window.__rpcs3Playable.status().frames", false);
-    for (const key of ["boot", "coreUrl", "prxAotIndex", "spuDecoder", "spuInterpFallback", "strictAot", "trace"]) {
+    for (const key of ["boot", "coreUrl", "prxAotIndex", "ppuAot", "spuAot", "ppuInlineWrites", "spuDecoder", "spuInterpFallback", "strictAot", "trace"]) {
       opts[key] = params.get(key) ?? "";
     }
   }
@@ -300,7 +341,17 @@ async function main() {
     spuExecutionSlices: "1",
     benchmark: `ipad-${Date.now()}`,
     telemetry: opts.telemetry,
+    surface: opts.surface,
   });
+  if (opts.frameTiming) query.set("frameTiming", opts.frameTiming);
+  for (const key of ["ppuAot", "spuAot", "ppuInlineWrites"]) {
+    if (opts[key]) query.set(key, opts[key]);
+  }
+  if (opts.presentationYield) query.set("presentationYield", opts.presentationYield);
+  if (opts.spuProfileOut) {
+    query.set("spuProfileStartFlip", opts.fromFlip);
+    if (Number.isFinite(opts.toFlip)) query.set("spuProfileEndFlip", opts.toFlip);
+  }
   if (opts.captureEvery) {
     query.set("capture", "1");
     query.set("captureEvery", String(opts.captureEvery));
@@ -310,8 +361,30 @@ async function main() {
   }
   const playUrl = `${opts.origin}/play.html?${query}`;
   let startupReload = false;
+  let priorStop;
+  async function recoverStartup() {
+    if (opts.attach || startupReload) return false;
+    const current = (await listTargets(opts.cdpUrl)).find(t => t.id === target.id);
+    if (current?.title !== "Webpage Crashed" || current.url !== "about:blank") return false;
+    startupReload = true;
+    console.error("[ipad-cdp] Reloading crashed tab before measurement");
+    const listener = cdp.onEvent;
+    cdp.close();
+    await delay(1000);
+    cdp = new CdpClient(current.webSocketDebuggerUrl);
+    await cdp.connect();
+    await cdp.send("Page.reload", { ignoreCache: true });
+    await delay(2500);
+    await cdp.send("Runtime.enable");
+    await cdp.send("Page.enable");
+    if (listener) {
+      await cdp.send("Console.enable").catch(() => {});
+      cdp.onEvent = listener;
+    }
+    return true;
+  }
   if (!opts.attach) {
-    await cdp.evalJson(`window.__rpcs3Playable && window.__rpcs3Playable.stop ? window.__rpcs3Playable.stop() : true`, true, 8000).catch(() => null);
+    priorStop = await stopPlayback();
     await delay(1200);
     console.error(`[ipad-cdp] Navigating to ${playUrl}`);
     try {
@@ -321,21 +394,7 @@ async function main() {
       await delay(2500);
       // Safari can lose the WebContent process between two large Wasm boots.
       // Retry only the same crashed tab and only before starting a window.
-      const current = (await listTargets(opts.cdpUrl)).find(t => t.id === target.id);
-      if (current?.title === "Webpage Crashed" && current.url === "about:blank") {
-        startupReload = true;
-        console.error("[ipad-cdp] Reloading crashed tab before measurement");
-        // The inspector socket can outlive the old WebContent process but
-        // no longer route commands. Reattach before sending Page.reload.
-        cdp.close();
-        await delay(1000);
-        cdp = new CdpClient(current.webSocketDebuggerUrl);
-        await cdp.connect();
-        await cdp.send("Page.reload", { ignoreCache: true });
-        await delay(2500);
-        await cdp.send("Runtime.enable");
-        await cdp.send("Page.enable");
-      }
+      await recoverStartup();
     }
   }
 
@@ -371,7 +430,7 @@ async function main() {
       drive();
       return initial;
     })()`, false);
-    if (opts.probeSeconds) return runProbe();
+    if (opts.probeSeconds || opts.threadProbeSeconds) return runProbe();
   }
 
   async function tapKey(code, holdMs = 140) {
@@ -400,7 +459,11 @@ async function main() {
 
   while (Date.now() < deadlineMs) {
     await delay(2000);
-    if (cdp.closed) { sessionInterrupted = true; break; }
+    if (cdp.closed) {
+      if (!lastStatus && await recoverStartup()) continue;
+      sessionInterrupted = true;
+      break;
+    }
     let st;
     try {
       st = await cdp.evalJson(`(() => {
@@ -409,6 +472,7 @@ async function main() {
       })()`, false, 15_000);
     } catch (err) {
       console.error(`[ipad-cdp] status poll error: ${err.message}`);
+      if (!lastStatus && await recoverStartup()) continue;
       diagnostics.push(err.message);
       const pages = await listTargets(opts.cdpUrl).catch(() => []);
       if (cdp.closed || !pages.some(page => page.id === target.id && page.url !== "about:blank")) {
@@ -569,6 +633,8 @@ async function main() {
 
   let cadence = null;
   let emulation = null;
+  let timings;
+  let profileWindow;
   if (!cdp.closed && !sessionInterrupted) {
     try {
       ({ emulation, cadence } = await cdp.evalJson(`(() => {
@@ -578,6 +644,52 @@ async function main() {
           cadence: (${playbackCadence})(b, ${opts.fromFlip}, ${opts.toFlip}, t),
         };
       })()`, false));
+      if (opts.spuProfileOut) {
+        // Query once and transfer in chunks. Full import and SPU profiles can
+        // be larger than a single Web Inspector message on iOS.
+        const length = await cdp.evalJson(`(async () => {
+          const report = await window.__rpcs3Playable.exportSpuProfile();
+          if (!report) return 0;
+          window.__rpcs3IpadProfile = JSON.stringify(report);
+          return window.__rpcs3IpadProfile.length;
+        })()`);
+        if (!length) throw new Error("The worker has no active SPU profile");
+        let result = "";
+        try {
+          for (let pos = 0; pos < length; pos += 49152) {
+            result += await cdp.evalJson(`window.__rpcs3IpadProfile.slice(${pos}, ${pos + 49152})`, false);
+          }
+        } finally {
+          await cdp.evalJson("delete window.__rpcs3IpadProfile", false);
+        }
+        const spuDispatchProfile = JSON.parse(result);
+        const { startFlip, endFlip } = spuDispatchProfile;
+        if (!(endFlip > startFlip)) throw new Error("Empty SPU profiling window");
+        await writeFile(opts.spuProfileOut, JSON.stringify({ spuDispatchProfile }) + "\n");
+        profileWindow = { startFlip, endFlip };
+      }
+      if (opts.timingOut && emulation) {
+        const { firstFlip, lastFlip } = emulation;
+        // The worker drains RSX samples in batches. Keep the selected window
+        // fixed while the last batch is in transit, including an open-ended run.
+        for (let tries = 0; tries < 20; ++tries) {
+          const through = await cdp.evalJson("window.__rpcs3Playable.benchmark().flipTimings.at(-1)?.emuFlipId", false);
+          if (through >= lastFlip) break;
+          await delay(50);
+        }
+        // The bridge has a much smaller per-message budget than Playwright.
+        // Include the opening timestamp so the first delta is measurable.
+        timings = [];
+        for (let begin = firstFlip; begin <= lastFlip; begin += 96) {
+          const chunk = await cdp.evalJson(`window.__rpcs3Playable.benchmark().flipTimings.filter(t =>
+            t.emuFlipId >= ${begin} && t.emuFlipId <= ${Math.min(lastFlip, begin + 95)})`, false);
+          timings.push(...chunk);
+        }
+        if (timings.length !== emulation.flips + 1 || timings.some((t, i) => t.emuFlipId !== firstFlip + i)) {
+          throw new Error(`Incomplete RSX timing samples in ${firstFlip}..${lastFlip} (${timings.length} received)`);
+        }
+        await writeFile(opts.timingOut, JSON.stringify({ firstFlip, lastFlip, timings, drops: cadence?.timingDrops }) + "\n");
+      }
       if (opts.traceOut) {
         const trace = await cdp.evalJson("window.__rpcs3Playable.exportInputTrace()");
         await writeFile(opts.traceOut, JSON.stringify(trace, null, 2) + "\n");
@@ -590,23 +702,31 @@ async function main() {
   const zeroFallback = lastStatus?.ppuInstructions === 0 && lastStatus?.spuInstructions === 0 && lastStatus?.spuHot?.compiled === 0;
   const completed = !sessionInterrupted && lastStatus?.state === "running" && emulation?.flips > 0 &&
     (!opts.recordOut || recordingDone) && (opts.toFlip === Infinity || emulation.reachedEnd) &&
-    !lastStatus.workerErrorCount && (!staticOnly || zeroFallback);
+    !lastStatus.workerErrorCount && (!staticOnly || zeroFallback) && (!opts.timingOut || timings?.length === emulation.flips + 1) &&
+    (!opts.spuProfileOut || Boolean(profileWindow)) && (!opts.presentationYield || opts.presentationYield === lastStatus.presentationYield);
 
   const summary = {
     device: target.id,
     boot: opts.boot,
     coreUrl: opts.coreUrl,
+    prxAotIndex: opts.prxAotIndex,
+    ppuAot: opts.ppuAot,
+    spuAot: opts.spuAot,
     trace: opts.trace,
     diagnostics,
     failure: lastStatus?.state === "failed" ? await cdp.evalJson(`(${inspectPlayback})()`, false).catch(() => null) : null,
-    sessionInterrupted, startupReload,
+    sessionInterrupted, startupReload, priorStop,
     completed, emulation, cadence, staticOnly, zeroFallback,
+    surface: { mode: opts.surface, width: lastStatus?.surfaceWidth, height: lastStatus?.surfaceHeight },
     telemetry: opts.telemetry,
-    diagnostic: Boolean(opts.snapshotDir || opts.recordOut || opts.captureEvery || opts.livePad || opts.autoDrive || opts.telemetry === "profile"),
+    frameTiming: opts.frameTiming, profileWindow, presentationYield: lastStatus?.presentationYield,
+    diagnostic: Boolean(opts.frameTiming || opts.spuProfileOut || opts.snapshotDir || opts.recordOut || opts.captureEvery || opts.livePad || opts.autoDrive || opts.telemetry === "profile"),
     videoPath: recordingDone ? opts.recordOut : null,
     lastStatus: lastStatus ? {
       state: lastStatus.state,
       presentationMode: lastStatus.presentationMode,
+      workingSet: lastStatus.workingSet,
+      sparseVmProbe: lastStatus.sparseVmProbe,
       padScheduleApplied: lastStatus.padScheduleApplied,
       frames: lastStatus.frames,
       presented: lastStatus.presented,

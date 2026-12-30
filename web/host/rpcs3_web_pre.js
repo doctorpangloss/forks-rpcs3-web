@@ -99,8 +99,8 @@ Module["rpcs3PopulatePpuAot"] = (load) => {
         if (!pool) throw new Error("part imports __stack_pointer but the layout reserved no stack pool");
         const slot = Atomics.add(new Int32Array(wasmMemory.buffer, pool.base, 1), 0, 1);
         if (slot >= pool.slots) throw new Error(`PPU AOT stack pool exhausted (${pool.slots} slots)`);
-        const top = (pool.base + 16 + (slot + 1) * pool.bytes) & ~15;
-        env.__stack_pointer = new WebAssembly.Global({ value: "i32", mutable: true }, top);
+        const top = Math.floor((pool.base + 16 + (slot + 1) * pool.bytes) / 16) * 16;
+        env.__stack_pointer = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(top));
         continue;
       }
       if (imported.kind !== "function") throw new Error(`unsupported import kind ${imported.kind} for ${imported.name}`);
@@ -153,8 +153,8 @@ Module["rpcs3PopulateSpuAot"] = (load) => {
         if (!pool) throw new Error("part imports __stack_pointer but the layout reserved no stack pool");
         const slot = Atomics.add(new Int32Array(wasmMemory.buffer, pool.base, 1), 0, 1);
         if (slot >= pool.slots) throw new Error(`SPU AOT stack pool exhausted (${pool.slots} slots)`);
-        const top = (pool.base + 16 + (slot + 1) * pool.bytes) & ~15;
-        env.__stack_pointer = new WebAssembly.Global({ value: "i32", mutable: true }, top);
+        const top = Math.floor((pool.base + 16 + (slot + 1) * pool.bytes) / 16) * 16;
+        env.__stack_pointer = new WebAssembly.Global({ value: ptrType, mutable: true }, toPtr(top));
         continue;
       }
       if (imported.kind !== "function") throw new Error(`unsupported import kind ${imported.kind} for ${imported.name}`);
@@ -662,7 +662,10 @@ Module["rpcs3InstallHotTable"] = (ppuLoad, spuLoad) => {
   return { base, spuBase };
 };
 
-Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield = "message", bindGroupCache = true) => new Promise((resolve, reject) => {
+Module["rpcs3PrepareGpu"] = (canvas, flagAddress, capture, presentationYield, bindGroupCache = true, preferGpuCompletion = false) => new Promise((resolve, reject) => {
+  // Select the default here so older cores can ignore the preference and
+  // retain their own supported yield mode during a rolling update.
+  presentationYield ??= preferGpuCompletion ? "queue" : "message";
   const PThread = Module["PThread"];
   const worker = PThread.unusedWorkers[PThread.unusedWorkers.length - 1];
   if (!worker) { reject(new Error("no idle pthread worker to host the GPU device")); return; }
@@ -932,9 +935,9 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       const bindGroupCache = data.rpcs3PrepareGpu.bindGroupCache !== false;
       self.__rpcs3BindGroupCache = bindGroupCache;
       const presentationYield = data.rpcs3PrepareGpu.presentationYield ?? "message";
-      if (!["timer", "message"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
+      if (!["timer", "message", "queue"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
       self.__rpcs3PresentationYield = presentationYield;
-      if (presentationYield === "message") {
+      if (presentationYield !== "timer") {
         // A task boundary lets the transferred canvas publish. A resolved Promise
         // would only drain microtasks and would not release the worker event loop.
         const channel = new MessageChannel();

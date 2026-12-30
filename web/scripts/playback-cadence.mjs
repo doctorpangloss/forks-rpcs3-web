@@ -66,6 +66,106 @@ export function playbackCadence(benchmark, from = 0, to = Infinity, now = perfor
   };
 }
 
+// Diagnostic only. Sample RPCS3 thread states while the FIFO is empty or
+// has unconsumed work. A guest PC is a dispatch boundary, not a CPU timer.
+// Keep this self-contained for execution via Web Inspector.
+export async function probeGuestThreads(seconds, api = window.__rpcs3Playable) {
+  const threads = new Map();
+  const count = (map, key) => map.set(key, (map.get(key) ?? 0) + 1);
+  const top = map => Object.fromEntries([...map].sort((a, b) => b[1] - a[1]).slice(0, 10));
+  const start = performance.now();
+  const firstFlip = api.status().frames;
+  let samples = 0, empty = 0, waitingForPut = 0, costMs = 0;
+  do {
+    if (document.hidden || api.status().state !== "running") throw new Error("Foreground gameplay required");
+    const t = performance.now();
+    const { threads: snapshot } = await api.threadSnapshot();
+    costMs += performance.now() - t;
+    const fifo = snapshot?.match(/^RSX .* dma-get=(0x\w+) dma-put=(0x\w+) wait-line=(0x\w+)/m);
+    if (!fifo) throw new Error("Missing RSX state in thread snapshot");
+    const idle = fifo[1] === fifo[2];
+    if (idle) empty++;
+    if (idle && Number(fifo[3]) !== 0xffffffff) waitingForPut++;
+    for (const match of snapshot.matchAll(/^(PPU|SPU) id=(0x\w+) name=(.*?) pc=(0x\w+) .*?state=(0x\w+) current=(.*?) (?:last=|reservation=)/gm)) {
+      const [, cpu, id, name, pc, state, current] = match;
+      const tag = cpu + "/" + id;
+      if (!threads.has(tag)) threads.set(tag, {
+        cpu, id, name, seen: 0, waiting: 0, whileEmpty: 0, runnableWhileEmpty: 0,
+        runningPc: new Map(), waitingCalls: new Map(), runningCalls: new Map(),
+      });
+      const row = threads.get(tag);
+      row.seen++;
+      // CPUThread.h stop, exit, wait, pause and suspend.
+      const waiting = Boolean(Number(state) & 0x37);
+      if (waiting) row.waiting++;
+      if (idle) {
+        row.whileEmpty++;
+        if (waiting) count(row.waitingCalls, current || pc);
+        else {
+          row.runnableWhileEmpty++;
+          count(row.runningPc, pc);
+          if (current) count(row.runningCalls, current);
+        }
+      }
+    }
+    samples++;
+    // Vary the spacing to avoid phase-locking to one point in a frame.
+    await new Promise(resolve => setTimeout(resolve, 4 + samples % 7));
+  } while (performance.now() - start < seconds * 1000);
+  if (!threads.size) throw new Error("Missing CPU states in thread snapshot");
+  return {
+    diagnostic: true, firstFlip, lastFlip: api.status().frames, samples, empty, waitingForPut,
+    elapsedMs: performance.now() - start, snapshotRoundtripMs: costMs / samples,
+    threads: [...threads.values()].map(row => ({
+      ...row, runningPc: top(row.runningPc), waitingCalls: top(row.waitingCalls), runningCalls: top(row.runningCalls),
+    })).sort((a, b) => b.runnableWhileEmpty - a.runnableWhileEmpty),
+  };
+}
+
+// Measure the clock in a worker of the same origin. Resample timeOrigin
+// separately to distinguish drift in the epoch from the relative clock.
+export async function probeWorkerClock(iterations) {
+  function run() {
+    self.onmessage = ({ data: count }) => {
+      let origin = performance.timeOrigin, relative = performance.now(), absolute = origin + relative;
+      let originChanges = 0, relativeBackwards = 0, absoluteBackwards = 0;
+      let minRelative = 0, minAbsolute = 0, maxOriginDrift = 0, step = Infinity;
+      const start = relative;
+      for (let i = 0; i < count; ++i) {
+        const base = performance.timeOrigin;
+        const next = performance.now();
+        const delta = next - relative, total = base + next, gap = total - absolute;
+        if (delta > 0) step = Math.min(step, delta);
+        if (base !== origin) originChanges++;
+        if (delta < 0) relativeBackwards++;
+        if (gap < 0) absoluteBackwards++;
+        minRelative = Math.min(minRelative, delta);
+        minAbsolute = Math.min(minAbsolute, gap);
+        maxOriginDrift = Math.max(maxOriginDrift, Math.abs(base - origin));
+        relative = next;
+        absolute = total;
+      }
+      const us = n => Number((1000 * n).toFixed(3));
+      self.postMessage({ count, originChanges, relativeBackwards, absoluteBackwards,
+        minRelativeUs: us(minRelative), minAbsoluteUs: us(minAbsolute),
+        maxOriginDriftUs: us(maxOriginDrift), stepUs: us(step), elapsedMs: relative - start });
+    };
+  }
+  const url = URL.createObjectURL(new Blob([`(${run})()`], { type: "text/javascript" }));
+  let worker;
+  try {
+    worker = new Worker(url);
+    return await new Promise((resolve, reject) => {
+      worker.onmessage = e => resolve(e.data);
+      worker.onerror = e => reject(new Error(e.message));
+      worker.postMessage(iterations);
+    });
+  } finally {
+    worker?.terminate();
+    URL.revokeObjectURL(url);
+  }
+}
+
 // Calibrate a USB tap against the game viewport. Mobile Safari can return
 // portrait screen dimensions and viewport-relative screenX/Y in landscape.
 export function sampleTouch(seconds) {

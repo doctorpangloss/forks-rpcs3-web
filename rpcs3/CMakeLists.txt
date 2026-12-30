@@ -88,6 +88,13 @@ if(RPCS3_WEB)
 	set(RPCS3_STATIC_SPU_REGISTER_CPP "" CACHE FILEPATH "Optional generated static SPU block registration .cpp")
 	set(RPCS3_STATIC_PRX_LIBS "" CACHE STRING "Optional semicolon-separated statically linked firmware/game .sprx archives (.a)")
 	set(RPCS3_STATIC_OUTPUT_NAME "rpcs3-web" CACHE STRING "Output base name for rpcs3_web_runtime")
+	option(RPCS3_WEB_PAGED_MEMORY "Use sparse backing for a paged wasm64 PPU build" OFF)
+	if(RPCS3_WEB_PAGED_MEMORY)
+		if(NOT RPCS3_WEB_MEMORY64 OR RPCS3_STATIC_PRX_LIBS)
+			message(FATAL_ERROR "Paged memory requires wasm64 and PRX modules with a verifiable memory policy")
+		endif()
+		target_compile_definitions(rpcs3_web_runtime PRIVATE RPCS3_WEB_PAGED_MEMORY=1)
+	endif()
 	if(RPCS3_STATIC_PRX_LIBS)
 		foreach(_prx_lib IN LISTS RPCS3_STATIC_PRX_LIBS)
 			message(STATUS "Statically linking PRX archive: ${_prx_lib}")
@@ -182,7 +189,12 @@ if(RPCS3_WEB)
 		target_compile_options(rpcs3_web_runtime PRIVATE "-flto=thin")
 		target_link_options(rpcs3_web_runtime PRIVATE "-Wl,--lto-O3")
 	endif()
-	if(NOT RPCS3_WEB_PROFILE AND NOT RPCS3_WEB_FAST_LINK)
+	# Keep LLVM's Release optimizations on hot code. For large static titles,
+	# the final size pass can reduce the module cloned into each Web Worker.
+	option(RPCS3_WEB_SIZE_LINK "Optimize the final JSPI module for code size with Binaryen" OFF)
+	if(RPCS3_WEB_SIZE_LINK AND NOT RPCS3_WEB_PROFILE AND NOT RPCS3_WEB_FAST_LINK)
+		target_link_options(rpcs3_web_runtime PRIVATE -Os)
+	elseif(NOT RPCS3_WEB_PROFILE AND NOT RPCS3_WEB_FAST_LINK)
 		target_link_options(rpcs3_web_runtime PRIVATE
 			"-sBINARYEN_EXTRA_PASSES=--duplicate-function-elimination,--code-folding")
 	endif()
@@ -199,7 +211,20 @@ if(RPCS3_WEB)
 	else()
 		target_link_options(rpcs3_web_runtime PRIVATE "-sALLOW_MEMORY_GROWTH=0")
 	endif()
-	if(RPCS3_WEB_JSPI AND NOT RPCS3_STATIC_TITLE_LIB)
+	if(RPCS3_WEB_JSPI AND (RPCS3_STATIC_TITLE_LIB OR RPCS3_STATIC_SPU_LIB))
+		# Keep each monolithic title in its own directory. Stage the pair from
+		# this link, including after a C++ or pre-js change without a relift.
+		string(REGEX REPLACE "^rpcs3-" "" _static_title "${RPCS3_STATIC_OUTPUT_NAME}")
+		set(_static_stage "${CMAKE_SOURCE_DIR}/web/public/core/static-${_static_title}")
+		add_custom_command(TARGET rpcs3_web_runtime POST_BUILD
+			COMMAND ${CMAKE_COMMAND} -E make_directory "${_static_stage}"
+			COMMAND ${CMAKE_COMMAND} -E copy_if_different
+				"$<TARGET_FILE:rpcs3_web_runtime>"
+				"$<TARGET_FILE_DIR:rpcs3_web_runtime>/${RPCS3_STATIC_OUTPUT_NAME}.wasm"
+				"${_static_stage}/"
+			COMMENT "Staging JSPI ${RPCS3_STATIC_OUTPUT_NAME}.{mjs,wasm} into ${_static_stage}/"
+			VERBATIM)
+	elseif(RPCS3_WEB_JSPI)
 		add_custom_command(TARGET rpcs3_web_runtime POST_BUILD
 			COMMAND ${CMAKE_COMMAND} -E make_directory "${CMAKE_SOURCE_DIR}/web/public/core/jspi"
 			COMMAND ${CMAKE_COMMAND} -E copy_if_different
