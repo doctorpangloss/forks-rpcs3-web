@@ -285,6 +285,8 @@ function updateStatus(frame) {
     spuMlaaPairDispatches: frame.spuAotTable?.mlaaPairDispatches,
     spuMlaaThresholdDispatches: frame.spuAotTable?.mlaaThresholdDispatches,
     spuMlaaThresholdFallbacks: frame.spuAotTable?.mlaaThresholdFallbacks,
+    spuMlaaBlendDispatches: frame.spuAotTable?.mlaaBlendDispatches,
+    spuMlaaBlendFallbacks: frame.spuAotTable?.mlaaBlendFallbacks,
     spuMlaaMismatches: frame.spuAotTable?.mlaaMismatches,
     spuMlaaDispatches: frame.spuAotTable?.mlaaDispatches,
     gpuMlaaDispatches: frame.spuAotTable?.gpuMlaaDispatches,

@@ -7,6 +7,7 @@ import { describe, expect, it } from "vitest";
 
 import { createSpuDispatcher } from "../public/rpcs3-spu-dispatcher.mjs";
 import { loadSpuAotBundle } from "../public/rpcs3-spu-aot-table.mjs";
+import { wasmMaximumMemoryPages } from "../public/rpcs3-wasm-memory.mjs";
 
 it("identifies the manifest URL when an SPU bundle serves an HTML fallback", async () => {
   const manifestUrl = "data:text/html,<!doctype html>";
@@ -35,21 +36,24 @@ it.skipIf(!existsSync(recompiler))("publishes only compiled entries when optiona
   }
 });
 
-function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks = {}) {
+function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks = {}, memory64 = false) {
+  const envOptions = { ...process.env, RPCS3_WASM64: memory64 ? "1" : "0" };
+  const ptr = memory64 ? BigInt : Number;
   const imagePath = join(scratch, "code.ls");
   const output = join(scratch, "code.wasm");
   writeFileSync(imagePath, image);
   const buildLog = execFileSync(recompiler, ["spu-ir", imagePath, "-o", scratch, "--entry", String(entry)], {
     encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
-    env: { ...process.env, RPCS3_SPU_WASM_GUARD_LITERALS: guardLiterals ? "1" : "0" },
+    env: { ...envOptions, RPCS3_SPU_WASM_GUARD_LITERALS: guardLiterals ? "1" : "0" },
   });
   if (guardLiterals) expect(buildLog).toMatch(/guarded byte shuffles: 1\b/);
   const input = join(scratch, readdirSync(scratch).find(name => name.endsWith(".wasm.ll")));
   execFileSync(process.execPath, ["scripts/compile-ppu-ir-to-wasm.mjs", input, output, "--pic", "--export-all"], {
-    cwd: new URL("..", import.meta.url), stdio: "ignore",
+    cwd: new URL("..", import.meta.url), stdio: "pipe", env: envOptions,
   });
-  const memory = new WebAssembly.Memory({ initial: 16, maximum: 32768, shared: true });
-  const env = { memory, __memory_base: 0, __table_base: 0 };
+  const memory = new WebAssembly.Memory({ initial: ptr(16), maximum: ptr(wasmMaximumMemoryPages(memory64)),
+    shared: true, address: memory64 ? "i64" : "i32" });
+  const env = { memory, __memory_base: ptr(0), __table_base: ptr(0) };
   const module = new WebAssembly.Module(readFileSync(output));
   // A constant single transfer enters the device with the command already
   // stored in ch_mfc_cmd. Dynamic and list commands use WRCH. Observe both
@@ -58,7 +62,8 @@ function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks =
     hooks.spu_write_channel(thread, 21, view.getUint8(thread + 2112)));
   for (const imported of WebAssembly.Module.imports(module)) {
     if (imported.kind === "function") env[imported.name] = hooks[imported.name]
-      ?? (imported.name === "spu_exec_mfc_cmd" ? directMfc : undefined) ?? (() => 0);
+      ?? (imported.name === "spu_exec_mfc_cmd" ? directMfc : undefined)
+      ?? (imported.name === "spu_dispatcher" ? () => ptr(0) : () => 0);
   }
   const instance = new WebAssembly.Instance(module, { env });
   const prefix = `__spu-0x${entry.toString(16).padStart(5, "0")}-`;
@@ -71,11 +76,36 @@ function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks =
   return { bytes, view, context, localStore, run: () => {
     view.setUint32(context + 20, 0, true);
     view.setUint32(context + 24, entry, true);
-    instance.exports[name](context, localStore, 0n);
+    instance.exports[name](ptr(context), ptr(localStore), 0n);
   } };
 }
 
 describe("SPU LLVM WebAssembly AOT dispatch", () => {
+  it.skipIf(!existsSync(recompiler)).each(Number(process.versions.node.split(".")[0]) >= 24 ? [false, true] : [false])(
+    "keeps the RPCS3 FREST + FI mantissa at a blend boundary (memory64=%s)", memory64 => {
+      const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-frest-"));
+      try {
+        const entry = 0x1000;
+        const image = Buffer.alloc(0x40000);
+        image.writeUInt32BE(0x37000811, entry); // frest r17, r16
+        image.writeUInt32BE(0x7a84484d, entry + 4); // fi r77, r16, r17
+        image.writeUInt32BE(2, entry + 8);
+        const { context, view, run } = compileSpuFixture(scratch, image, entry, false, {}, memory64);
+        const lane = (reg, index) => context + (memory64 ? 64 : 48) + reg * 16 + index * 4;
+        const lengths = [1, 2, 3, 1280];
+        lengths.forEach((value, i) => view.setFloat32(lane(16, i), value, true));
+        run();
+        // Normal-number lookup values from RPCS3's SPU reciprocal table.
+        // These lengths have zero low 19 bits, so FI retains the base fraction.
+        expect(lengths.map((_, i) => view.getUint32(lane(77, i), true)))
+          .toEqual([0x3f7ff800, 0x3efff800, 0x3eaaa800, 0x3a4cc800]);
+        const slope = Math.trunc(65536 * view.getFloat32(lane(77, 1), true));
+        expect(slope).toBe(32764);
+      } finally {
+        rmSync(scratch, { recursive: true, force: true });
+      }
+    });
+
   it.skipIf(!existsSync(recompiler))("saturates SPU float-to-unsigned conversions in every lane", () => {
     const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-cfltu-"));
     try {

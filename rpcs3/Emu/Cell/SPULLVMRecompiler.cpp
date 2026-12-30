@@ -9475,7 +9475,9 @@ public:
 			register_intrinsic("spu_re", [&](llvm::CallInst* ci)
 			{
 				const auto a_f32 = value<f32[4]>(ci->getOperand(0));
-				if (m_wasm_aot) return eval(fsplat<f32[4]>(1.0f) / a_f32);
+				// FI(FREST(x)) retains the SPU estimate's mantissa. Replacing
+				// this pair with f32x4.div changes subsequent fixed-point
+				// conversions, including ordinary two-pixel antialiasing spans.
 				const auto a = bitcast<u32[4]>(a_f32);
 				const auto a_fraction = (a >> splat<u32[4]>(18)) & splat<u32[4]>(0x1F);
 				const auto a_exponent = (a & splat<u32[4]>(0x7F800000u));

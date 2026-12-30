@@ -185,6 +185,7 @@ extern void spu_web_set_escape_context(std::jmp_buf* context) noexcept;
 #include "SPUMLAAImage.h"
 #include "SPUMLAAPairs.h"
 #include "SPUMLAAThreshold.h"
+#include "SPUMLAABlend.h"
 #include <wasm_simd128.h>
 #endif
 atomic_t<u64> g_spu_web_instruction_count{0};
@@ -195,19 +196,24 @@ bool rpcs3_web_gpu_mlaa_active();
 enum class spu_web_mlaa_mode : u32
 {
 	disabled, verify, hle, hle_edges, hle_runs, hle_compact, verify_compact, verify_transpose, hle_transpose, hle_without_transpose,
-	verify_pairs, hle_pairs, verify_threshold, hle_threshold
+	verify_pairs, hle_pairs, verify_threshold, hle_threshold, verify_blend, hle_blend
 };
 static atomic_t<spu_web_mlaa_mode> g_spu_web_mlaa_mode{spu_web_mlaa_mode::disabled};
+static bool spu_web_mlaa_use_threshold(spu_web_mlaa_mode mode)
+{
+	return mode == spu_web_mlaa_mode::hle_threshold || mode == spu_web_mlaa_mode::verify_blend ||
+		mode == spu_web_mlaa_mode::hle_blend;
+}
 static bool spu_web_mlaa_use_pairs(spu_web_mlaa_mode mode)
 {
 	return mode == spu_web_mlaa_mode::hle_pairs || mode == spu_web_mlaa_mode::verify_threshold ||
-		mode == spu_web_mlaa_mode::hle_threshold;
+		spu_web_mlaa_use_threshold(mode);
 }
 static spu_web_mlaa_mode spu_web_mlaa_base_mode(spu_web_mlaa_mode mode)
 {
 	return spu_web_mlaa_use_pairs(mode) ? spu_web_mlaa_mode::hle : mode;
 }
-enum class spu_web_mlaa_stage : u32 { edges, runs, compact, transpose, pairs, threshold, count };
+enum class spu_web_mlaa_stage : u32 { edges, runs, compact, transpose, pairs, threshold, blend, count };
 static atomic_t<u32> g_spu_web_mlaa_pair_fallbacks{0};
 static std::array<atomic_t<u32>, static_cast<u32>(spu_web_mlaa_stage::count)> g_spu_web_mlaa_verified{};
 static atomic_t<u32> g_spu_web_mlaa_mismatches{0};
@@ -217,6 +223,8 @@ struct alignas(64) spu_web_mlaa_dispatch_count
 	std::atomic<u32> pairs{0};
 	std::atomic<u32> threshold{0};
 	std::atomic<u32> threshold_fallbacks{0};
+	std::atomic<u32> blend{0};
+	std::atomic<u32> blend_fallbacks{0};
 };
 static std::array<spu_web_mlaa_dispatch_count, 8> g_spu_web_mlaa_dispatches{};
 static void spu_web_refresh_dispatch_boundaries();
@@ -242,9 +250,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_mlaa_mode(u32 mode)
 		slot.pairs.store(0, std::memory_order_relaxed);
 		slot.threshold.store(0, std::memory_order_relaxed);
 		slot.threshold_fallbacks.store(0, std::memory_order_relaxed);
+		slot.blend.store(0, std::memory_order_relaxed);
+		slot.blend_fallbacks.store(0, std::memory_order_relaxed);
 	}
 	g_spu_web_mlaa_pair_fallbacks = 0;
-	g_spu_web_mlaa_mode = mode <= static_cast<u32>(spu_web_mlaa_mode::hle_threshold)
+	g_spu_web_mlaa_mode = mode <= static_cast<u32>(spu_web_mlaa_mode::hle_blend)
 		? static_cast<spu_web_mlaa_mode>(mode) : spu_web_mlaa_mode::disabled;
 	spu_web_refresh_dispatch_boundaries();
 }
@@ -268,6 +278,13 @@ extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_threshold_calls(u32 fallb
 	u32 total = 0;
 	for (const auto& slot : g_spu_web_mlaa_dispatches)
 		total += (fallbacks ? slot.threshold_fallbacks : slot.threshold).load(std::memory_order_relaxed);
+	return total;
+}
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_blend_calls(u32 fallbacks)
+{
+	u32 total = 0;
+	for (const auto& slot : g_spu_web_mlaa_dispatches)
+		total += (fallbacks ? slot.blend_fallbacks : slot.blend).load(std::memory_order_relaxed);
 	return total;
 }
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_pair_dispatches()
@@ -802,6 +819,12 @@ static bool spu_web_mlaa_transpose_step(spu_thread& spu, bool verify)
 static constexpr u32 spu_mlaa_pairs_entry = 0x8610;
 static constexpr u32 spu_mlaa_pairs_return = 0x4f00;
 
+static atomic_t<u32> g_spu_web_frest_fi_abi{0};
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_frest_fi_abi(u32 version)
+{
+	g_spu_web_frest_fi_abi = version;
+}
+
 static bool spu_web_mlaa_pairs_step(spu_thread& spu, bool verify)
 {
 	struct pending_verification
@@ -841,7 +864,8 @@ static bool spu_web_mlaa_pairs_step(spu_thread& spu, bool verify)
 	const auto arg = [&](u32 i) { return spu.gpr[i]._u32[3]; };
 	const spu_mlaa::pair_input input{{arg(3), arg(4), arg(5), arg(6)}, arg(7), arg(8), arg(9), arg(10), arg(11), spu.gpr[11]._u32[2]};
 	pending.id = 0;
-	if (!spu_mlaa::pair_edges(spu._ptr<u8>(0), input, pending.pairs))
+	const u32 abi = g_spu_web_frest_fi_abi.load();
+	if (abi > 1 || !spu_mlaa::pair_edges(spu._ptr<u8>(0), input, pending.pairs, abi ? spu_frest_fraction_lut : nullptr))
 	{
 		g_spu_web_mlaa_pair_fallbacks++;
 		return false;
@@ -948,6 +972,98 @@ static bool spu_web_mlaa_threshold_step(spu_thread& spu, bool verify)
 	return true;
 }
 
+static constexpr u32 spu_mlaa_blend_entry = 0x6a00;
+static constexpr u32 spu_mlaa_blend_return = 0x4708;
+struct spu_web_call_snapshot
+{
+	std::array<u8, SPU_LS_SIZE> ls;
+	std::array<v128, 128> gpr;
+};
+static bool spu_web_needs_mismatch_snapshot();
+static void spu_web_save_mismatch(const spu_thread& spu, u32 pc, const spu_web_call_snapshot& before);
+static bool spu_web_mlaa_blend_step(spu_thread& spu, bool verify)
+{
+	struct verification
+	{
+		u32 id = 0, sp;
+		spu_mlaa::primary_rows rows;
+		std::array<u8, spu_mlaa::blend_row_bytes> a, b;
+		std::array<u32, 4> r3, r4;
+		std::unique_ptr<spu_web_call_snapshot> before;
+	};
+	static thread_local std::unique_ptr<verification> pending;
+	const auto arg = [&](u32 i) { return spu.gpr[i]._u32[3]; };
+	if (verify && pending && pending->id == spu.id && spu.pc == spu_mlaa_blend_return && pending->sp == arg(1))
+	{
+		pending->id = 0;
+		if (!std::memcmp(pending->a.data(), spu._ptr<u8>(pending->rows.a), pending->a.size()) &&
+			!std::memcmp(pending->b.data(), spu._ptr<u8>(pending->rows.b), pending->b.size()) &&
+			!std::memcmp(pending->r3.data(), &spu.gpr[3], sizeof(pending->r3)) &&
+			!std::memcmp(pending->r4.data(), &spu.gpr[4], sizeof(pending->r4)))
+			spu_web_note_mlaa_verified(spu_web_mlaa_stage::blend);
+		else
+		{
+			if (g_spu_web_mlaa_mismatches++ < 4)
+				std::fprintf(stderr, "RPCS3 Web MLAA primary blend mismatch at rows 0x%x and 0x%x, r3=%d r4=%d\n",
+					pending->rows.a, pending->rows.b, std::memcmp(pending->r3.data(), &spu.gpr[3], sizeof(pending->r3)),
+					std::memcmp(pending->r4.data(), &spu.gpr[4], sizeof(pending->r4)));
+			if (pending->before && spu_web_needs_mismatch_snapshot())
+				spu_web_save_mismatch(spu, spu_mlaa_blend_entry, *pending->before);
+		}
+		return false;
+	}
+	if (spu.pc != spu_mlaa_blend_entry || +spu._ref<be_t<u32>>(spu_mlaa_blend_entry) != 0x4120003a)
+		return false;
+	static constexpr std::array<u8, 20> image{
+		0x3b, 0x3e, 0x60, 0xf2, 0xbd, 0x24, 0x2e, 0x5c, 0x5d, 0x13,
+		0xca, 0x3b, 0x8a, 0x25, 0xf2, 0x73, 0xd4, 0x1e, 0xf6, 0xa0,
+	};
+	auto& stats = g_spu_web_mlaa_dispatches[spu.index % g_spu_web_mlaa_dispatches.size()];
+	const u32 count = arg(4);
+	auto* ls = spu._ptr<u8>(0);
+	spu_mlaa::primary_rows rows;
+	if (g_spu_web_frest_fi_abi.load() != 1 || spu.interrupts_enabled || arg(0) != spu_mlaa_blend_return ||
+		!spu_web_mlaa_matches_code<spu_mlaa_blend_entry, 0x6cb4, 0x45c0, 0x470c, 0xb4c0, 0x190>(spu, image) ||
+		!spu_mlaa::primary_inputs(ls, arg(3), count, arg(5), rows))
+	{
+		stats.blend_fallbacks.fetch_add(1, std::memory_order_relaxed);
+		return false;
+	}
+	if (verify)
+	{
+		if (!pending) pending = std::make_unique<verification>();
+		if (pending->id) g_spu_web_mlaa_mismatches++;
+		pending->id = spu.id;
+		pending->sp = arg(1);
+		pending->rows = rows;
+		if (spu_web_needs_mismatch_snapshot())
+		{
+			if (!pending->before) pending->before = std::make_unique<spu_web_call_snapshot>();
+			std::memcpy(pending->before->ls.data(), ls, SPU_LS_SIZE);
+			pending->before->gpr = spu.gpr;
+		}
+		std::memcpy(pending->a.data(), ls + rows.a, pending->a.size());
+		std::memcpy(pending->b.data(), ls + rows.b, pending->b.size());
+		for (u32 i = 0; i < 4; ++i)
+		{
+			pending->r3[i] = spu.gpr[3]._u32[i] - count * 32;
+			pending->r4[i] = spu.gpr[4]._u32[i] - count;
+		}
+		spu_mlaa::blend_primary(ls, count, rows, pending->a.data(), pending->b.data(), spu_frest_fraction_lut);
+		return false;
+	}
+	spu_mlaa::blend_primary(ls, count, rows, ls + rows.a, ls + rows.b, spu_frest_fraction_lut);
+	for (u32 i = 0; i < 4; ++i)
+	{
+		spu.gpr[3]._u32[i] -= count * 32;
+		spu.gpr[4]._u32[i] -= count;
+	}
+	spu.pc = spu_mlaa_blend_return;
+	spu_web_note_mlaa_dispatch(spu);
+	stats.blend.fetch_add(1, std::memory_order_relaxed);
+	return true;
+}
+
 static void spu_web_mlaa_aot_edges(spu_thread* spu, u8*, u64)
 {
 	const auto mode = spu_web_mlaa_base_mode(g_spu_web_mlaa_mode.load());
@@ -1000,7 +1116,13 @@ static void spu_web_mlaa_aot_pairs(spu_thread* spu, u8*, u64)
 
 static void spu_web_mlaa_aot_threshold(spu_thread* spu, u8*, u64)
 {
-	if (g_spu_web_mlaa_mode.load() != spu_web_mlaa_mode::hle_threshold || !spu_web_mlaa_threshold_step(*spu, false))
+	if (!spu_web_mlaa_use_threshold(g_spu_web_mlaa_mode.load()) || !spu_web_mlaa_threshold_step(*spu, false))
+		spu->block_failure++;
+}
+
+static void spu_web_mlaa_aot_blend(spu_thread* spu, u8*, u64)
+{
+	if (g_spu_web_mlaa_mode.load() != spu_web_mlaa_mode::hle_blend || !spu_web_mlaa_blend_step(*spu, false))
 		spu->block_failure++;
 }
 
@@ -1015,6 +1137,7 @@ extern "C" void spu_web_register_mlaa_aot_hooks()
 		spu_mlaa_transpose_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_transpose)),
 		spu_mlaa_pairs_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_pairs)),
 		spu_mlaa_threshold_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_threshold)),
+		spu_mlaa_blend_entry, static_cast<u32>(reinterpret_cast<uptr>(&spu_web_mlaa_aot_blend)),
 	};
 	spu_web_aot_register_front(pairs, std::size(pairs) / 2);
 }
@@ -1047,8 +1170,12 @@ static void spu_web_refresh_dispatch_boundaries()
 	const bool combined_hle = mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_without_transpose;
 	if (spu_web_mlaa_use_pairs(selection))
 		mark(spu_mlaa_pairs_entry);
-	if (selection == spu_web_mlaa_mode::hle_threshold || selection == spu_web_mlaa_mode::verify_threshold)
+	if (spu_web_mlaa_use_threshold(selection) || selection == spu_web_mlaa_mode::verify_threshold)
 		mark(spu_mlaa_threshold_entry);
+	if (selection == spu_web_mlaa_mode::hle_blend || selection == spu_web_mlaa_mode::verify_blend)
+		mark(spu_mlaa_blend_entry);
+	if (selection == spu_web_mlaa_mode::verify_blend)
+		mark(spu_mlaa_blend_return);
 	if (selection == spu_web_mlaa_mode::verify_threshold)
 		for (const u32 pc : spu_mlaa_threshold_returns) mark(pc);
 	if (mode == spu_web_mlaa_mode::verify_pairs)
@@ -1529,6 +1656,28 @@ struct spu_web_dma_capture
 	u32 entry_sp;
 };
 static spu_web_dma_capture g_spu_web_dma_capture{};
+
+static bool spu_web_needs_mismatch_snapshot()
+{
+	return g_spu_web_capture_mode.load() == spu_web_capture_mode::fault && g_spu_web_capture_dma_state.load() == 0;
+}
+
+static void spu_web_save_mismatch(const spu_thread& spu, u32 pc, const spu_web_call_snapshot& before)
+{
+	if (!g_spu_web_capture_dma_state.compare_and_swap_test(0, 1))
+		return;
+	auto& capture = g_spu_web_dma_capture;
+	capture.lsa = capture.ea = 0;
+	capture.size = 2 * SPU_LS_SIZE;
+	capture.watched_pc = pc;
+	capture.thread_id = spu.id;
+	capture.has_gprs = true;
+	std::memcpy(capture.bytes.data(), before.ls.data(), SPU_LS_SIZE);
+	std::memcpy(capture.bytes.data() + SPU_LS_SIZE, spu._ptr<u8>(0), SPU_LS_SIZE);
+	capture.gprs[0] = before.gpr;
+	capture.gprs[1] = spu.gpr;
+	g_spu_web_capture_dma_state.release(2);
+}
 
 static bool spu_web_capture_local_store(const spu_thread& spu, u32 pc, u32 size, std::optional<u32> fault_ea = {})
 {
@@ -5181,7 +5330,14 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 			if (mlaa_selection == spu_web_mlaa_mode::verify_threshold &&
 				(pc == spu_mlaa_threshold_entry || std::ranges::find(spu_mlaa_threshold_returns, pc) != spu_mlaa_threshold_returns.end()))
 				spu_web_mlaa_threshold_step(spu, true);
-			if (pc == spu_mlaa_threshold_entry && mlaa_selection == spu_web_mlaa_mode::hle_threshold && spu_web_mlaa_threshold_step(spu, false))
+			if (mlaa_selection == spu_web_mlaa_mode::verify_blend && (pc == spu_mlaa_blend_entry || pc == spu_mlaa_blend_return))
+				spu_web_mlaa_blend_step(spu, true);
+			if (pc == spu_mlaa_blend_entry && mlaa_selection == spu_web_mlaa_mode::hle_blend && spu_web_mlaa_blend_step(spu, false))
+			{
+				check_watched_instruction("native MLAA primary blend", pc);
+				continue;
+			}
+			if (pc == spu_mlaa_threshold_entry && spu_web_mlaa_use_threshold(mlaa_selection) && spu_web_mlaa_threshold_step(spu, false))
 			{
 				check_watched_instruction("native MLAA threshold", pc);
 				continue;
@@ -5340,7 +5496,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 #ifdef RPCS3_WEB_JSPI
 						const bool mlaa_needs_wgsl_breakout =
 #ifdef RPCS3_STATIC_SPU_LINK
-							(mlaa_selection == spu_web_mlaa_mode::verify_threshold ||
+							(mlaa_selection == spu_web_mlaa_mode::verify_threshold || mlaa_selection == spu_web_mlaa_mode::verify_blend ||
 								mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact ||
 								mlaa_mode == spu_web_mlaa_mode::verify_transpose || mlaa_mode == spu_web_mlaa_mode::verify_pairs);
 #else

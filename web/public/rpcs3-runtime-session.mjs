@@ -10,6 +10,8 @@ export const spuMlaaModes = new Map([
   ["hle-pairs", 11],
   ["verify-threshold", 12],
   ["hle-threshold", 13],
+  ["verify-blend", 14],
+  ["hle-blend", 15],
 ]);
 
 export function mlaaVerificationError(requested, stats) {
@@ -21,14 +23,21 @@ export function mlaaVerificationError(requested, stats) {
   if (!spuMlaaModes.has(requested) || requested !== stats?.mlaaMode) {
     return `Requested SPU MLAA mode ${requested}, got ${stats?.mlaaMode ?? "no telemetry"}`;
   }
-  if (["hle-pairs", "verify-threshold", "hle-threshold"].includes(requested) && !(stats.mlaaPairDispatches > 0)) {
+  const blend = requested === "verify-blend" || requested === "hle-blend";
+  if ((blend || ["hle-pairs", "verify-threshold", "hle-threshold"].includes(requested)) && !(stats.mlaaPairDispatches > 0)) {
     return `No SPU MLAA pair replacements executed in ${requested} mode`;
   }
-  if (requested === "hle-threshold" && !(stats.mlaaThresholdDispatches > 0)) {
-    return "No SPU MLAA threshold replacements executed in hle-threshold mode";
+  if ((blend || requested === "hle-threshold") && !(stats.mlaaThresholdDispatches > 0)) {
+    return `No SPU MLAA threshold replacements executed in ${requested} mode`;
   }
   if (requested === "verify-threshold" && stats.mlaaThresholdDispatches) {
     return "A verification run replaced the guest threshold operation";
+  }
+  if (requested === "hle-blend" && !(stats.mlaaBlendDispatches > 0)) {
+    return "No SPU MLAA primary blend replacements executed in hle-blend mode";
+  }
+  if (requested === "verify-blend" && stats.mlaaBlendDispatches) {
+    return "A verification run replaced the guest primary blend operation";
   }
   if (requested.startsWith("verify")) {
     const stage = requested.split("-")[1];

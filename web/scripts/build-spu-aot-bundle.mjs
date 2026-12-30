@@ -13,6 +13,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { availableParallelism } from "node:os";
 import { spuProgramCatalog } from "./spu-program-catalog.mjs";
 import { selectSpuRegions, emitSpuRegion } from "./spu-regions.mjs";
+import { frestFiAbi } from "./spu-float-abi.mjs";
 
 const [inputArg, outputArg, ...options] = process.argv.slice(2);
 if (!inputArg || !outputArg) {
@@ -68,9 +69,12 @@ for (const source of sources) sourceHash.update(source).update("\0").update(read
 const sourceSha256 = sourceHash.digest("hex");
 const shardByImage = options.includes("--shard-by-image");
 const programCatalogPath = pathOption("program-catalog");
+const programs = programCatalogPath && JSON.parse(readFileSync(programCatalogPath, "utf8"));
+const reciprocalAbi = frestFiAbi(sources, programs, baseManifest);
+console.error(`[spu-aot] FREST+FI ABI ${reciprocalAbi} for ${sources.length} inputs, ${programs?.length ?? 0} catalog entries`);
 if (shardByImage) {
   if (!programCatalogPath) throw new Error("--shard-by-image requires --program-catalog");
-  const images = new Map(JSON.parse(readFileSync(programCatalogPath, "utf8"))
+  const images = new Map(programs
     .filter(program => typeof program.source === "string" && program.source.length)
     .map(program => [program.symbol + ".wasm.ll", program.source]));
   if (!sources.some(source => images.has(source))) throw new Error("SPU program catalog has no matching image provenance");
@@ -93,7 +97,7 @@ if (edgeProfilePath) {
   const cachePath = pathOption("spu-cache");
   if (!programCatalogPath && !cachePath) throw new Error("--edge-profile requires --program-catalog or --spu-cache");
   const catalog = programCatalogPath
-    ? new Map(JSON.parse(readFileSync(programCatalogPath, "utf8")).map(program => [program.symbol, program]))
+    ? new Map(programs.map(program => [program.symbol, program]))
     : spuProgramCatalog(readFileSync(cachePath));
   const observedSymbols = new Set();
   for (const { from, to } of profile.edges) {
@@ -232,7 +236,9 @@ if (staticLib) {
     lines.push(`  spu_web_aot_register(k_pairs, ${slice.length}u);`);
     lines.push("}");
   }
+  if (reciprocalAbi) lines.push("void rpcs3_web_set_spu_frest_fi_abi(uint32_t);");
   lines.push("uint32_t rpcs3_web_register_static_spu_blocks() {");
+  if (reciprocalAbi) lines.push(`  rpcs3_web_set_spu_frest_fi_abi(${reciprocalAbi}u);`);
   lines.push(`  constexpr uint32_t k_count = ${entries.length}u;`);
   for (let c = 0; c < numChunks; ++c) {
     lines.push(`  rpcs3_register_spu_chunk_${c}();`);
@@ -259,6 +265,7 @@ if (staticLib) {
     version: 2,
     kind: "spu",
     mode: "static-lib",
+    frestFiAbi: reciprocalAbi,
     archive: "libspu_static.a",
     registerCpp: "spu_static_register.cpp",
     programs: entries.length,
@@ -325,6 +332,7 @@ for (let start = 0, index = 0; start < sources.length; start += perPart, index +
 
 const manifest = { version: 1, kind: "spu", ...(unarySwizzles ? { unarySwizzles: 1 } : {}), ...(regionProfileSha256 ? { regionProfileSha256 } : {}), ...(directExits ? { dispatchMarkerAbi: 1 } : {}), ...(chain ? { chainAbi: regionHandoff ? 5 : profileEdges ? 2 : 1 } : {}), ...(regions ? { regionLowering: 1 } : {}), ...(shardByImage ? { shardOrder: "image" } : {}), generatedAt: new Date().toISOString(), source: basename(inputDirectory), sourceSha256, parts };
 const overlays = [...(overlayCatalog ? JSON.parse(readFileSync(overlayCatalog, "utf8")) : []), ...(baseManifest?.overlays ?? [])];
+manifest.frestFiAbi = reciprocalAbi;
 if (overlays.length) manifest.overlays = overlays;
 if (baseManifest) {
   for (const key of ["dispatchMarkerAbi", "chainAbi"]) {

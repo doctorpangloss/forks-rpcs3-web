@@ -1,4 +1,5 @@
 #pragma once
+#include "SPUMLAAReciprocal.h"
 
 #include <array>
 #include <bit>
@@ -38,10 +39,10 @@ namespace spu_mlaa
 		p[1] = static_cast<byte>(v);
 	}
 
-	// The SDK loads the Newton bias from LS, so the Wasm lifter lowers
-	// FREST/FI to 1/d and keeps both separately rounded f32 multiply-adds.
-	// FM with a zero multiplier masks the sign and any non-finite operand.
-	inline float intersection(int outside_a, int inside_a, int inside_b, int outside_b, int steps)
+	// The SDK loads the Newton bias from LS. Preserve both separately
+	// rounded operations and use the reciprocal of the installed AOT ABI.
+	inline float intersection(int outside_a, int inside_a, int inside_b, int outside_b, int steps,
+		const unsigned* fractions)
 	{
 		const int a = outside_a - inside_a;
 		const int b = inside_b - outside_b;
@@ -49,8 +50,11 @@ namespace spu_mlaa
 		const int numerator = (outside_a - outside_b) * steps + b - a;
 		if (numerator == 0)
 			return 0.f;
+		// Parallel edges have no intersection in the accepted [0,1) interval.
+		if (denominator == 0)
+			return 1.f;
 		const float d = static_cast<float>(denominator);
-		const float estimate = 1.f / d;
+		const float estimate = fractions ? reciprocal_estimate(d, fractions) : 1.f / d;
 		const float correction = 0x1.000002p0f - d * estimate;
 		return (correction * estimate + estimate) * static_cast<float>(numerator);
 	}
@@ -58,7 +62,7 @@ namespace spu_mlaa
 	// No writes to guest state until the caller accepts the complete strip.
 	// Unrecognised layouts, interrupted runs and out-of-range candidates go
 	// back to offline SPU code with the original registers and LS intact.
-	inline bool pair_edges(const byte* ls, const pair_input& in, pair_output& out)
+	inline bool pair_edges(const byte* ls, const pair_input& in, pair_output& out, const unsigned* fractions = nullptr)
 	{
 		const word lane = in.lane_and_steps >> 24;
 		const word steps = in.lane_and_steps & 0xffffff;
@@ -130,7 +134,7 @@ namespace spu_mlaa
 				if (!(crossing & crossing_mask) || (!(k & 1) && weight[k] != 0.f))
 					return;
 				const int length = 1 + static_cast<int>((k & 1) ? distance : target - distance);
-				const float t = intersection(outer & 0x3fff, inner & 0x3fff, neighbour & 0x3fff, other & 0x3fff, length);
+				const float t = intersection(outer & 0x3fff, inner & 0x3fff, neighbour & 0x3fff, other & 0x3fff, length, fractions);
 				if (std::bit_cast<word>(t) < 0x3f800000u)
 				{
 					position[k] = x;

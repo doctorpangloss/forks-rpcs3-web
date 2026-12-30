@@ -1340,8 +1340,12 @@ int main(int argc, char** argv)
 			sha1_update(&ctx, reinterpret_cast<const u8*>(program.data.data()), program.data.size() * sizeof(u32));
 			sha1_finish(&ctx, digest);
 			if (program_catalog.size() != 1) program_catalog += ',';
-			fmt::append(program_catalog, "{\"symbol\":\"__spu-0x%05x-%s\",\"pc\":%u,\"instructions\":%u}",
-				program.entry_point, fmt::base57(digest), program.entry_point, ::size32(program.data));
+			// The guest identity alone cannot distinguish a cached lift that
+			// used IEEE division for FREST+FI from the native RPCS3 estimate.
+			fmt::append(program_catalog, "{\"symbol\":\"__spu-0x%05x-%s\",\"pc\":%u,\"instructions\":%u,\"frestFiAbi\":%u}",
+				program.entry_point, fmt::base57(digest), program.entry_point, ::size32(program.data),
+				g_cfg.core.spu_xfloat_accuracy == xfloat_accuracy::approximate ? 1u :
+				g_cfg.core.spu_xfloat_accuracy == xfloat_accuracy::relaxed ? 0u : 0xffffffffu);
 		};
 		u32 overlay_extent = 0;
 		if (spu_entries.empty())

@@ -19,14 +19,20 @@ if (localWords || captureRegisters) {
   }
   const store = localWords && await readFile(imagePath);
   const gprs = captureRegisters && await readFile(`${imagePath}.gpr`);
-  if ((store && store.length !== lsSize) || (gprs && gprs.length !== 0x800)) {
-    throw new Error("Expected a single SPU local-store or register snapshot");
+  if ((store && ![lsSize, lsSize * 2].includes(store.length)) ||
+      (gprs && ![0x800, 0x1000].includes(gprs.length)) ||
+      (gprs && store && store.length / lsSize !== gprs.length / 0x800)) {
+    throw new Error("Expected matching single or paired SPU local-store and register snapshots");
   }
   const hex = word => `0x${word.toString(16).padStart(8, "0")}`;
-  if (store) console.log(JSON.stringify({ address: hex(address), words: Array.from({ length: count }, (_, index) =>
-    hex(store.readUInt32BE(address + index * 4))) }));
-  if (gprs) console.log(JSON.stringify({ preferredLanes: Object.fromEntries(registers.map(register =>
-    [`r${register}`, hex(gprs.readUInt32LE(register * 16 + 12))])) }));
+  const snapshots = store ? store.length / lsSize : gprs.length / 0x800;
+  for (let i = 0; i < snapshots; ++i) {
+    const stage = snapshots === 2 ? (i ? "return" : "entry") : undefined;
+    if (store) console.log(JSON.stringify({ stage, address: hex(address), words: Array.from({ length: count }, (_, index) =>
+      hex(store.readUInt32BE(i * lsSize + address + index * 4))) }));
+    if (gprs) console.log(JSON.stringify({ stage, preferredLanes: Object.fromEntries(registers.map(register =>
+      [`r${register}`, hex(gprs.readUInt32LE(i * 0x800 + register * 16 + 12))])) }));
+  }
   process.exit(0);
 }
 if (options.length === 1 && ["--pair-effects", "--pairing-abi", "--threshold-abi", "--blend-abi"].includes(options[0])) {

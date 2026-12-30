@@ -48,6 +48,18 @@ it("distinguishes verified guest threshold calls from replacements", () => {
   expect(mlaaVerificationError("hle-threshold", { ...hle, mlaaPairDispatches: 0 })).toMatch(/pair replacements/);
 });
 
+it("requires the expected active providers and a real primary blend comparison", () => {
+  const guest = { mlaaMode: "verify-blend", mlaaVerifiedByStage: { blend: 100 },
+    mlaaPairDispatches: 15, mlaaThresholdDispatches: 4, mlaaBlendDispatches: 0, mlaaMismatches: 0 };
+  expect(mlaaVerificationError("verify-blend", guest)).toBeUndefined();
+  expect(mlaaVerificationError("verify-blend", { ...guest, mlaaBlendDispatches: 1 })).toMatch(/replaced/);
+  expect(mlaaVerificationError("verify-blend", { ...guest, mlaaVerifiedByStage: { threshold: 8 } })).toMatch(/No SPU/);
+  const hle = { ...guest, mlaaMode: "hle-blend", mlaaBlendDispatches: 5 };
+  expect(mlaaVerificationError("hle-blend", hle)).toBeUndefined();
+  expect(mlaaVerificationError("hle-blend", { ...hle, mlaaThresholdDispatches: 0 })).toMatch(/threshold replacements/);
+  expect(mlaaVerificationError("hle-blend", { ...hle, mlaaBlendDispatches: 0 })).toMatch(/blend replacements/);
+});
+
 it("finds a stable presentation period despite alternating early and late frames", () => {
   for (const hz of [60, 120]) {
     const tick = createDisplayPacer();

@@ -26,6 +26,7 @@ it("measures framebuffer skips within the window and distinguishes missing or re
     spuMlaaDispatches: null, gpuMlaaDispatches: null, gpuMlaaSkippedUploads: 2, gpuMlaaSkippedReadbacks: 0,
     spuMlaaPairDispatches: null, spuMlaaPairFallbacks: null,
     spuMlaaThresholdDispatches: 200, spuMlaaThresholdFallbacks: 0,
+    spuMlaaBlendDispatches: null, spuMlaaBlendFallbacks: null,
   });
   expect(mlaaWindow(frame(30, 30), frame(0, 1)).gpuMlaaSkippedUploads).toBeNull();
 });

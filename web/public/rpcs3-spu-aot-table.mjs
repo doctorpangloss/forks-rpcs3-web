@@ -316,6 +316,9 @@ export async function loadSpuAotBundle({
   }
   const wgslChains = chainEnabled ? parts.filter(({ wgslChainIndex }) => wgslChainIndex).length : 0;
   if (wgslChains) log(`SPU AOT bundle: installed ${wgslChains} WGSL chain runners`);
+  // Bundles published before the marker always used host division.
+  const reciprocalAbi = manifest.frestFiAbi === undefined ? 0 : manifest.frestFiAbi;
+  module._rpcs3_web_set_spu_frest_fi_abi?.(reciprocalAbi === 0 || reciprocalAbi === 1 ? reciprocalAbi : 0xffffffff);
   registerWords("rpcs3_web_spu_aot_register_many", pairs, pairs.length / 2);
   if (!range) {
     for (const { signature, extent, entries } of manifest.overlays ?? []) {

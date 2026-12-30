@@ -988,6 +988,8 @@ async function main() {
       spuMlaaPairDispatches: lastFrameResult.spuAotTable?.mlaaPairDispatches,
       spuMlaaThresholdDispatches: lastFrameResult.spuAotTable?.mlaaThresholdDispatches,
       spuMlaaThresholdFallbacks: lastFrameResult.spuAotTable?.mlaaThresholdFallbacks,
+      spuMlaaBlendDispatches: lastFrameResult.spuAotTable?.mlaaBlendDispatches,
+      spuMlaaBlendFallbacks: lastFrameResult.spuAotTable?.mlaaBlendFallbacks,
       spuMlaaMismatches: lastFrameResult.spuAotTable?.mlaaMismatches,
       spuMlaaDispatches: lastFrameResult.spuAotTable?.mlaaDispatches,
       gpuMlaaDispatches: lastFrameResult.spuAotTable?.gpuMlaaDispatches,

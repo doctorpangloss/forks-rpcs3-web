@@ -59,7 +59,7 @@ const spuEdgeProfile = option("spu-edge-profile");
 const spuRegionSymbol = option("spu-region-symbol");
 const keepSpuLinkInputs = args.includes("--keep-spu-link-inputs");
 const shardSpuByImage = args.includes("--spu-shard-by-image");
-const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs || shardSpuByImage);
+const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs || shardSpuByImage || spuChain || spuStaticLib);
 const packWgslRegisters = args.includes("--pack-spu-wgsl-registers");
 if (!firmwareArg || !discArg || !outputArg) {
   throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--adopt-existing-ppu] [--spu-lift-cache=DIR] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--spu-shard-by-image] [--keep-spu-link-inputs]");
@@ -794,7 +794,7 @@ function buildTitle(scratch) {
       ...(spuStaticLib ? ["--static-lib"] : []),
       ...(memory64 ? ["--memory64"] : []),
       ...(profileSpuEdges ? ["--profile-edges"] : []),
-      ...(spuEdgeProfile || shardSpuByImage ? [`--program-catalog=${programCatalog}`] : []),
+      ...(collectSpuPrograms ? [`--program-catalog=${programCatalog}`] : []),
       ...(spuEdgeProfile ? [`--edge-profile=${resolve(spuEdgeProfile)}`] : []),
       ...(shardSpuByImage ? ["--shard-by-image"] : []),
       ...(spuRegionSymbol ? [`--region-symbol=${spuRegionSymbol}`] : []),

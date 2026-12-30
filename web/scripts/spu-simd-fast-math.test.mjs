@@ -16,14 +16,15 @@ test("fma32x4 emits baseline Wasm SIMD128 f32x4 mul+add on m_wasm_aot (no scalar
   assert.doesNotMatch(block, /CreateFPTrunc\(/, "fma32x4 must not emit scalarized f64->f32 CreateFPTrunc on m_wasm_aot");
 });
 
-test("spu_re and spu_rsqrte emit baseline Wasm SIMD128 div/sqrt under m_wasm_aot", () => {
+test("SPU approximate mode keeps the native FI interpolation and the existing Wasm rsqrt path", () => {
   const src = read("rpcs3/Emu/Cell/SPULLVMRecompiler.cpp");
   const reIdx = src.indexOf('register_intrinsic("spu_re",');
   assert.ok(reIdx >= 0, "spu_re intrinsic not found");
-  const reBlock = src.slice(reIdx, reIdx + 500);
-  assert.match(reBlock, /if\s*\(\s*m_wasm_aot\s*\)\s*return\s+eval\(fsplat<f32\[4\]>\(1\.0f\)\s*\/\s*a_f32\);/, "spu_re must emit 1.0f / a_f32 on m_wasm_aot");
-
   const rsqIdx = src.indexOf('register_intrinsic("spu_rsqrte",');
+  const reBlock = src.slice(reIdx, rsqIdx);
+  assert.doesNotMatch(reBlock, /\/\s*a_f32\b/);
+  assert.match(reBlock, /spu_wasm_frest_lut\(eval\(a_fraction\)\)/);
+  assert.match(reBlock, /base - ymul/);
   assert.ok(rsqIdx >= 0, "spu_rsqrte intrinsic not found");
   const rsqBlock = src.slice(rsqIdx, rsqIdx + 500);
   assert.match(rsqBlock, /if\s*\(\s*m_wasm_aot\s*\)\s*return\s+eval\(fsplat<f32\[4\]>\(1\.0f\)\s*\/\s*fsqrt\(a_f32\)\);/, "spu_rsqrte must emit 1.0f / fsqrt(a_f32) on m_wasm_aot");
