@@ -187,6 +187,7 @@ namespace ps3recomp
 			uint32_t jump_tables = 0;
 			uint32_t region_links = 0;
 			uint32_t inline_vm_stores = 0;
+			uint32_t ordered_vm_reads = 0;
 			std::vector<uint32_t> defined_entry_addrs;
 		};
 
@@ -206,6 +207,7 @@ namespace ps3recomp
 			if (!tm) return false;
 			mod.setTargetTriple(tm->getTargetTriple());
 			mod.setDataLayout(tm->createDataLayout());
+			out_obj.ordered_vm_reads = wasm_codegen::preserve_ordered_vm_reads(mod);
 
 			if (frontend == LiftFrontend::LlvmIr)
 			{
@@ -549,6 +551,7 @@ namespace ps3recomp
 		out_part.block_count = obj.block_count;
 		out_part.hle_stub_calls_lowered = obj.hle_calls;
 		out_part.inline_vm_stores = obj.inline_vm_stores;
+		out_part.ordered_vm_reads = obj.ordered_vm_reads;
 		out_part.jump_tables_lowered = obj.jump_tables;
 		out_part.region_linked_calls = obj.region_links;
 		return true;
@@ -570,6 +573,7 @@ namespace ps3recomp
 		out_part.block_count = obj.block_count;
 		out_part.hle_stub_calls_lowered = obj.hle_calls;
 		out_part.inline_vm_stores = obj.inline_vm_stores;
+		out_part.ordered_vm_reads = obj.ordered_vm_reads;
 		out_part.jump_tables_lowered = obj.jump_tables;
 		out_part.region_linked_calls = obj.region_links;
 		return true;
@@ -680,6 +684,7 @@ namespace ps3recomp
 				out.total_blocks += objs[i].block_count;
 				out.total_hle_calls += objs[i].hle_calls;
 				out.total_inline_vm_stores += objs[i].inline_vm_stores;
+				out.total_ordered_vm_reads += objs[i].ordered_vm_reads;
 				out.total_jump_tables += objs[i].jump_tables;
 				out.total_region_links += objs[i].region_links;
 			}
@@ -757,6 +762,7 @@ namespace ps3recomp
 			   << "  \"pagedMemory\": " << std::boolalpha << opts.paged_memory << ",\n"
 			   << "  \"archiveBytes\": " << out.static_archive_bytes.size() << ",\n"
 			   << "  \"hleCalls\": " << out.total_hle_calls << ",\n"
+			   << "  \"orderedVmReads\": " << out.total_ordered_vm_reads << ",\n"
 			   << "  \"inlineVmStores\": " << out.total_inline_vm_stores << "\n}\n";
 			out.manifest_json = mf.str();
 			return true;
@@ -786,6 +792,7 @@ namespace ps3recomp
 				part.block_count += o.block_count;
 				part.hle_stub_calls_lowered += o.hle_calls;
 				part.inline_vm_stores += o.inline_vm_stores;
+				part.ordered_vm_reads += o.ordered_vm_reads;
 				part.jump_tables_lowered += o.jump_tables;
 				part.region_linked_calls += o.region_links;
 			}
@@ -820,6 +827,7 @@ namespace ps3recomp
 			out.total_blocks += p.block_count;
 			out.total_hle_calls += p.hle_stub_calls_lowered;
 			out.total_inline_vm_stores += p.inline_vm_stores;
+			out.total_ordered_vm_reads += p.ordered_vm_reads;
 			out.total_jump_tables += p.jump_tables_lowered;
 			out.total_region_links += p.region_linked_calls;
 			if (i > 0) mf << ",\n";

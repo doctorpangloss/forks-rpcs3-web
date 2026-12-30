@@ -26,6 +26,10 @@ int main()
 		auto* r = function(read.c_str(), t, {ea});
 		auto get = m.getOrInsertFunction("rpcs3_web_vm_" + read + "_raw", t, ea);
 		b.CreateRet(b.CreateCall(get, {r->getArg(0)}));
+		auto* ordered = function(("ordered" + std::to_string(bits)).c_str(), t, {ea});
+		auto* cursor = b.CreateCall(get, {ordered->getArg(0)});
+		b.CreateFence(llvm::AtomicOrdering::SequentiallyConsistent);
+		b.CreateRet(cursor);
 		auto* w = function(write.c_str(), b.getVoidTy(), {ea, t});
 		auto put = m.getOrInsertFunction("rpcs3_web_vm_" + write + "_raw", b.getVoidTy(), ea, t);
 		b.CreateCall(put, {w->getArg(0), w->getArg(1)});
@@ -44,7 +48,8 @@ int main()
 	auto* lanes = b.CreateBitCast(pair, llvm::FixedVectorType::get(i64, 2));
 	b.CreateRet(b.CreateExtractElement(lanes, r->getArg(1)));
 
-	if (wasm_codegen::inline_vm_reads(m, true) != 6 || wasm_codegen::inline_vm_writes(m, true) != 5 ||
+	if (wasm_codegen::preserve_ordered_vm_reads(m) != 4 ||
+		wasm_codegen::inline_vm_reads(m, true) != 6 || wasm_codegen::inline_vm_writes(m, true) != 5 ||
 		m.getGlobalVariable("__rpcs3_guest_flat_base"))
 		return 1;
 	for (const char* table : {"__rpcs3_guest_pages", "__rpcs3_guest_write_pages"})

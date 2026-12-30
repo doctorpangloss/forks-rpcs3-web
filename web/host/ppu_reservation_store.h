@@ -5,6 +5,19 @@
 
 namespace ppu_reservation
 {
+	// A failed SPU line update can restore both the old data and the old
+	// timestamp. Sampling that timestamp twice would accept transient data
+	// in this case. Hold one shared reference, without advancing the version
+	// or invalidating an outstanding reservation on a successful read.
+	template <class Reservation, class Acquire>
+	void read_line(Reservation& reservation, Acquire acquire, void* dst,
+		const void* src, std::uint32_t size)
+	{
+		acquire(reservation);
+		std::memcpy(dst, src, size);
+		reservation.fetch_sub(1);
+	}
+
 	// The shared count occupies bits 0..5. One shared owner must remain
 	// present for the entire copy. Other plain stores can proceed while the
 	// unique PUTLLC owner has to retry.

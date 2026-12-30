@@ -1780,6 +1780,7 @@ int main(int argc, char** argv)
 		std::cerr << "[ps3recomp build] " << desc.name << ": " << compiled.total_blocks << " blocks -> "
 		          << compiled.parts.size() << " Wasm parts | stubs=" << desc.stubs.size()
 	          << " hle_calls=" << compiled.total_hle_calls << " inline_vm_stores=" << compiled.total_inline_vm_stores
+	          << " ordered_vm_reads=" << compiled.total_ordered_vm_reads
 	          << " jump_tables=" << desc.jump_tables.size()
 		          << " (extract=" << t_ext << "ms, lift=" << (t_lift - t_ext) << "ms, compile=" << (elapsed_ms() - t_lift) << "ms)\n";
 		clean_exit(0);

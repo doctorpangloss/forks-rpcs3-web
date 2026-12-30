@@ -63,6 +63,9 @@ test("paged wasm64 guest uses 32-bit EAs, 64-bit host pages, and precise slow pa
       w["write" + width](at, value);
       assert.equal(w["read" + width](alias + 4096 - bytes), value);
       assert.equal(calls.length, 0, "in-page scalar access");
+      assert.equal(w["ordered" + width](at), width === 64 ? 123n : 123);
+      assert.deepEqual(calls.splice(0), [["rpcs3_web_vm_read" + width + "_raw", at]],
+        "even a mapped page must use a coherent read before lwsync");
       w["write" + width](at + 1, value);
       assert.equal(w["read" + width](at + 1), width === 64 ? 123n : 123);
       assert.deepEqual(calls.splice(0), [

@@ -27,6 +27,7 @@ namespace ps3recomp
 		uint32_t block_count = 0;
 		uint32_t hle_stub_calls_lowered = 0;
 		uint32_t inline_vm_stores = 0;
+		uint32_t ordered_vm_reads = 0;
 		uint32_t jump_tables_lowered = 0;
 		uint32_t region_linked_calls = 0;
 	};
@@ -38,6 +39,7 @@ namespace ps3recomp
 		uint32_t total_blocks = 0;
 		uint32_t total_hle_calls = 0;
 		uint32_t total_inline_vm_stores = 0;
+		uint32_t total_ordered_vm_reads = 0;
 		uint32_t total_jump_tables = 0;
 		uint32_t total_region_links = 0;
 		// Populated when CompileOptions::static_lib is true.

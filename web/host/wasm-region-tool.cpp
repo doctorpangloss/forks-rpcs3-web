@@ -107,6 +107,7 @@ namespace
 		if (opts.regions || opts.stubs_only || opts.inline_reads || opts.inline_writes)
 		{
 			wasm_codegen::mark_nocapture_helpers(*module);
+			wasm_codegen::preserve_ordered_vm_reads(*module);
 		}
 		if (opts.optimize_ir && tm)
 		{

@@ -1445,6 +1445,46 @@ namespace wasm_codegen
 		return simplified;
 	}
 
+	// A guest load before SYNC/LWSYNC can publish a decision about which
+	// fields another CPU has committed. A Wasm PUTLLC updates up to sixteen
+	// doublewords with the line locked. Leave the reads feeding that fence
+	// on the raw VM helper so they cannot sample an intermediate value, even
+	// if the writer subsequently rolls back. Tag before optimization, while
+	// guest basic blocks and the translated fence are still together.
+	inline unsigned preserve_ordered_vm_reads(llvm::Module& module)
+	{
+		auto* marker = llvm::MDNode::get(module.getContext(), {});
+		unsigned count = 0;
+		for (auto& function : module)
+		{
+			for (auto& block : function)
+			{
+				bool ordered = false;
+				for (auto it = block.rbegin(); it != block.rend(); ++it)
+				{
+					if (auto* fence = llvm::dyn_cast<llvm::FenceInst>(&*it))
+					{
+						if (fence->getSyncScopeID() != llvm::SyncScope::SingleThread &&
+							fence->getOrdering() != llvm::AtomicOrdering::Release)
+							ordered = true;
+						continue;
+					}
+					if (!ordered) continue;
+					auto* call = llvm::dyn_cast<llvm::CallInst>(&*it);
+					if (!call || !call->getCalledFunction()) continue;
+					const auto name = call->getCalledFunction()->getName();
+					if (name == "rpcs3_web_vm_read8_raw" || name == "rpcs3_web_vm_read16_raw" ||
+						name == "rpcs3_web_vm_read32_raw" || name == "rpcs3_web_vm_read64_raw")
+					{
+						call->setMetadata("rpcs3.ordered_read", marker);
+						++count;
+					}
+				}
+			}
+		}
+		return count;
+	}
+
 	inline unsigned forward_ppu_vm_writes_to_reads(llvm::Module& module)
 	{
 		unsigned forwarded = 0;
@@ -1489,7 +1529,8 @@ namespace wasm_codegen
 								&& call->arg_size() == 1)
 							{
 								const unsigned rbits = call->getType()->getPrimitiveSizeInBits();
-								if (last_waddr && call->getArgOperand(0) == last_waddr && rbits == last_wbits)
+								if (last_waddr && call->getArgOperand(0) == last_waddr && rbits == last_wbits &&
+									!call->getMetadata("rpcs3.ordered_read"))
 								{
 									call->replaceAllUsesWith(last_wval);
 									call->eraseFromParent();
@@ -1582,7 +1623,7 @@ namespace wasm_codegen
 									|| name == "rpcs3_web_vm_read32_raw" || name == "rpcs3_web_vm_read64_raw")
 									&& call->arg_size() == 1 && call->getType()->isIntegerTy())
 								{
-									flat_calls.push_back(call);
+									if (!call->getMetadata("rpcs3.ordered_read")) flat_calls.push_back(call);
 								}
 							}
 			auto* empty_md = llvm::MDNode::get(ctx, {});
@@ -1650,7 +1691,7 @@ namespace wasm_codegen
 								|| name == "rpcs3_web_vm_read32_raw" || name == "rpcs3_web_vm_read64_raw")
 								&& call->arg_size() == 1 && call->getType()->isIntegerTy())
 							{
-								calls.push_back(call);
+								if (!call->getMetadata("rpcs3.ordered_read")) calls.push_back(call);
 							}
 						}
 		if (calls.empty()) return 0;

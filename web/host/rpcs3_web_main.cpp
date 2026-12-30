@@ -292,58 +292,33 @@ namespace
 	// PPU AOT memory accesses: an access inside one mapped page is a direct (unaligned) wasm
 	// load or store; only page-crossing or unmapped accesses take the out-of-line slow path so
 	// the hot caller never spills a local buffer to the Wasm linear-memory shadow stack.
-	[[gnu::noinline]] u64 read_guest_raw_slow(u32 addr, u32 size) noexcept
-	{
-		u64 value = 0;
-		if ((addr & 0xfff) + size <= 0x1000)
-		{
-			std::memcpy(&value, vm::web_ptr(addr), size);
-			return value;
-		}
-		vm::web_copy_range(addr, &value, size, false);
-		return value;
-	}
-
+	// Raw helper calls include loads ordered by a guest fence. Participate
+	// in the same protocol as PUTLLC even on an idle page: testing the page
+	// first could race a new reservation between that test and the load.
+	// Resolve each page before locking. A straddling scalar may touch two
+	// lines, but we never hold two locks or repeat an MMIO operation.
 	template <typename T>
 	[[gnu::always_inline]] inline T read_guest_raw(u32 addr) noexcept
 	{
-		if constexpr (sizeof(T) == 1)
+		T value;
+		if ((addr & 127) <= 128 - sizeof(T)) [[likely]]
 		{
-			if (const u8* page = vm::g_web_pages[addr >> 12]) [[likely]]
-			{
-				return *reinterpret_cast<const T*>(page + (addr & 0xfff));
-			}
-			return static_cast<T>(read_guest_raw_slow(addr, 1));
-		}
-		else if constexpr (sizeof(T) <= 8)
-		{
-			if ((addr & 0xfff) <= 0x1000 - sizeof(T)) [[likely]]
-			{
-				if (const u8* page = vm::g_web_pages[addr >> 12]) [[likely]]
-				{
-					T value;
-					std::memcpy(&value, page + (addr & 0xfff), sizeof(T));
-					return value;
-				}
-			}
-			return static_cast<T>(read_guest_raw_slow(addr, sizeof(T)));
+			const u8* src = vm::web_ptr(addr);
+			ppu_reservation::read_line(vm::reservation_acquire(addr), vm::reservation_shared_lock_internal,
+				&value, src, sizeof(T));
 		}
 		else
 		{
-			T value{};
-			if ((addr & 0xfff) <= 0x1000 - sizeof(T)) [[likely]]
-			{
-				if (const u8* page = vm::g_web_pages[addr >> 12]) [[likely]]
-				{
-					std::memcpy(&value, page + (addr & 0xfff), sizeof(T));
-					return value;
-				}
-				std::memcpy(&value, vm::web_ptr(addr), sizeof(T));
-				return value;
-			}
-			vm::web_copy_range(addr, &value, sizeof(value), false);
-			return value;
+			const u32 first = 128 - (addr & 127);
+			const u8* src = vm::web_ptr(addr);
+			ppu_reservation::read_line(vm::reservation_acquire(addr), vm::reservation_shared_lock_internal,
+				&value, src, first);
+			addr += first;
+			src = vm::web_ptr(addr);
+			ppu_reservation::read_line(vm::reservation_acquire(addr), vm::reservation_shared_lock_internal,
+				reinterpret_cast<u8*>(&value) + first, src, sizeof(T) - first);
 		}
+		return value;
 	}
 
 	// Generated stores lose their write-page pointer while a PPU or SPU

@@ -3,14 +3,60 @@
 #include <array>
 #include <atomic>
 #include <cassert>
+#include <cstddef>
 #include <cstdint>
 #include <thread>
 
 using ppu_reservation::retain_local;
+using ppu_reservation::read_line;
 using ppu_reservation::write_line;
+
+// Stop a conditional writer after the cursor CAS and before the CAS that
+// installs the active slot for a different worker. At that point an ordinary
+// load would let the PPU publish consumers of a job that has not even run.
+static void test_ordered_claim(bool commit)
+{
+	constexpr std::uint16_t job = 46;
+	struct alignas(8) queue
+	{
+		std::uint16_t end, cursor, active[6];
+	} header{job + 1, job + 1, {65535, 65535, 65535, 65535, 65535, 65535}};
+	static_assert(offsetof(queue, active[3]) >= 8);
+	std::atomic<std::uint64_t> stamp{128 + 64};
+	std::atomic<bool> waiting{false};
+	assert(header.cursor > job && header.active[3] == 65535);
+	std::thread ppu([&] {
+		std::uint16_t cursor;
+		const auto acquire = [&](auto& line)
+		{
+			const auto observed = line.load();
+			assert(observed == 192);
+			waiting.store(true);
+			waiting.notify_one();
+			line.wait(observed);
+			assert((line.fetch_add(1) & 127) == 0);
+		};
+		read_line(stamp, acquire, &cursor, &header.cursor, sizeof(cursor));
+		std::atomic_thread_fence(std::memory_order_seq_cst);
+		auto minimum = cursor;
+		for (const auto active : header.active)
+			if (active < minimum) minimum = active;
+		assert(minimum == job);
+		assert(cursor == (commit ? job + 1 : job));
+	});
+	waiting.wait(false);
+	if (commit) header.active[3] = job;
+	else header.cursor = job;
+	stamp.store(commit ? 256 : 128);
+	stamp.notify_one();
+	ppu.join();
+	assert(stamp.load() == (commit ? 256 : 128));
+}
 
 int main()
 {
+	test_ordered_claim(true);
+	test_ordered_claim(false);
 	// Model the libfiber free-list push. The link and the head share a
 	// 128-byte line. Updating the link cannot invalidate our own LWARX.
 	static_assert(retain_local(0x1048, 0x180, false, 0x105c, 4, 0x181));
