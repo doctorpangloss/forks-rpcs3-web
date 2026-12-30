@@ -12,6 +12,7 @@
 #include "Emu/Cell/PPUDisAsm.h"
 #include "Emu/Cell/PPUThread.h"
 #include "ppu_store_history.h"
+#include "ppu_reservation_store.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPUWasmAbi.h"
@@ -345,15 +346,64 @@ namespace
 		}
 	}
 
-	[[gnu::noinline]] void write_guest_raw_slow(u32 addr, u64 value, u32 size) noexcept
+	// Generated stores lose their write-page pointer while a PPU or SPU
+	// reserves the page. The out-of-line helper must then participate in
+	// RPCS3's line protocol too. In particular, an adjacent word must not
+	// change between a PUTLLC's speculative CAS and its rollback.
+	[[gnu::noinline]] void write_reserved_guest(u32 addr, u8* dest, const u8* src, u32 size) noexcept
+	{
+		while (size)
+		{
+			const u32 count = std::min(size, 128u - (addr & 127));
+			auto& res = vm::reservation_acquire(addr);
+			const u64 prior = ppu_reservation::write_line(res, vm::reservation_shared_lock_internal, dest, src, count);
+			if (auto* ppu = get_current_cpu_thread<ppu_thread>(); ppu &&
+				ppu_reservation::retain_local(ppu->raddr, ppu->rtime, ppu->use_full_rdata, addr, count, prior))
+				ppu->rtime += 128;
+			addr += count;
+			dest += count;
+			src += count;
+			size -= count;
+		}
+	}
+
+	// The caller splits at page boundaries, including for fragmented VM
+	// backing. Publish notifications only after releasing every line.
+	[[gnu::always_inline]] inline void write_guest_page(u32 addr, u8* dest, const void* src, u32 size) noexcept
+	{
+		const u32 page = addr >> 12;
+		if (page < vm::web_page_rsrv_pages &&
+			(vm::g_web_page_rsrv_state[page].load(std::memory_order_acquire) & vm::web_page_rsrv_waiter_mask)) [[unlikely]]
+		{
+			write_reserved_guest(addr, dest, static_cast<const u8*>(src), size);
+		}
+		else
+		{
+			std::memcpy(dest, src, size);
+		}
+	}
+
+	[[gnu::noinline]] void write_guest_raw_slow(u32 addr, const void* value, u32 size) noexcept
 	{
 		if ((addr & 0xfff) + size <= 0x1000)
 		{
-			std::memcpy(vm::web_ptr(addr), &value, size);
+			write_guest_page(addr, vm::web_ptr(addr), value, size);
 			vm::web_note_write(addr, size);
 			return;
 		}
-		vm::web_copy_range(addr, &value, size, true);
+		if (static_cast<u64>(addr) + size > 0x1'0000'0000ull)
+			return;
+		for (u32 offset = 0; offset < size;)
+		{
+			const u32 current = addr + offset;
+			const u32 count = std::min(size - offset, 0x1000u - (current & 0xfff));
+			auto* dest = vm::web_base(current);
+			if (!dest)
+				return;
+			write_guest_page(current, dest, static_cast<const u8*>(value) + offset, count);
+			vm::web_note_write(current, count);
+			offset += count;
+		}
 	}
 
 	std::atomic<u32> s_ppu_web_watch_write_hits{0};
@@ -422,12 +472,12 @@ namespace
 				const u32 page_idx = addr >> 12;
 				if (u8* page = vm::g_web_pages[page_idx]) [[likely]]
 				{
-					std::memcpy(page + (addr & 0xfff), &value, sizeof(T));
+					write_guest_page(addr, page + (addr & 0xfff), &value, sizeof(T));
 					vm::web_note_write_addr(addr, sizeof(T));
 					return;
 				}
 			}
-			write_guest_raw_slow(addr, static_cast<u64>(value), sizeof(T));
+			write_guest_raw_slow(addr, &value, sizeof(T));
 		}
 		else
 		{
@@ -436,15 +486,12 @@ namespace
 				const u32 page_idx = addr >> 12;
 				if (u8* page = vm::g_web_pages[page_idx]) [[likely]]
 				{
-					std::memcpy(page + (addr & 0xfff), &value, sizeof(T));
+					write_guest_page(addr, page + (addr & 0xfff), &value, sizeof(T));
 					vm::web_note_write(addr, sizeof(T));
 					return;
 				}
-				std::memcpy(vm::web_ptr(addr), &value, sizeof(T));
-				vm::web_note_write(addr, sizeof(T));
-				return;
 			}
-			vm::web_copy_range(addr, &value, sizeof(value), true);
+			write_guest_raw_slow(addr, &value, sizeof(T));
 		}
 	}
 
@@ -1197,7 +1244,7 @@ extern "C"
 
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_sparse_vm_probe()
 	{
-		constexpr u32 base = 0x60000000;
+		constexpr u32 base = 0x30000000;
 		constexpr u32 page_size = 0x1000;
 		constexpr u32 transfer_address = base + page_size - 0x100;
 		constexpr u32 transfer_size = 0x400;
@@ -1232,6 +1279,20 @@ extern "C"
 		constexpr u8 rw = vm::page_allocated | vm::page_readable | vm::page_writable;
 		bool valid = !writable();
 		permissions(rw);
+		valid &= writable() == higher;
+		// A same-value store still breaks LWARX/GETLLAR. Cover an adjacent
+		// halfword and both halves of an unaligned store across two lines.
+		vm::web_set_thread_rsrv_page(base);
+		valid &= !writable();
+		auto& first_stamp = vm::reservation_acquire(base);
+		auto& next_stamp = vm::reservation_acquire(base + 128);
+		const u64 t0 = first_stamp.load(), t1 = next_stamp.load();
+		write_guest_raw(base + 4, u16{0x1234});
+		write_guest_raw(base + 4, u16{0x1234});
+		write_guest_raw(base + 124, u64{0x123456789abcdef0});
+		valid &= first_stamp.load() == t0 + 3 * 128 && next_stamp.load() == t1 + 128;
+		valid &= read_guest_raw<u16>(base + 4) == 0x1234 && read_guest_raw<u64>(base + 124) == 0x123456789abcdef0;
+		vm::web_set_thread_rsrv_page(0);
 		valid &= writable() == higher;
 		vm::web_set_write_page_waiter(base, true);
 		vm::web_set_write_page_waiter(base, true);
@@ -1458,7 +1519,7 @@ extern "C"
 			if (u8* page = vm::g_web_pages[addr >> 12]) [[likely]]
 			{
 				const std::array words{first, second};
-				std::memcpy(page + (addr & 0xfff), words.data(), sizeof(words));
+				write_guest_page(addr, page + (addr & 0xfff), words.data(), sizeof(words));
 				vm::web_note_write_addr(addr, sizeof(words));
 				return;
 			}
@@ -1485,7 +1546,8 @@ extern "C"
 		{
 			if (u8* page = vm::g_web_pages[addr >> 12]) [[likely]]
 			{
-				std::memset(page + (addr & 0xfff), 0, line_size);
+				static constexpr std::array<u8, line_size> zero{};
+				write_guest_page(addr, page + (addr & 0xfff), zero.data(), line_size);
 				vm::web_note_write_addr(addr, line_size);
 				return;
 			}

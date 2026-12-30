@@ -116,6 +116,7 @@ namespace vm
 	static constexpr u64 web_page_rsrv_waiter_mask = 0xfffull << 12;
 	static constexpr u64 web_page_rsrv_epoch_inc = 1ull << 24;
 	extern std::array<std::atomic<u64>, web_page_rsrv_pages> g_web_page_rsrv_state;
+	void web_set_thread_rsrv_page(u32 new_raddr) noexcept;
 	// 8 KiB summary bitmap for Memory64 flat 4 GiB guest DMA fast path:
 	// 1 bit per 64 KiB block across 4 GiB (0x10000 blocks / 64 = 1024 words).
 	// Bit is 1 iff all 16 4 KiB pages are mapped contiguously RW at g_web_flat_guest_base + (p << 12).
