@@ -621,9 +621,9 @@ EM_JS(int, rpcs3_web_has_display_clock, (), {
 	const clock = self.__rpcs3AdaptiveClock;
 	if (clock) {
 		// The page enables pacing only at a stable submultiple of its
-		// animation rate. Align every blit in that window. Inferring lateness
-		// from the previous submit tick can leave a steady stream out of phase.
+		// animation rate. Forget the old phase when leaving that window.
 		self.__rpcs3DisplayClock = Atomics.load(clock, 1) > 1 ? clock : undefined;
+		if (!self.__rpcs3DisplayClock) self.__rpcs3DisplayDue = undefined;
 		self.__rpcs3DisplayWait = 0;
 	}
 	return self.__rpcs3DisplayClock ? 1 : 0;
@@ -631,10 +631,23 @@ EM_JS(int, rpcs3_web_has_display_clock, (), {
 
 EM_JS(void, rpcs3_web_wait_display_clock, (), {
 	const clock = self.__rpcs3DisplayClock;
-	const ticket = Atomics.load(clock, 0);
+	let ticket = Atomics.load(clock, 0);
+	const period = self.__rpcs3AdaptiveClock ? Atomics.load(clock, 1) : 0;
 	const start = performance.now();
-	// The page can be backgrounded or have its animation callbacks suspended.
-	Atomics.wait(clock, 0, ticket, 1000 / 60);
+	// A 30 Hz frame can arrive just before OR just after its second 60 Hz
+	// tick. Waiting for an arbitrary next tick turns tiny timing differences
+	// into a 50 ms gap followed by a 16.7 ms gap. Keep the scheduled tick.
+	const due = period > 1 && period === self.__rpcs3DisplayPeriod && self.__rpcs3DisplayDue !== undefined
+		? self.__rpcs3DisplayDue : (ticket + 1) | 0;
+	const timeout = period > 1 ? 1000 / 24 : 1000 / 60;
+	while (((due - ticket) | 0) > 0) {
+		const left = timeout - (performance.now() - start);
+		if (left <= 0 || Atomics.wait(clock, 0, ticket, left) === "timed-out") break;
+		ticket = Atomics.load(clock, 0);
+		if (period > 1 && Atomics.load(clock, 1) !== period) break;
+	}
+	self.__rpcs3DisplayPeriod = period;
+	self.__rpcs3DisplayDue = period > 1 && ((ticket - due) | 0) >= 0 ? (ticket + period) | 0 : undefined;
 	self.__rpcs3DisplayWait = performance.now() - start;
 });
 
