@@ -40,6 +40,7 @@ namespace ps3recomp
 		bool recover_jump_tables = true;
 		bool return_to_dispatcher = false;
 		bool link_hle_exports = false;
+		std::vector<uint32_t> observe_pcs;
 		bool ghidra_decomp_comments = false;
 		std::string ghidra_home;
 		std::vector<std::pair<uint32_t, uint32_t>> ranges;
@@ -107,7 +108,8 @@ namespace ps3recomp
 		jit_compiler& jit,
 		std::unique_ptr<llvm::Module>& out_mod,
 		std::vector<uint32_t>& out_emitted_addrs,
-		std::string& err);
+		std::string& err,
+		const std::vector<uint32_t>& observe_pcs = {});
 
 	// Stage 1B: Lift 100% of a ModuleDescriptor's PPU code into sharded LLVM IR or Ghidra C++20.
 	bool lift_module(

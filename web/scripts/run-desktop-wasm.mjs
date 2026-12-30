@@ -18,7 +18,7 @@ import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { encodePresentationPpm } from "./presentation-ppm.mjs";
 import { percentile } from "./performance-metrics.mjs";
 import { replayTitleBundles } from "./replay-checkpoint.mjs";
-import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
+import { parseDescriptorWatchStartFlip, parsePpuDescriptorPublish, parsePpuStoreHistory, parseSpuCallLsFilter, parseSpuCallRegisterFilters,
   parseSpuCallReturnFilters } from "./spu-capture-options.mjs";
 
 if (typeof WebAssembly.Suspending !== "function") {
@@ -200,11 +200,15 @@ function parseArgs(argv) {
       opts.gameplayWindow = { start, end };
     }
     else if (a === "--trace-pc" && argv[i + 1]) opts.tracePc = argv[++i];
+    else if (a === "--ppu-store-history" && argv[i + 1]) opts.ppuStoreHistory = argv[++i];
     else if (a === "--watch-ppu-descriptor-publish" && argv[i + 1]) opts.watchPpuDescriptorPublish = argv[++i];
+    else if (a === "--compiled-publish") opts.compiledPublish = true;
     else if (a === "--descriptor-watch-start-flip" && argv[i + 1]) opts.descriptorWatchStartFlip = argv[++i];
     else if (a === "--watch-address" && argv[i + 1]) opts.watchAddress = Number(argv[++i]) >>> 0;
     else if (a === "--watch-toc-thread" && argv[i + 1]) opts.watchTocThread = Number(argv[++i]) >>> 0;
     else if (a === "--watch-spu-dma-ea" && argv[i + 1]) opts.watchSpuDmaAddress = Number(argv[++i]);
+    else if (a === "--watch-spu-dma-ls" && argv[i + 1]) opts.watchSpuDmaLs = Number(argv[++i]);
+    else if (a === "--watch-start-flip" && argv[i + 1]) opts.watchStartFlip = Number(argv[++i]);
     else if (a === "--watch-spu-ls" && argv[i + 1]) opts.watchSpuLs = Number(argv[++i]);
     else if (a === "--watch-spu-dma-size" && argv[i + 1]) opts.watchSpuDmaSize = Number(argv[++i]) >>> 0;
     else if (a === "--capture-spu-dma" && argv[i + 1]) opts.captureSpuDmaPath = path.resolve(argv[++i]);
@@ -281,10 +285,19 @@ function parseArgs(argv) {
       watchedDmaAddress <= 0 || watchedDmaAddress > 0xfffffffc || watchedDmaAddress % 4)) {
     throw new Error("--watch-spu-dma-ea requires an aligned guest address");
   }
-  if (opts.captureSpuPutPc !== undefined && (!opts.captureSpuDmaPath || watchedDmaAddress === undefined ||
+  if (opts.watchSpuDmaLs !== undefined && (watchedDmaAddress !== undefined || !Number.isInteger(opts.watchSpuDmaLs) ||
+      opts.watchSpuDmaLs < 0 || opts.watchSpuDmaLs >= 0x40000 || opts.watchSpuDmaLs % 4)) {
+    throw new Error("--watch-spu-dma-ls requires an aligned local store offset without --watch-spu-dma-ea");
+  }
+  if (opts.watchStartFlip !== undefined && (!Number.isSafeInteger(opts.watchStartFlip) ||
+      opts.watchStartFlip < 1 || opts.watchStartFlip > 0xffffffff ||
+      (!opts.watchAddress && watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined))) {
+    throw new Error("--watch-start-flip requires a positive flip and an address or DMA watch");
+  }
+  if (opts.captureSpuPutPc !== undefined && (!opts.captureSpuDmaPath || (watchedDmaAddress === undefined && opts.watchSpuDmaLs === undefined) ||
       opts.captureSpuCall || opts.captureSpuEntry || opts.captureSpuFault || opts.captureSpuEventWait ||
       opts.watchSpuLs !== undefined || opts.captureSpuDmaOpcode !== undefined)) {
-    throw new Error("--capture-spu-put requires --capture-spu-dma and --watch-spu-dma-ea without another capture selector");
+    throw new Error("--capture-spu-put requires --capture-spu-dma and --watch-spu-dma-ea or --watch-spu-dma-ls without another capture selector");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
   const watchedFaultAddresses = opts.watchSpuFaultEas;
@@ -294,7 +307,9 @@ function parseArgs(argv) {
     new Set(watchedFaultAddresses).size !== watchedFaultAddresses.length)) {
     throw new Error("--watch-spu-fault-ea requires --capture-spu-fault or --capture-descriptor-history and up to eight distinct aligned guest addresses");
   }
+  opts.ppuStoreHistory = parsePpuStoreHistory(opts.ppuStoreHistory, opts.tracePc);
   opts.watchPpuDescriptorPublish = parsePpuDescriptorPublish(opts.watchPpuDescriptorPublish, descriptorTrace, watchedFaultAddresses);
+  if (opts.compiledPublish && !opts.watchPpuDescriptorPublish) throw new Error("--compiled-publish requires --watch-ppu-descriptor-publish");
   opts.descriptorWatchStartFlip = parseDescriptorWatchStartFlip(opts.descriptorWatchStartFlip, watchedFaultAddresses);
   if ((opts.captureSpuEntry || opts.captureSpuCall) && (!opts.captureSpuDmaPath || opts.watchSpuLs === undefined || opts.captureSpuDmaOpcode === undefined)) {
     throw new Error("SPU entry and call capture require --capture-spu-dma, --watch-spu-ls and --capture-spu-dma-opcode");
@@ -676,8 +691,11 @@ async function main() {
       tracePadDelivery: process.env.RPCS3_TRACE_PAD_DELIVERY === "1",
       tracePc: opts.tracePc,
       watchAddress: opts.watchAddress,
+      ppuStoreHistory: opts.ppuStoreHistory,
       watchTocThread: opts.watchTocThread,
       watchSpuDmaAddress: opts.watchSpuDmaAddress,
+      watchSpuDmaLs: opts.watchSpuDmaLs,
+      watchStartFlip: opts.watchStartFlip,
       watchSpuLs: opts.watchSpuLs,
       watchSpuDmaSize: opts.watchSpuDmaSize,
       captureSpuDmaOpcode: opts.captureSpuDmaPath ? opts.captureSpuDmaOpcode : undefined,
@@ -697,6 +715,7 @@ async function main() {
       captureDescriptorHistory: opts.captureDescriptorHistory,
       watchSpuFaultEas: opts.watchSpuFaultEas,
       watchPpuDescriptorPublish: opts.watchPpuDescriptorPublish,
+      compiledPublish: opts.compiledPublish,
       descriptorWatchStartFlip: opts.descriptorWatchStartFlip,
       // The browser's full benchmark mode also enables SPU dispatch profiling
       // from boot and serializes its report every flip. Desktop uses the

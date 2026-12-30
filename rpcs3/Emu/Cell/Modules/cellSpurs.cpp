@@ -33,6 +33,19 @@ LOG_CHANNEL(cellSpurs);
 #ifdef RPCS3_WEB
 static atomic_t<bool> g_spurs_web_handler_hle{false};
 static atomic_t<u32> g_spurs_web_handler_entries{0};
+extern bool ppu_web_store_trace_enabled();
+extern u64 ppu_web_store_marker();
+
+static void trace_taskset_ownership(const char* operation, vm::ptr<CellSpursTaskset> taskset, u32 wid, u32 rc, u32 context = 0, u32 size = 0)
+{
+	if (!ppu_web_store_trace_enabled()) return;
+	const auto spurs = +taskset->spurs;
+	if (!spurs || wid >= spurs->max_workloads()) return;
+	std::fprintf(stderr, "RPCS3 Web SPURS taskset: seq=%llu op=%s taskset=0x%08x wid=%u rc=0x%08x state=%u status=%u event=%u context=0x%08x size=0x%x\n",
+		static_cast<unsigned long long>(ppu_web_store_marker()), operation, taskset.addr(), wid, rc,
+		static_cast<u32>(spurs->wklState(wid).load()), static_cast<u32>(spurs->wklStatus(wid)),
+		static_cast<u32>(spurs->wklEvent(wid).load()), context, size);
+}
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spurs_handler_hle(u32 enabled)
 {
@@ -4466,6 +4479,9 @@ s32 cellSpursJoinTaskset(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset)
 	const s32 shutdown = resume_phase == phase::workload_semaphore
 		? static_cast<s32>(sys_semaphore_wait(ppu, static_cast<u32>(spurs->wklSyncInfo(wid).sem), 0))
 		: cellSpursWaitForWorkloadShutdown(ppu, spurs, wid);
+#ifdef RPCS3_WEB
+	trace_taskset_ownership("wait", taskset, wid, shutdown);
+#endif
 	if (suspend(phase::workload_semaphore))
 		return CELL_OK;
 	if (shutdown + 0u == CELL_SPURS_POLICY_MODULE_ERROR_INVAL)
@@ -4477,6 +4493,9 @@ s32 cellSpursJoinTaskset(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset)
 	if (const s32 rc = cellSpursRemoveWorkload(ppu, spurs, wid))
 		return rc;
 
+#ifdef RPCS3_WEB
+	trace_taskset_ownership("remove", taskset, wid, CELL_OK);
+#endif
 	vm::write32(taskset.ptr(&CellSpursTaskset::wid).addr(), CELL_SPURS_MAX_WORKLOAD2, &ppu);
 	static_cast<void>(ppu.test_stopped());
 	return CELL_OK;
@@ -4524,6 +4543,9 @@ s32 cellSpursShutdownTaskset(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset)
 
 	const auto spurs = +taskset->spurs;
 	u32 shutdown_error = ppu_execute<&cellSpursShutdownWorkload>(ppu, spurs, wid);
+#ifdef RPCS3_WEB
+	trace_taskset_ownership("shutdown", taskset, wid, shutdown_error);
+#endif
 
 	if (shutdown_error == CELL_SPURS_POLICY_MODULE_ERROR_STAT)
 	{
@@ -4591,6 +4613,9 @@ s32 _spurs::create_task(ppu_thread& ppu, vm::ptr<CellSpursTaskset> taskset, u32&
 	static_cast<void>(ppu.test_stopped());
 	if (!allocated)
 		return CELL_SPURS_TASK_ERROR_AGAIN;
+#ifdef RPCS3_WEB
+	trace_taskset_ownership("create", taskset, +taskset->wid, CELL_OK, context.addr(), size);
+#endif
 	return CELL_OK;
 }
 

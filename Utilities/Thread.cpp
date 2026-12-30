@@ -3745,7 +3745,18 @@ void thread_ctrl::set_name(std::string name)
 		reason = reason_buf;
 	}
 
+#ifdef __EMSCRIPTEN__
+	// Emscripten delivers stderr one line at a time. The first line wakes the
+	// stopped browser session, so keep the source location in that same event.
+	std::string report{reason};
+	for (char& c : report)
+	{
+		if (c == '\n' || c == '\r') c = ' ';
+	}
+	std::fprintf(stderr, "RPCS3 thread fatal error: %s\n", report.c_str());
+#else
 	std::fprintf(stderr, "RPCS3 thread fatal error: %.*s\n", static_cast<int>(reason.size()), reason.data());
+#endif
 	sig_log.fatal("Thread terminated due to fatal error: %s", reason);
 
 	logs::listener::sync_all();

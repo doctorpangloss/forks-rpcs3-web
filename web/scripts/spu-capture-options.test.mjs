@@ -1,6 +1,24 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { matchesSpuCallCapture, parsePpuDescriptorPublish, parseSpuCallReturnFilters, parseSpuPutTransition } from "./spu-capture-options.mjs";
+import { matchesSpuCallCapture, parsePpuDescriptorPublish, parsePpuObservers, parsePpuStoreHistory, parseSpuCallReturnFilters, parseSpuPutTransition } from "./spu-capture-options.mjs";
+
+test("PPU observers require an instrumented EBOOT and exact instruction addresses", () => {
+  assert.deepEqual(parsePpuObservers(undefined, false), []);
+  assert.deepEqual(parsePpuObservers("4,0xfffffffc", true), ["4", "0xfffffffc"]);
+  assert.throws(() => parsePpuObservers("4", false), /--ppu-boot-only/);
+  for (const invalid of ["", "0", "3", "4,", "0x100000000", "04", "0x40,5", "8.0"]) {
+    assert.throws(() => parsePpuObservers(invalid, true), /aligned/);
+  }
+});
+
+test("store history is bounded to aligned guest cache lines at a configured observer", () => {
+  assert.deepEqual(parsePpuStoreHistory("0xffffff80:128:31", "4,12"), [0xffffff80, 128, 31]);
+  assert.deepEqual(parsePpuStoreHistory("0:0x1000000:0", "0x10000"), [0, 0x1000000, 0]);
+  assert.throws(() => parsePpuStoreHistory("0:128:1"), /trace-pc/);
+  for (const invalid of ["0:0:1", "1:128:1", "0:129:1", "0:128:32", "0:128:", "0:0x1000080:1", "0xffffff80:256:1"]) {
+    assert.throws(() => parsePpuStoreHistory(invalid, "8"), /store history/);
+  }
+});
 
 test("a PUT transition can select a particular writer instruction", () => {
   assert.deepEqual(parseSpuPutTransition("0xd3b930:0x3f800000"), [0xd3b930, 0x3f800000]);

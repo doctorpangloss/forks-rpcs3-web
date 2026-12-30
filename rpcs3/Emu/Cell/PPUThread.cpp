@@ -187,8 +187,10 @@ atomic_t<u32> g_ppu_web_trace_delay_pc{0};
 atomic_t<u32> g_ppu_web_trace_delay_hits{0};
 atomic_t<u32> g_ppu_web_trace_delay_ms{0};
 atomic_t<u32> g_ppu_web_watch_address{0};
+extern void ppu_web_dump_store_history(const ppu_thread& ppu);
 atomic_t<u64> g_ppu_web_watch_access_sequence{0};
 static atomic_t<u32> g_ppu_web_descriptor_publish_pc{0};
+static atomic_t<bool> g_ppu_web_descriptor_compiled_only{false};
 static atomic_t<u32> g_ppu_web_descriptor_publish_register{0};
 static atomic_t<u32> g_ppu_web_descriptor_publish_offset{0};
 static atomic_t<u32> g_ppu_web_descriptor_source_stack_offset{umax};
@@ -200,8 +202,9 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_source
 	g_ppu_web_descriptor_source_stack_offset = offset;
 }
 
-extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_watch(u32 pc, u32 reg, u32 offset)
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_ppu_descriptor_publish_watch(u32 pc, u32 reg, u32 offset, u32 compiled_only)
 {
+	g_ppu_web_descriptor_compiled_only = compiled_only != 0;
 	g_ppu_web_descriptor_publish_register = reg & 31;
 	g_ppu_web_descriptor_publish_offset = offset;
 	g_ppu_web_descriptor_publish_pc = pc;
@@ -808,6 +811,7 @@ enum class ppu_web_boundary_kind : u8
 	direct_return,
 	fast_call,
 	fast_return,
+	instruction,
 };
 
 struct ppu_web_boundary_entry
@@ -870,7 +874,8 @@ void ppu_web_record_boundary(const ppu_thread& ppu, ppu_web_boundary_kind kind, 
 	u32 target = 0, u32 fnid = 0, u32 expected = 0, u32 actual = 0)
 {
 	const u64 sequence = ++tl_ppu_web_boundary_sequence;
-	if (const u32 publish_pc = g_ppu_web_descriptor_publish_pc.load(); publish_pc && publish_pc == pc) [[unlikely]]
+	if (const u32 publish_pc = g_ppu_web_descriptor_publish_pc.load(); publish_pc && publish_pc == pc &&
+		(kind == ppu_web_boundary_kind::instruction) == g_ppu_web_descriptor_compiled_only.load()) [[unlikely]]
 	{
 		const u32 reg = g_ppu_web_descriptor_publish_register.load();
 		const u32 offset = g_ppu_web_descriptor_publish_offset.load();
@@ -918,6 +923,56 @@ void ppu_web_record_boundary(const ppu_thread& ppu, ppu_web_boundary_kind kind, 
 		.actual = actual,
 		.state = static_cast<u32>(ppu.state.load()),
 	};
+}
+
+// Emitted only at explicitly selected instruction boundaries in a diagnostic
+// offline build. A branch can transfer directly to a local LLVM block without
+// going through RPCS3's dispatcher. Save the path into a trace point without
+// logging each execution of a hot predecessor.
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_ppu_observe(uintptr_t thread, u32 pc)
+{
+	const auto& ppu = *reinterpret_cast<const ppu_thread*>(thread);
+	if (g_ppu_web_descriptor_compiled_only && pc == g_ppu_web_descriptor_publish_pc.load())
+	{
+		ppu_web_record_boundary(ppu, ppu_web_boundary_kind::instruction, pc);
+	}
+
+	const u32 trigger = g_ppu_web_trace_pc.load();
+	if (!trigger || g_ppu_web_trace_hits >= 64)
+		return;
+
+	struct sample
+	{
+		u32 pc;
+		u32 lr;
+		u64 regs[32];
+	};
+	static thread_local std::array<sample, 4> history{};
+	static thread_local u32 last_id = 0;
+	static thread_local u64 seen = 0;
+	if (last_id != ppu.id)
+	{
+		seen = 0;
+		last_id = ppu.id;
+	}
+	auto& current = history[seen++ % history.size()];
+	current.pc = pc;
+	current.lr = static_cast<u32>(ppu.lr);
+	std::copy_n(ppu.gpr, 32, current.regs);
+	if (trigger != pc || g_ppu_web_trace_hits.fetch_add(1) >= 64)
+		return;
+
+	ppu_web_dump_store_history(ppu);
+	for (u64 i = seen - std::min<u64>(seen, history.size()); i < seen; i++)
+	{
+		const auto& entry = history[i % history.size()];
+		std::string line = fmt::format("RPCS3 Web PPU observed: id=0x%08x seq=%llu pc=0x%08x lr=0x%08x", ppu.id, i, entry.pc, entry.lr);
+		for (u32 r = 0; r < 32; r++)
+		{
+			fmt::append(line, " r%u=0x%08x", r, entry.regs[r]);
+		}
+		std::fprintf(stderr, "%s\n", line.c_str());
+	}
 }
 
 static void ppu_web_record_dispatch_state(ppu_thread& ppu, u32 kind, u32 source, u32 target, u32 index)
@@ -5739,9 +5794,11 @@ static const auto& ppu_native_publish_probe_settings()
 		{
 			unsigned pc = 0, reg = 0, offset = 0, ea = 0;
 			char extra;
-			if (std::sscanf(setting, "%x:%u:%x:%x%c", &pc, &reg, &offset, &ea, &extra) == 4 &&
-				pc && ea && reg < 32 && (pc | offset | ea) % 4 == 0)
-				result = {pc, reg, offset, ea, 0};
+			char wildcard = 0;
+			const bool any_address = std::sscanf(setting, "%x:%u:%x:%c%c", &pc, &reg, &offset, &wildcard, &extra) == 4 && wildcard == '*';
+			if ((any_address || (std::sscanf(setting, "%x:%u:%x:%x%c", &pc, &reg, &offset, &ea, &extra) == 4 && ea)) &&
+				pc && reg < 32 && (pc | offset | ea) % 4 == 0)
+				result = {pc, reg, offset, any_address ? 0u : ea, 0};
 		}
 		if (const char* setting = std::getenv("RPCS3_NATIVE_SPU_DMA_PROBE_START_FLIP"))
 		{
@@ -5766,7 +5823,7 @@ static void ppu_native_publish_probe(u32 base)
 {
 	const auto& probe = ppu_native_publish_probe_settings();
 	const u32 address = base + probe.offset;
-	if (address != probe.ea || (probe.first_flip && utils::frame_timing::position() < probe.first_flip))
+	if ((probe.ea && address != probe.ea) || (probe.first_flip && utils::frame_timing::position() < probe.first_flip))
 		return;
 	const auto observed_at = utils::frame_timing::now_us();
 	spu_descriptor_sample sample;

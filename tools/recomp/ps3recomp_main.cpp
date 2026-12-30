@@ -598,6 +598,7 @@ namespace
 			"  ps3recomp disasm   <in.ps3r|elf> --range START:END [--data] [--prx-base 0x28000000] [--relocatable]\n"
 			"  ps3recomp plan     <in.ps3r|elf> -o <plan.json> [--prx-base 0x28000000] [--relocatable] [--shard-blocks 2048] [--plan-range START:END]\n"
 			"  ps3recomp lift     <in.ps3r|elf> -o <lifted_dir> [--frontend llvm-ir|ghidra-cpp] [--shard-blocks 2048] [--relocatable]\n"
+			"    --observe-ppu PC   Instrument this guest instruction in a diagnostic build or lift (repeatable).\n"
 			"  ps3recomp compile  <lifted_dir>  -o <wasm_dir> [-j <threads>] [--shard-filter <text>] [--no-inline-reads] [--no-regions]\n"
 			"  ps3recomp build    <elf_or_self> -o <wasm_dir> [--frontend llvm-ir|ghidra-cpp] [-j <threads>] [--prx-base 0x28000000] [--relocatable]\n"
 			"  ps3recomp firmware <dev_flash_external_dir> -o <firmware_wasm_dir> [-j <threads>] [--shard-blocks 4096]\n"
@@ -755,6 +756,18 @@ int main(int argc, char** argv)
 		else if (arg == "--ghidra-home" && i + 1 < argc) lift_opts.ghidra_home = argv[++i];
 		else if (arg == "--ghidra-comments") lift_opts.ghidra_decomp_comments = true;
 		else if (arg == "--no-jump-tables") lift_opts.recover_jump_tables = false;
+		else if (arg == "--observe-ppu" && i + 1 < argc && (cmd == "build" || cmd == "lift"))
+		{
+			const char* value = argv[++i];
+			char* end = nullptr;
+			const auto pc = std::strtoull(value, &end, 0);
+			if (end == value || *end || !pc || pc > UINT32_MAX || (pc & 3))
+			{
+				std::cerr << "Invalid --observe-ppu address: " << value << "\n";
+				clean_exit(2);
+			}
+			lift_opts.observe_pcs.push_back(static_cast<u32>(pc));
+		}
 		else if (arg == "--return-dispatch") lift_opts.return_to_dispatcher = true;
 		else if (arg == "--link-hle-exports") lift_opts.link_hle_exports = true;
 		else if (arg == "-j" && i + 1 < argc) jobs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));

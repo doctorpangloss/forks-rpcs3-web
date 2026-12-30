@@ -11,6 +11,7 @@ import { broadcastAotLoad, openAotBundle } from "./rpcs3-aot-workers.mjs";
 // dispatch exports (the native link table binds the same names the same way).
 const bindings = Object.freeze({
   __check: "rpcs3_web_ppu_direct_check",
+  rpcs3_web_ppu_observe: "rpcs3_web_ppu_observe",
   __error: "rpcs3_web_ppu_direct_error",
   __ppu_trap: "rpcs3_web_ppu_direct_trap",
   __trap: "rpcs3_web_ppu_direct_trap",

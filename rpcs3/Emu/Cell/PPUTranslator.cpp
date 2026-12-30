@@ -451,6 +451,14 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 
 			const u32 op = *ensure(m_info.get_ptr<u32>(::narrow<u32>(m_addr + base)));
 
+			// Diagnostic offline builds only. Chained calls and local edges can
+			// bypass every dispatcher hook between a write and its consumer.
+			if (!m_wasm_observers.empty() && m_wasm_observers.contains(::narrow<u32>(m_addr + base)))
+			{
+				FlushRegisters();
+				Call(GetType<void>(), "rpcs3_web_ppu_observe", m_thread, m_ir->getInt32(m_addr + base));
+			}
+
 #ifndef RPCS3_WEB
 			if (publish_pc && m_addr + base == publish_pc)
 				Call(GetType<void>(), "__native_publish_probe", GetGpr(publish_reg, 32));
@@ -1536,15 +1544,19 @@ void PPUTranslator::WriteMemory(Value* addr, Value* value, bool is_be, u32 align
 			{
 				const auto i128 = m_ir->getIntNTy(128);
 				const auto bits = bitcast(value, i128);
-				Call(GetType<void>(), "rpcs3_web_vm_write128_parts", guest_addr,
-					m_ir->CreateTrunc(bits, GetType<u64>()), m_ir->CreateTrunc(m_ir->CreateLShr(bits, 64), GetType<u64>()));
+				const auto lo = m_ir->CreateTrunc(bits, GetType<u64>());
+				const auto hi = m_ir->CreateTrunc(m_ir->CreateLShr(bits, 64), GetType<u64>());
+				if (trace_writes)
+					Call(GetType<void>(), "rpcs3_web_vm_write128_with_pc", guest_addr, lo, hi, Trunc(GetAddr(), GetType<u32>()));
+				else
+					Call(GetType<void>(), "rpcs3_web_vm_write128_parts", guest_addr, lo, hi);
 			}
 			else
 			{
 				const auto int_type = m_ir->getIntNTy(size);
-				if (trace_writes && size == 64)
+				if (trace_writes)
 				{
-					Call(GetType<void>(), "rpcs3_web_vm_write64_with_pc", guest_addr, bitcast(value, int_type), Trunc(GetAddr(), GetType<u32>()));
+					Call(GetType<void>(), fmt::format("rpcs3_web_vm_write%u_with_pc", size), guest_addr, bitcast(value, int_type), Trunc(GetAddr(), GetType<u32>()));
 				}
 				else
 				{

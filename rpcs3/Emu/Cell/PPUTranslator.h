@@ -94,6 +94,7 @@ class PPUTranslator final : public cpu_translator
 
 	// Block entry addresses translated into this module part (wasm AOT): calls to any other address go through the guest-address table
 	std::unordered_set<u32> m_wasm_part_blocks;
+	std::unordered_set<u32> m_wasm_observers;
 	bool m_wasm_shadow_lr = false;
 	llvm::Value* m_wasm_expected_lr = nullptr;
 	std::unordered_map<u32, u32> m_wasm_hle_exports;
@@ -119,6 +120,7 @@ class PPUTranslator final : public cpu_translator
 public:
 	void set_wasm_hle_exports(const std::unordered_map<u32, u32>& exports) { m_wasm_hle_exports = exports; }
 	void add_wasm_direct_targets(const std::vector<u32>& addrs) { m_wasm_part_blocks.insert(addrs.begin(), addrs.end()); }
+	void add_wasm_observers(const std::vector<u32>& addrs) { m_wasm_observers.insert(addrs.begin(), addrs.end()); }
 
 	template <typename T>
 	value_t<T> get_vr(u32 vr)

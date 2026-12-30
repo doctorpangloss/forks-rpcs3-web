@@ -24,6 +24,7 @@ let traceDelayPc = 0;
 let watchAddress = 0;
 let watchSpuDmaAddress = 0;
 let watchSpuDmaLs;
+let watchStorePuts = false;
 let faultGuestRanges = [];
 let descriptorTraceEnabled = false;
 let collectDescriptorHistory = false;
@@ -35,6 +36,7 @@ let padDeliveryTraceEnabled = false;
 function setSpuDmaWatch(armed) {
   if (watchSpuDmaLs !== undefined) module._rpcs3_web_set_spu_dma_watch_ls?.(armed ? watchSpuDmaLs : 0xffffffff);
   else module._rpcs3_web_set_spu_dma_watch_address?.(armed ? watchSpuDmaAddress : 0);
+  if (watchStorePuts) module._rpcs3_web_watch_store_puts?.();
 }
 let watchStartFlip = 0;
 let pendingDescriptorWatch;
@@ -474,7 +476,7 @@ async function progress(includeThreads = false, includeDescriptorHistory = false
     tracePc,
     clockScale,
     traceHits: module.ccall("rpcs3_web_trace_hits", "number", [], []) >>> 0,
-    threads: includeThreads ? module.ccall("rpcs3_web_thread_snapshot", "string", [], []) : "",
+    threads: includeThreads ? module.ccall("rpcs3_web_thread_snapshot", "string", ["number"], [Number(includeDescriptorHistory)]) : "",
     logs: diagnostics ? logs.slice(-200) : undefined,
     elapsedMs: bootStartedAt ? performance.now() - bootStartedAt : 0,
   });
@@ -893,7 +895,7 @@ scope.addEventListener("message", async (event) => {
   if (event.data?.type === "thread-snapshot") {
     scope.postMessage({
       type: "thread-snapshot",
-      threads: module ? module.ccall("rpcs3_web_thread_snapshot", "string", [], []) : "",
+      threads: module ? module.ccall("rpcs3_web_thread_snapshot", "string", ["number"], [Number(event.data.registers === true)]) : "",
       spuFallbackReport: spuFallbackHistogram && module?._rpcs3_web_spu_aot_fallback_report
         ? module.ccall("rpcs3_web_spu_aot_fallback_report", "string", ["number"], [48]) : undefined,
     });
@@ -1275,6 +1277,9 @@ scope.addEventListener("message", async (event) => {
       module.ccall("rpcs3_web_set_accurate_spu_dma", null, ["number"], [accurateSpuDma ? 1 : 0]);
     }
     module.ccall("rpcs3_web_set_trace_pc", null, ["number"], [tracePc]);
+    if (event.data.ppuStoreHistory && !module._rpcs3_web_set_ppu_store_history?.(...event.data.ppuStoreHistory)) {
+      throw new Error("Could not initialize PPU store history with this core");
+    }
     for (const pc of tracePcs.slice(1)) module.ccall("rpcs3_web_add_trace_pc", null, ["number"], [pc]);
     module.ccall("rpcs3_web_set_trace_delay", null, ["number", "number"], [
       traceDelayPc,
@@ -1292,6 +1297,7 @@ scope.addEventListener("message", async (event) => {
     }
     module._rpcs3_web_set_spu_capture_put_pc?.(event.data.captureSpuPutPc ?? 0xffffffff,
       Number(event.data.captureSpuPutWord !== undefined), event.data.captureSpuPutWord ?? 0);
+    watchStorePuts = Boolean(event.data.ppuStoreHistory);
     setSpuDmaWatch(!watchStartFlip);
     if (event.data.watchTocThread) {
       module.ccall("rpcs3_web_set_watch_toc_thread", null, ["number"], [event.data.watchTocThread]);
@@ -1317,6 +1323,9 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support SPU DMA fault history by guest address");
     }
     const publishWatch = event.data.watchPpuDescriptorPublish;
+    if (event.data.compiledPublish && !module._rpcs3_web_ppu_observe) {
+      throw new Error("This runtime cannot observe compiled PPU instructions");
+    }
     if (publishWatch && !module._rpcs3_web_set_ppu_descriptor_publish_watch) {
       throw new Error("This core does not support tracing PPU descriptor publications");
     }
@@ -1326,7 +1335,7 @@ scope.addEventListener("message", async (event) => {
     const armDescriptorWatch = () => {
       if (collectDescriptorHistory) descriptorHistoryFloor = readDescriptorEvents()?.at(-1)?.seq ?? 0;
       module._rpcs3_web_set_ppu_descriptor_publish_source_stack?.(publishWatch?.[3] ?? 0xffffffff);
-      module._rpcs3_web_set_ppu_descriptor_publish_watch?.(publishWatch?.[0] ?? 0, publishWatch?.[1] ?? 0, publishWatch?.[2] ?? 0);
+      module._rpcs3_web_set_ppu_descriptor_publish_watch?.(publishWatch?.[0] ?? 0, publishWatch?.[1] ?? 0, publishWatch?.[2] ?? 0, Number(!!event.data.compiledPublish));
       for (let slot = 1; slot < 8; slot++) module._rpcs3_web_set_spu_fault_watch_ea_slot?.(slot, faultWatch[slot] ?? 0);
       module._rpcs3_web_set_spu_fault_watch_ea?.(faultWatch[0] ?? 0);
     };

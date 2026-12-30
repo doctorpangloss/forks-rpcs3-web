@@ -1642,6 +1642,13 @@ static void spu_web_note_ls_boundary(u32 lsa, u32 size)
 #ifdef RPCS3_WEB
 extern atomic_t<u32> g_ppu_web_watch_address;
 static atomic_t<u64> g_spu_web_dma_watch_address{0};
+extern void ppu_web_record_spu_put(u32 ea, u32 lsa, u32 size, const u8* bytes, u32 pc, u32 id);
+static constexpr u64 spu_web_store_history = 1ull << 33;
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_watch_store_puts()
+{
+	g_spu_web_dma_watch_address |= spu_web_store_history;
+}
 static atomic_t<u32> g_spu_web_capture_put_pc{umax};
 static atomic_t<u64> g_spu_web_capture_put_word{0};
 
@@ -2018,6 +2025,12 @@ static u64 spu_web_record_descriptor_dma(const spu_thread& spu, u32 ea, u32 lsa,
 [[gnu::noinline]] static void spu_web_trace_dma_watch_slow(const spu_thread* spu, u32 ea, u32 lsa, u32 size, const u8* local_store, bool is_get, bool record_history,
 	spu_web_capture_mode capture_mode, u64 watch, bool descriptors_recorded)
 {
+	if (watch & spu_web_store_history)
+	{
+		if (!is_get && spu && local_store)
+			ppu_web_record_spu_put(ea, lsa, size, local_store, spu->pc, spu->id);
+		watch &= ~spu_web_store_history;
+	}
 	if (capture_mode == spu_web_capture_mode::live && spu)
 	{
 		const u32 end = g_spu_web_dma_trace_end.load(std::memory_order_acquire);

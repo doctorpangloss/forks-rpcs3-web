@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { firmwareOperation } from "./firmware-operations.mjs";
 import { ensureStaticPpu } from "./static-ppu-archive.mjs";
+import { parsePpuObservers } from "./spu-capture-options.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, readdirSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -24,6 +25,7 @@ const spuLiftCache = option("spu-lift-cache");
 // A split title can reuse its independently built firmware index and static
 // SPU archive. Still extract PRX exports for the normal link audit.
 const ppuBootOnly = args.includes("--ppu-boot-only");
+const observers = parsePpuObservers(option("observe-ppu"), ppuBootOnly).flatMap(pc => ["--observe-ppu", pc]);
 const ppuOnly = ppuBootOnly || args.includes("--ppu-only");
 if (ppuBootOnly && option("game-data")) throw new Error("--ppu-boot-only requires a stock disc");
 const adoptExistingPpu = args.includes("--adopt-existing-ppu");
@@ -587,7 +589,7 @@ function buildTitle(scratch) {
       }
       if (hasPpuCode && !spuOnly) {
         linkReport.push({
-          kind, file, imports: stubs.map(({ module, fnid, name }) => ({ module, fnid, name })),
+          kind, file, imports: stubs.map(({ module, fnid, name, stubPc }) => ({ module, fnid, name, stubPc })),
           ...(hasFirmwareResources && { firmwareResources }),
         });
         for (const { module, fnid, entryPc } of functionExports) {
@@ -607,7 +609,7 @@ function buildTitle(scratch) {
       if (manifestPath) {
         const hleExports = kind === "firmware" && relocatable ? ["--link-hle-exports"] : [];
         const dispatchArgs = (kind === "firmware" && relocatable) ? ["--return-dispatch"] : ppuReturnDispatch;
-        const codegenArgs = [...dispatchArgs, ...hleExports, ...ppuRegions, ...ppuStores, ...ppuMemory];
+        const codegenArgs = [...dispatchArgs, ...hleExports, ...ppuRegions, ...ppuStores, ...ppuMemory, ...observers];
         const sourceHash = ppuSourceHash(hash, sha1, relocatable, codegenArgs);
         let manifest = readCachedPpu(moduleDir, sha1, relocatable, sourceHash, dispatchArgs.length > 0);
         if (!manifest) {

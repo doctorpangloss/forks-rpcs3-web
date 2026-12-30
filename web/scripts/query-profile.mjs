@@ -795,8 +795,9 @@ function summarizeLinkReport(report, opts) {
   for (const executable of report.modules) {
     const importer = `${executable.kind}/${executable.file}`;
     if (opts.importer && !opts.importer.test(importer)) continue;
-    for (const { module, fnid, name, policy, providers } of executable.imports) {
-      if (search && !search.test(`${module} ${fnid} ${name ?? ""}`)) continue;
+    for (const { module, fnid, name, policy, providers, stubPc } of executable.imports) {
+      const address = Number.isInteger(stubPc) ? `0x${stubPc.toString(16).padStart(8, "0")}` : undefined;
+      if (search && !search.test(`${module} ${fnid} ${name ?? ""}`) && !(address && search.test(address))) continue;
       if (opts.linkPolicy && opts.linkPolicy !== policy) continue;
       const key = `${module}\t${fnid}`;
       if (seen.has(key)) continue;
@@ -808,7 +809,7 @@ function summarizeLinkReport(report, opts) {
       if (audit.dependency) dependencies[audit.dependency] = (dependencies[audit.dependency] ?? 0) + 1;
       if (audit.incompleteImplementation) incompleteImplementations++;
       if ((search || opts.importer || opts.linkPolicy) && matches.length < opts.top) {
-        matches.push({ module, fnid, name, policy, importer, audit, ...(providers?.length ? { providers } : {}) });
+        matches.push({ module, fnid, name, policy, importer, ...(address && { stubPc: address }), audit, ...(providers?.length ? { providers } : {}) });
       }
       if (policy !== "hle" && policy !== "hle-with-firmware-resources") {
         const entry = remaining.get(module) ?? { module, guestAot: 0, runtimeBinding: 0, unresolved: 0 };

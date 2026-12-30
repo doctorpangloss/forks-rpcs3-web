@@ -54,6 +54,29 @@ export function parseSpuCallLsFilter(value) {
   return filter;
 }
 
+export function parsePpuObservers(value, bootOnly) {
+  if (value === undefined) return [];
+  const addresses = value.split(",");
+  if (!bootOnly || !addresses.every(pc =>
+      /^(?:0x[\da-f]+|[1-9]\d*)$/i.test(pc) && Number(pc) > 0 && Number(pc) <= 0xfffffffc && Number(pc) % 4 === 0)) {
+    throw new Error("--observe-ppu requires --ppu-boot-only and aligned comma-separated instruction addresses");
+  }
+  return addresses;
+}
+
+export function parsePpuStoreHistory(value, tracePc) {
+  if (value === undefined) return undefined;
+  const fields = value.split(":").map(s => s.trim() ? Number(s) : NaN);
+  const [base, size, reg] = fields;
+  const trigger = Number(String(tracePc).split(",")[0]);
+  if (!Number.isInteger(trigger) || trigger <= 0 || trigger > 0xfffffffc || trigger % 4 ||
+      fields.length !== 3 || !fields.every(Number.isInteger) || base < 0 || base % 128 ||
+      size < 128 || size > 0x1000000 || size % 128 || base + size > 0x100000000 || reg < 0 || reg > 31) {
+    throw new Error("PPU store history requires --trace-pc and BASE:BYTES:GPR, 128-byte aligned, at most 16 MiB");
+  }
+  return fields;
+}
+
 export function parsePpuDescriptorPublish(value, descriptorTrace, watchedAddresses) {
   if (value === undefined) return undefined;
   const filter = value.split(":").map(field => field.trim() ? Number(field) : NaN);

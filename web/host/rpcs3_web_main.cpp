@@ -11,6 +11,7 @@
 #include "Emu/Cell/PPUFunction.h"
 #include "Emu/Cell/PPUDisAsm.h"
 #include "Emu/Cell/PPUThread.h"
+#include "ppu_store_history.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPUWasmAbi.h"
@@ -353,6 +354,7 @@ namespace
 
 	std::atomic<u32> s_ppu_web_watch_write_hits{0};
 	atomic_t<u32> s_ppu_web_watch_toc_thread{0};
+	ppu_store_history s_ppu_stores;
 
 	[[gnu::noinline]] void trace_guest_watch_write(u32 addr, u64 value, u32 size, u32 instruction_pc = 0) noexcept
 	{
@@ -884,8 +886,63 @@ void qt_events_aware_op(int repeat_duration_ms, std::function<bool()> wrapped_op
 	}
 }
 
+void ppu_web_record_spu_put(u32 ea, u32 lsa, u32 size, const u8* bytes, u32 pc, u32 id)
+{
+	s_ppu_stores.record_put(ea, lsa, size, bytes, pc, id);
+}
+
+bool ppu_web_store_trace_enabled()
+{
+	return s_ppu_stores.enabled();
+}
+
+u64 ppu_web_store_marker()
+{
+	return s_ppu_stores.marker();
+}
+
+// Only reached by an observer in a separately instrumented offline PPU bundle.
+void ppu_web_dump_store_history(const ppu_thread& ppu)
+{
+	const u32 addr = static_cast<u32>(ppu.gpr[s_ppu_stores.reg()]);
+	if (!s_ppu_stores.contains(addr)) return;
+	std::fprintf(stderr, "RPCS3 Web PPU store target: r%u=0x%08x\n", s_ppu_stores.reg(), addr);
+	for (const u32 line : {addr, addr + ppu_store_history::line_bytes})
+	{
+		s_ppu_stores.visit(line, [](const ppu_store_history::store& entry)
+		{
+			std::fprintf(stderr, "RPCS3 Web %s: seq=%llu thread=0x%08x pc=0x%08x addr=0x%08x size=%u raw=0x%016llx lsa=0x%08x\n",
+				entry.lsa == ~0u ? "PPU store" : "SPU put",
+				static_cast<unsigned long long>(entry.sequence), entry.thread, entry.instruction,
+				entry.address, entry.size, static_cast<unsigned long long>(entry.raw), entry.lsa);
+		});
+	}
+	if (vm::check_addr<64>(addr))
+	{
+		std::string words;
+		for (u32 i = 0; i < 64; i += 4) fmt::append(words, " %08x", static_cast<u32>(vm::read32(addr + i)));
+		std::fprintf(stderr, "RPCS3 Web PPU store words: addr=0x%08x%s\n", addr, words.c_str());
+	}
+}
+
+template <typename T>
+static void write_traced_guest(u32 addr, T value, u32 pc)
+{
+	if (s_ppu_stores.contains(addr) || s_ppu_stores.contains(addr + sizeof(T) - 1))
+	{
+		const auto ppu = get_current_cpu_thread<ppu_thread>();
+		s_ppu_stores.record(addr, sizeof(T), value, pc, ppu ? ppu->id : 0);
+	}
+	write_guest_raw(addr, value, pc);
+}
+
 extern "C"
 {
+	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_set_ppu_store_history(u32 base, u32 size, u32 reg)
+	{
+		return s_ppu_stores.init(base, size, reg);
+	}
+
 	EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_init()
 	{
 		if (s_initialized.load())
@@ -1362,9 +1419,31 @@ extern "C"
 		write_guest_raw(addr, value);
 	}
 
-	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write64_with_pc(u32 addr, u64 value, u32 instruction_pc)
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write8_with_pc(u32 addr, u8 value, u32 pc)
 	{
-		write_guest_raw(addr, value, instruction_pc);
+		write_traced_guest(addr, value, pc);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write16_with_pc(u32 addr, u16 value, u32 pc)
+	{
+		write_traced_guest(addr, value, pc);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write32_with_pc(u32 addr, u32 value, u32 pc)
+	{
+		if (!write_raw_spu_problem_state(addr, value))
+			write_traced_guest(addr, value, pc);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write64_with_pc(u32 addr, u64 value, u32 pc)
+	{
+		write_traced_guest(addr, value, pc);
+	}
+
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write128_with_pc(u32 addr, u64 first, u64 second, u32 pc)
+	{
+		write_traced_guest(addr, first, pc);
+		write_traced_guest(addr + 8, second, pc);
 	}
 
 	EMSCRIPTEN_KEEPALIVE void rpcs3_web_vm_write128_parts(u32 addr, u64 first, u64 second)
@@ -3148,7 +3227,7 @@ extern "C"
 #endif
 	}
 
-	EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_thread_snapshot()
+	EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_thread_snapshot(u32 include_registers)
 	{
 		static std::string snapshot;
 		snapshot.clear();
@@ -3181,6 +3260,15 @@ extern "C"
 				ppu.web_hle_stack_lr, ppu.web_hle_expected, ppu.web_hle_actual, ppu.web_hle_after,
 				ppu.web_dispatch_source, ppu.web_dispatch_target, ppu.web_dispatch_index, ppu.web_dispatch_kind,
 				ppu.web_dispatch_prev_source, ppu.web_dispatch_prev_target, ppu.web_dispatch_prev_kind);
+			if (include_registers)
+			{
+				fmt::append(snapshot, "PPU registers id=0x%08x", id);
+				for (u32 index = 0; index < 32; index++)
+				{
+					fmt::append(snapshot, " r%u=0x%llx", index, ppu.gpr[index]);
+				}
+				snapshot += '\n';
+			}
 			if (ppu.web_dispatch_kind == 4 && ppu.web_dispatch_prev_kind == 4 &&
 				ppu.web_dispatch_source == ppu.web_dispatch_target &&
 				ppu.web_dispatch_prev_source == ppu.web_dispatch_prev_target &&

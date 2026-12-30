@@ -567,7 +567,8 @@ namespace ps3recomp
 		jit_compiler& jit,
 		std::unique_ptr<llvm::Module>& out_mod,
 		std::vector<uint32_t>& out_emitted_addrs,
-		std::string& err)
+		std::string& err,
+		const std::vector<uint32_t>& observe_pcs)
 	{
 		using namespace llvm;
 		out_mod.reset();
@@ -655,6 +656,7 @@ namespace ps3recomp
 		PPUTranslator translator(jit.get_context(), mod.get(), part, jit.get_engine(), true, branch_mode);
 #endif
 		translator.set_wasm_hle_exports(hle_exports);
+		translator.add_wasm_observers(observe_pcs);
 		if (!extra_direct_targets.empty())
 		{
 			translator.add_wasm_direct_targets(extra_direct_targets);
@@ -771,6 +773,11 @@ namespace ps3recomp
 	{
 		out = {};
 		out.return_dispatch = opts.return_to_dispatcher;
+		if (!opts.observe_pcs.empty() && (desc.is_relocatable_wasm || opts.frontend != LiftFrontend::LlvmIr))
+		{
+			err = "PPU instruction probes require a non-relocatable LLVM executable";
+			return false;
+		}
 		std::unordered_map<u32, u32> hle_exports;
 		if (opts.link_hle_exports && desc.is_relocatable_wasm)
 		{
@@ -886,7 +893,7 @@ namespace ps3recomp
 			{
 				jit_compiler jit({}, "");
 				std::unique_ptr<llvm::Module> mod;
-				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, hle_exports, extra_direct_targets, jit, mod, shard.block_addrs, err))
+				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, hle_exports, extra_direct_targets, jit, mod, shard.block_addrs, err, opts.observe_pcs))
 				{
 					return false;
 				}
