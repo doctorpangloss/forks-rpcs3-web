@@ -1,4 +1,5 @@
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -59,7 +60,7 @@ function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks =
   // stored in ch_mfc_cmd. Dynamic and list commands use WRCH. Observe both
   // at the same boundary, including the command byte emitted by the lifter.
   const directMfc = hooks.spu_write_channel && (thread =>
-    hooks.spu_write_channel(thread, 21, view.getUint8(thread + 2112)));
+    hooks.spu_write_channel(thread, 21, view.getUint8(Number(thread) + (memory64 ? 2128 : 2112))));
   for (const imported of WebAssembly.Module.imports(module)) {
     if (imported.kind === "function") env[imported.name] = hooks[imported.name]
       ?? (imported.name === "spu_exec_mfc_cmd" ? directMfc : undefined)
@@ -80,7 +81,226 @@ function compileSpuFixture(scratch, image, entry, guardLiterals = false, hooks =
   } };
 }
 
+function compileSpursFixture(scratch, memory64) {
+  const provider = join(scratch, "select.wasm");
+  execFileSync(process.env.RPCS3_CLANGXX || "clang++-22", [
+    "--target=" + (memory64 ? "wasm64" : "wasm32") + "-unknown-unknown",
+    "-msimd128", "-mbulk-memory", "-O3", "-ffreestanding", "-nostdlib", "-std=c++20",
+    "-Wl,--no-entry,--export=select_workload,--export=idle_action,--export-memory,--initial-memory=262144",
+    "-I", fileURLToPath(new URL("../../", import.meta.url)),
+    fileURLToPath(new URL("spurs-kernel2.cpp", import.meta.url)), "-o", provider,
+  ]);
+  const fast = new WebAssembly.Instance(new WebAssembly.Module(readFileSync(provider))).exports;
+  const data = Buffer.from(fast.memory.buffer, 0x20000, 0xf0);
+  const tail = new DataView(fast.memory.buffer, 0x200f0, 8);
+  const pointer = offset => memory64 ? BigInt(offset) : offset;
+  return { fast, data, tail, pointer };
+}
+
 describe("SPU LLVM WebAssembly AOT dispatch", () => {
+  const idleImage = process.env.RPCS3_TEST_SPURS_IDLE;
+  it.skipIf(!idleImage)("replays the stock SPURS idle publication, event mask and wakeup sequence", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spurs-idle-"));
+    try {
+      const image = readFileSync(idleImage);
+      expect(image.length).toBe(0x40000);
+      expect(createHash("sha1").update(image.subarray(0xcc8, 0x1230)).update(image.subarray(0x2b20, 0x2b40)).digest("hex"))
+        .toBe("38c08f0c28a2dc9de13940a41f61b1119aa63efe");
+      const memory64 = Number(process.versions.node.split(".")[0]) >= 24;
+      const { fast, data, pointer } = compileSpursFixture(scratch, memory64);
+      const seen = new Set();
+      let input, status, action, waited, acknowledged, mask, attempt, retry, result;
+      const { run, context, localStore, bytes, view } = compileSpuFixture(scratch, image, 0xcc8, false, {
+        spu_write_channel(thread, channel, value) {
+          if (channel === 1) { mask = value; return; }
+          if (channel === 2) {
+            expect(value).toBe(0x400);
+            expect(waited).toBe(true);
+            acknowledged = true;
+            return;
+          }
+          expect(channel).toBe(21);
+          expect(mask).toBe(0x400);
+          if (value === 0xd0) {
+            if (++attempt > 6) throw new Error("unexpected idle service loop");
+            result = Buffer.from(input.subarray(0x70, 0x80)).reverse();
+            bytes.set(input.subarray(0, 128), localStore + 0x100);
+            data.set(input);
+            action = fast.idle_action(pointer(0x20000));
+            seen.add(action);
+            waited = acknowledged = false;
+            status = 4;
+            return;
+          }
+          expect(value).toBe(0xb4);
+          const guest = Buffer.from(bytes.buffer, localStore + 0x100, 0xf0);
+          if (!data.equals(guest) || waited !== (action === 2) || acknowledged !== waited) {
+            throw new Error(`idle action=${action} wait=${waited}/${acknowledged} idling=${guest[0x73]}/${data[0x73]} input=${input.toString("hex")}`);
+          }
+          // Model losing the reservation either to an unrelated writer or
+          // to a producer setting our service bit during the event wait.
+          status = waited || (retry && attempt === 1) ? 1 : 0;
+          if (!status) input.set(data.subarray(0, 128));
+          if (waited) input[0x72] |= 1 << input[0xcb];
+        },
+        spu_read_channel(thread, channel) {
+          expect(channel).toBe(27);
+          const result = status;
+          status = undefined;
+          return result;
+        },
+        spu_read_events_committed() {
+          waited = true;
+          return 0x400;
+        },
+        spu_web_fatal() { throw new Error("unexpected SPU fatal"); },
+      }, memory64);
+      const preferred = reg => context + (memory64 ? 64 : 48) + reg * 16 + 12;
+      let seed = 0xbaddad;
+      const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 24;
+      for (let index = 0; index < 2048; ++index) {
+        input = Buffer.from(image.subarray(0x100, 0x1f0));
+        if (index) {
+          input.writeUInt32BE(next() % 6, 0xc8);
+          input.writeUInt32BE(32, 0xdc);
+          for (let i = 0; i < 32; ++i) input[i] = next() % 12;
+          for (let i = 0; i < 16; ++i) {
+            input[0x20 + i] = ((next() % 5) << 4) | next() % 5;
+            input[0x50 + i] = ((next() % 9) << 4) | next() % 9;
+            input[0xa0 + i] = next();
+          }
+          for (const j of [0x70, 0x71, 0x73, 0x78, 0x79, 0xec, 0xed, 0xee, 0xef]) input[j] = next();
+          if (index % 4 === 0) input.fill(0, 0xec, 0xf0);
+          input[0x72] = index % 7 === 0 ? next() : 0;
+          input[0x73] &= 0x3f;
+          if (index % 13 === 0) {
+            input[0x74] = 0xc0;
+            if (index % 26 === 0) input[0x73] = 0x3f;
+          }
+          input[0x77] = next() % 33;
+          input.writeUInt32BE(next() & 1 ? 0xffffffff : 0, 0x6c);
+        }
+        mask = attempt = 0;
+        retry = index % 3 === 0;
+        bytes.set(input, localStore + 0x100);
+        view.setUint32(preferred(0), 0x860, true);
+        view.setUint32(preferred(1), 0x3ff00, true);
+        view.setUint32(preferred(3), 0x100, true);
+        run();
+        const exited = action === 3;
+        expect(view.getUint32(context + 24, true)).toBe(exited ? 0xa58 : 0x860);
+        if (!exited) {
+          expect(action).toBe(0);
+          expect(Buffer.from(bytes.buffer, preferred(3) - 12, 16)).toEqual(result);
+        } else {
+          expect(view.getUint32(preferred(3), true)).toBe(0x100);
+        }
+        expect(status).toBeUndefined();
+      }
+      expect([...seen].sort()).toEqual([0, 1, 2, 3]);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  const selectorImage = process.env.RPCS3_TEST_SPURS_KERNEL2;
+  it.skipIf(!selectorImage)("replays the stock SPURS 32-workload selection transaction", () => {
+    const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spurs-select-"));
+    try {
+      const image = readFileSync(selectorImage);
+      expect(image.length).toBe(0x40000);
+      expect(createHash("sha1").update(image.subarray(0x290, 0x6e4)).digest("hex"))
+        .toBe("ac28f72245c7ada6b5e6c1239d4bae7c76692ee7");
+      const commands = [];
+      let status, input, retry;
+      const memory64 = Number(process.versions.node.split(".")[0]) >= 24;
+      const { fast, data, tail, pointer } = compileSpursFixture(scratch, memory64);
+      const { run, context, localStore, bytes, view } = compileSpuFixture(scratch, image, 0x290, false, {
+        spu_write_channel(thread, channel, command) {
+          expect(channel).toBe(21);
+          const offset = Number(thread) + (memory64 ? 2128 : 2112);
+          expect(view.getUint8(offset + 1)).toBe(0);
+          expect(view.getUint16(offset + 2, true)).toBe(128);
+          expect(view.getUint32(offset + 4, true)).toBe(0x100);
+          expect(view.getUint32(offset + 8, true)).toBe(image.readUInt32BE(0x1c4));
+          commands.push(command);
+          if (command === 0xd0) {
+            bytes.set(input.subarray(0, 128), localStore + 0x100);
+            if (retry && commands.length === 1) bytes[localStore + 0x172] ^= 1 << input[0xcb];
+          }
+          else expect(command).toBe(0xb4);
+          status = command === 0xd0 ? 4 : retry && commands.length === 2 ? 1 : 0;
+          if (commands.length > 4) throw new Error("unexpected reservation retry");
+        },
+        spu_read_channel(thread, channel) {
+          expect(channel).toBe(27);
+          const result = status;
+          status = undefined;
+          return result;
+        },
+        spu_web_fatal() { throw new Error("unexpected SPU fatal"); },
+      }, memory64);
+      const preferred = reg => context + (memory64 ? 64 : 48) + reg * 16 + 12;
+      let seed = 0xace1;
+      const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 24;
+      const selected = new Set();
+      for (let index = 0; index < 4096; ++index) {
+        const poll = index & 1;
+        retry = index % 7 === 0;
+        input = Buffer.from(image.subarray(0x100, 0x1f0));
+        if (index > 1) {
+          const current = next() % 33;
+          input.writeUInt32BE(next() % 6, 0xc8);
+          input.writeUInt32BE(current, 0xdc);
+          input.fill(0, 0x80, 0xa0);
+          for (let i = 0; i < 16; ++i) {
+            input[0x20 + i] = ((next() % 4) << 4) | next() % 4;
+            input[0x30 + i] = ((next() % 4) << 4) | next() % 4;
+            input[0x50 + i] = ((next() % 9) << 4) | next() % 9;
+            input[0xa0 + i] = next();
+          }
+          for (let i = 0; i < 32; ++i) input[i] = next() % 9;
+          for (const [start, owner] of [[0x80, current], [0x90, next() % 33]]) {
+            if (owner === 32) continue;
+            const j = owner % 16, delta = owner < 16 ? 1 : 16;
+            input[start + j] = delta;
+            input[start - 0x60 + j] += delta;
+          }
+          for (const j of [0x70, 0x71, 0x78, 0x79, 0xec, 0xed, 0xee, 0xef]) input[j] = next();
+          if (index % 17 === 0) input.fill(0, 0xec, 0xf0);
+          input[0x72] = index % 11 === 0 ? 0xff : 0;
+          input.writeUInt32BE(next() & 1 ? 0xffffffff : 0, 0x6c);
+          input[0x77] = next() % 33;
+        }
+        commands.length = 0;
+        bytes.set(input, localStore + 0x100);
+        view.setUint32(preferred(0), 0x860, true);
+        view.setUint32(preferred(1), 0x3ff00, true);
+        view.setUint32(preferred(3), poll, true);
+        run();
+        expect(commands).toEqual(retry ? [0xd0, 0xb4, 0xd0, 0xb4] : [0xd0, 0xb4]);
+        expect(status).toBeUndefined();
+        expect(view.getUint32(context + 24, true)).toBe(0x860);
+        const actual = view.getBigUint64(preferred(3) - 4, true);
+        const low = view.getBigUint64(preferred(3) - 12, true);
+        const guest = Buffer.from(bytes.buffer, localStore + 0x100, 0xf0);
+        for (const scalar of [false, true]) {
+          data.set(input);
+          const predicted = fast.select_workload(pointer(0x20000), poll, scalar, pointer(0x200f0));
+          expect(tail.getBigUint64(0, true)).toBe(low);
+          const diff = data.findIndex((v, i) => v !== guest[i]);
+          if (predicted !== actual || diff !== -1) {
+            throw new Error(`case ${index} poll=${poll} retry=${retry} scalar=${scalar} guest=${actual.toString(16)} host=${predicted.toString(16)} first byte=${diff} guest=${guest[diff]} host=${data[diff]} input=${input.toString("hex")}`);
+          }
+        }
+        selected.add(Number(actual >> 32n));
+      }
+      expect(selected.size).toBe(33);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it.skipIf(!existsSync(recompiler)).each(Number(process.versions.node.split(".")[0]) >= 24 ? [false, true] : [false])(
     "keeps the RPCS3 FREST + FI mantissa at a blend boundary (memory64=%s)", memory64 => {
       const scratch = mkdtempSync(join(tmpdir(), "rpcs3-spu-frest-"));

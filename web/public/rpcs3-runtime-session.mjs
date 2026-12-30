@@ -1,5 +1,19 @@
 import { supportsSuspending } from "./rpcs3-suspending.mjs";
 
+export const spursSelectorModes = new Map([["off", 0], ["verify", 1], ["hle", 2]]);
+
+export function spursSelectorError(requested, stats) {
+  if (stats?.mismatches) return `SPURS selector differed on ${stats.mismatches} returns`;
+  if (!requested || requested === "off") return;
+  if (!spursSelectorModes.has(requested) || requested !== stats?.mode) {
+    return `Requested SPURS selector ${requested}, got ${stats?.mode ?? "no telemetry"}`;
+  }
+  if (requested === "verify" && (!(stats.verified > 0) || !(stats.guestStores >= stats.verified) || stats.calls)) {
+    return "SPURS verification requires matching guest reservations and no host dispatches";
+  }
+  if (requested === "hle" && !(stats.calls > 0)) return "No SPURS selector calls were replaced";
+}
+
 // Numeric modes must match spu_web_mlaa_mode. Keep the same selection and
 // verification rules in the live player, headful Chrome and desktop Dawn.
 export const spuMlaaModes = new Map([
@@ -133,6 +147,9 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
   if (options.suspending && !await supportsSuspending()) throw new Error("this core requires JSPI");
   if (options.spuMlaaMode !== undefined && !spuMlaaModes.has(options.spuMlaaMode)) {
     throw new Error(`Unknown SPU MLAA mode ${options.spuMlaaMode}`);
+  }
+  if (options.spursSelector !== undefined && !spursSelectorModes.has(options.spursSelector)) {
+    throw new Error(`Unknown SPURS selector mode ${options.spursSelector}`);
   }
   const lbp2 = titleSerial === "BCUS98372" || /(?:^|\/)(?:BCUS98372|LittleBigPlanet\s*2|lbp2)/i.test(target ?? "");
   if (lbp2 && options.strictAot && options.suspending && options.directRenderer) {

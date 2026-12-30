@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "Emu/Cell/Modules/cellSpurs.h"
 #include "Emu/Cell/Modules/SpursPolicy.h"
+#include "Emu/Cell/Modules/SpursKernel2.h"
 
 #include <gtest/gtest.h>
 
@@ -165,6 +166,124 @@ TEST(SpursPolicy, ConsumesOnlyTheSelectedWorkloadNotification)
 	spurs.consume_workload_notification(17);
 	EXPECT_EQ(spurs.wklSignal2.load(), 0x7ffe);
 	EXPECT_EQ(spurs.wklFlag.flag.load(), 0u);
+}
+
+TEST(SpursPolicy, Kernel2EmptyMaskPreservesUpperLaneStatus)
+{
+	spurs_policy::kernel2_context c{};
+	spurs_policy::kernel2_store(c.current_id, 32);
+	c.line.receiver = 16;
+	c.line.ready[16] = 1;
+	c.line.signal2[0] = 0x80;
+	const auto selected = spurs_policy::select_kernel2(c, false);
+	EXPECT_EQ(selected.workload, 32u);
+	EXPECT_EQ(selected.status, 7u);
+	EXPECT_EQ(selected.tail, 0x2000000020ull);
+	EXPECT_EQ(c.idling, 1);
+	EXPECT_EQ(c.line.signal2[0], 0x80);
+	EXPECT_EQ(spurs_policy::kernel2_word(c.line.flag), 0u);
+}
+
+TEST(SpursPolicy, Kernel2IdleRechecksOwnershipAfterPublishAndWake)
+{
+	using namespace spurs_policy;
+	kernel2_context c{};
+	kernel2_store(c.spu, 2);
+	kernel2_store(c.current_id, 32);
+	c.line.workers = 6;
+	c.line.flags = 0x40;
+	c.line.idling = 0x11;
+	c.line.receiver = 0xff;
+	c.line.current[15] = c.line.maximum[15] = c.priority[15] = 0x10;
+	c.runnable[3] = 1;
+	c.line.signal2[1] = 1;
+	EXPECT_EQ(kernel2_idle(c), idle_action::publish);
+	EXPECT_EQ(c.line.idling, 0x15);
+	EXPECT_EQ(kernel2_idle(c), idle_action::wait);
+	// A competing worker releases its slot. The service must observe it
+	// after reservation loss without consuming the workload signal.
+	c.line.current[15] = 0;
+	EXPECT_EQ(kernel2_idle(c), idle_action::ready);
+	EXPECT_EQ(c.line.idling, 0x11);
+	EXPECT_EQ(c.line.signal2[1], 1);
+}
+
+TEST(SpursPolicy, Kernel2IdleGroupExitAndInvalidWorker)
+{
+	using namespace spurs_policy;
+	kernel2_context c{};
+	c.line.workers = 6;
+	c.line.flags = 0xc0;
+	c.line.idling = 0x3f;
+	c.line.message = 1;
+	EXPECT_EQ(kernel2_idle(c), idle_action::exit_group);
+	EXPECT_EQ(c.line.idling, 0x3f);
+	c.line.flags = 0x40;
+	EXPECT_EQ(kernel2_idle(c), idle_action::ready);
+	EXPECT_EQ(c.line.idling, 0x3e);
+	EXPECT_EQ(c.line.message, 1);
+	kernel2_store(c.spu, 6);
+	EXPECT_EQ(kernel2_idle(c), idle_action::unsupported);
+	EXPECT_EQ(c.line.idling, 0x3e);
+	kernel2_store(c.spu, 0);
+	c.line.flags = 0;
+	EXPECT_EQ(kernel2_idle(c), idle_action::unsupported);
+	EXPECT_EQ(c.line.idling, 0x3e);
+}
+
+TEST(SpursPolicy, Kernel2PollReservesThenCommitsUpperWorkloadOnce)
+{
+	spurs_policy::kernel2_context c{};
+	c.runnable[0] = c.runnable[2] = 0x80;
+	c.priority[0] = 0x21;
+	c.line.maximum[0] = 0x11;
+	c.line.receiver = 16;
+	c.line.signal1[0] = c.line.signal2[0] = 0x80;
+	c.line.current[0] = c.local[0] = 1;
+	for (int i = 0; i < 2; ++i)
+	{
+		const auto polled = spurs_policy::select_kernel2(c, true);
+		EXPECT_EQ(polled.workload, 16u);
+		EXPECT_EQ(polled.status, 6u);
+		EXPECT_EQ(c.line.current[0], 1);
+		EXPECT_EQ(c.line.pending[0], 0x10);
+		EXPECT_EQ(c.local_pending[0], 0x10);
+		EXPECT_EQ(c.line.signal2[0], 0x80);
+		EXPECT_EQ(spurs_policy::kernel2_word(c.current_id), 0u);
+		EXPECT_EQ(spurs_policy::kernel2_word(c.line.flag), 0u);
+	}
+	EXPECT_EQ(spurs_policy::select_kernel2(c, false).value(), 0x1000000006ull);
+	EXPECT_EQ(c.line.current[0], 0x10);
+	EXPECT_EQ(c.local[0], 0x10);
+	EXPECT_EQ(c.line.pending[0], 0);
+	EXPECT_EQ(c.local_pending[0], 0);
+	EXPECT_EQ(c.line.signal1[0], 0x80);
+	EXPECT_EQ(c.line.signal2[0], 0);
+	EXPECT_EQ(spurs_policy::kernel2_word(c.current_id), 16u);
+	EXPECT_EQ(spurs_policy::kernel2_word(c.line.flag), 0xffffffffu);
+}
+
+TEST(SpursPolicy, Kernel2AffinityAndServiceRequestPreserveOtherWorkers)
+{
+	spurs_policy::kernel2_context c{};
+	spurs_policy::kernel2_store(c.spu, 3);
+	spurs_policy::kernel2_store(c.current_id, 31);
+	c.line.receiver = 0xff;
+	c.runnable[0] = 0x80;
+	c.runnable[3] = 1;
+	c.line.maximum[0] = c.priority[0] = c.line.ready[0] = 1;
+	c.line.maximum[15] = c.priority[15] = 0x10;
+	c.line.ready[31] = 1;
+	EXPECT_EQ(spurs_policy::select_kernel2(c, false).workload, 31u);
+	c.line.message = 0x38;
+	EXPECT_EQ(spurs_policy::select_kernel2(c, true).workload, 32u);
+	EXPECT_EQ(c.line.message, 0x38);
+	const auto service = spurs_policy::select_kernel2(c, false);
+	EXPECT_EQ(service.value(), 0x2000000000ull);
+	EXPECT_EQ(service.tail, 0u);
+	EXPECT_EQ(c.idling, 0);
+	EXPECT_EQ(c.line.message, 0x30);
+	EXPECT_EQ(c.line.current[15], 0);
 }
 
 TEST(SpursPolicy, PacksSparseStackAtEndOfContext)

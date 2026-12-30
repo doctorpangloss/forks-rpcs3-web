@@ -1,5 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createDisplayPacer, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { createDisplayPacer, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+
+it("distinguishes verified guest SPURS reservations from host dispatches", () => {
+  const stats = { mode: "verify", guestStores: 32, verified: 29, retries: 3, mismatches: 0, calls: 0 };
+  expect(spursSelectorError("verify", stats)).toBeUndefined();
+  expect(spursSelectorError("verify", { ...stats, verified: 0 })).toMatch(/requires/);
+  expect(spursSelectorError("verify", { ...stats, guestStores: 0 })).toMatch(/requires/);
+  expect(spursSelectorError("verify", { ...stats, calls: 2 })).toMatch(/requires/);
+  expect(spursSelectorError("verify", { ...stats, mismatches: 1 })).toMatch(/differed/);
+  expect(spursSelectorError("hle", stats)).toMatch(/Requested/);
+  expect(spursSelectorError("hle", { mode: "hle", calls: 0 })).toMatch(/No SPURS/);
+  expect(spursSelectorError("hle", { mode: "hle", calls: 25 })).toBeUndefined();
+});
 
 it("requires actual, matching MLAA comparisons on transferred guest pixels", () => {
   const stats = { mlaaMode: "verify", mlaaVerified: 40, mlaaMismatches: 0 };

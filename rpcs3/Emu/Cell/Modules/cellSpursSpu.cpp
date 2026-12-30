@@ -6,6 +6,7 @@
 #include "Emu/Cell/SPURecompiler.h"
 #include "cellSpurs.h"
 #include "SpursPolicy.h"
+#include "SpursKernel2.h"
 
 #include "util/asm.hpp"
 #include "util/v128.hpp"
@@ -460,166 +461,50 @@ bool spursKernel1SelectWorkload(spu_thread& spu)
 // Select a workload to run
 bool spursKernel2SelectWorkload(spu_thread& spu)
 {
+	using namespace spurs_policy;
+	static_assert(sizeof(kernel2_line) == sizeof(spurs_wkl_contention_op));
+	static_assert(offsetof(kernel2_line, current) == offsetof(CellSpurs, wklCurrentContention));
+	static_assert(offsetof(kernel2_line, pending) == offsetof(CellSpurs, wklPendingContention));
+	static_assert(offsetof(kernel2_line, maximum) == offsetof(CellSpurs, wklMaxContention));
+	static_assert(offsetof(kernel2_line, flag) == offsetof(CellSpurs, wklFlag) + offsetof(CellSpursWorkloadFlag, flag));
+	static_assert(offsetof(kernel2_line, signal1) == offsetof(CellSpurs, wklSignal1));
+	static_assert(offsetof(kernel2_line, signal2) == offsetof(CellSpurs, wklSignal2));
+	static_assert(offsetof(kernel2_line, receiver) == offsetof(CellSpurs, wklFlagReceiver));
+	static_assert(offsetof(kernel2_line, message) == offsetof(CellSpurs, sysSrvMessage));
+	static_assert(offsetof(kernel2_line, idling) == offsetof(CellSpurs, spuIdling));
+	static_assert(offsetof(kernel2_line, flags) == offsetof(CellSpurs, flags1));
+	static_assert(offsetof(kernel2_line, workers) == offsetof(CellSpurs, nSpus));
+	static_assert(offsetof(kernel2_context, local) == offsetof(SpursKernelContext, wklLocContention));
+	static_assert(offsetof(kernel2_context, local_pending) == offsetof(SpursKernelContext, wklLocPendingContention));
+	static_assert(offsetof(kernel2_context, priority) == offsetof(SpursKernelContext, priority));
+	static_assert(offsetof(kernel2_context, spu) == offsetof(SpursKernelContext, spuNum));
+	static_assert(offsetof(kernel2_context, current_id) == offsetof(SpursKernelContext, wklCurrentId));
+	static_assert(offsetof(kernel2_context, idling) == offsetof(SpursKernelContext, spuIdling));
+	static_assert(offsetof(kernel2_context, runnable) == offsetof(SpursKernelContext, wklRunnable1));
+
 	const auto ctxt = spu._ptr<SpursKernelContext>(0x100);
-
-	// The first and only argument to this function is a boolean that is set to false if the function
-	// is called by the SPURS kernel and set to true if called by cellSpursModulePollStatus.
-	// If the first argument is true then the shared data is not updated with the result.
-	const auto isPoll = spu.gpr[3]._u32[3];
-
-	u32 wklSelectedId;
-	u32 pollStatus;
-
-	const u32 addr = vm::cast(ctxt->spurs.addr());
-	const auto line = vm::ptr<spurs_wkl_contention_op>::make(addr);
+	const bool poll = spu.gpr[3]._u32[3] != 0;
+	const auto line = vm::ptr<spurs_wkl_contention_op>::make(vm::cast(ctxt->spurs.addr()));
+	kernel2_context original;
+	std::memcpy(&original, ctxt, sizeof(original));
+	kernel2_context candidate;
+	kernel2_selection result{};
 	vm::reservation_op<true>(spu, line, [&](spurs_wkl_contention_op& state)
 	{
-		const auto spurs = vm::get_super_ptr<CellSpurs>(addr);
-
-		// Calculate the contention (number of SPUs used) for each workload
-		u8 contention[CELL_SPURS_MAX_WORKLOAD2];
-		u8 pendingContention[CELL_SPURS_MAX_WORKLOAD2];
-		for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD2; i++)
-		{
-			contention[i] = spurs->wklCurrentContention[i & 0x0F] - ctxt->wklLocContention[i & 0x0F];
-			contention[i] = i + 0u < CELL_SPURS_MAX_WORKLOAD ? contention[i] & 0x0F : contention[i] >> 4;
-
-			// If this is a poll request then the number of SPUs pending to context switch is also added to the contention presumably
-			// to prevent unnecessary jumps to the kernel
-			if (isPoll)
-			{
-				pendingContention[i] = spurs->wklPendingContention[i & 0x0F] - ctxt->wklLocPendingContention[i & 0x0F];
-				pendingContention[i] = i + 0u < CELL_SPURS_MAX_WORKLOAD ? pendingContention[i] & 0x0F : pendingContention[i] >> 4;
-				if (i != ctxt->wklCurrentId)
-				{
-					contention[i] += pendingContention[i];
-				}
-			}
-		}
-
-		wklSelectedId = CELL_SPURS_SYS_SERVICE_WORKLOAD_ID;
-		pollStatus = 0;
-
-		// The system service has the highest priority. Select the system service if
-		// the system service message bit for this SPU is set.
-		if (spurs->sysSrvMessage & (1 << ctxt->spuNum))
-		{
-			// Not sure what this does. Possibly Mark the SPU as in use.
-			ctxt->spuIdling = 0;
-			if (!isPoll || ctxt->wklCurrentId == CELL_SPURS_SYS_SERVICE_WORKLOAD_ID)
-			{
-				// Clear the message bit
-				spurs->sysSrvMessage.raw() &= ~(1 << ctxt->spuNum);
-			}
-		}
-		else
-		{
-			// Caclulate the scheduling weight for each workload
-			u8 maxWeight = 0;
-			for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD2; i++)
-			{
-				u32 j = i & 0x0f;
-				u16 runnable = i < CELL_SPURS_MAX_WORKLOAD ? ctxt->wklRunnable1 & (0x8000 >> j) : ctxt->wklRunnable2 & (0x8000 >> j);
-				u8  priority = i < CELL_SPURS_MAX_WORKLOAD ? ctxt->priority[j] & 0x0F : ctxt->priority[j] >> 4;
-				u8  maxContention = i < CELL_SPURS_MAX_WORKLOAD ? spurs->wklMaxContention[j] & 0x0F : spurs->wklMaxContention[j] >> 4;
-				u16 wklSignal = i < CELL_SPURS_MAX_WORKLOAD ? spurs->wklSignal1.load() & (0x8000 >> j) : spurs->wklSignal2.load() & (0x8000 >> j);
-				u8  wklFlag = spurs->wklFlag.flag.load() == 0u ? spurs->wklFlagReceiver == i ? 1 : 0 : 0;
-				u8  readyCount = i < CELL_SPURS_MAX_WORKLOAD ? spurs->wklReadyCount1[j] : spurs->wklIdleSpuCountOrReadyCount2[j];
-
-				// For a workload to be considered for scheduling:
-				// 1. Its priority must be greater than 0
-				// 2. The number of SPUs used by it must be less than the max contention for that workload
-				// 3. The workload should be in runnable state
-				// 4. The number of SPUs allocated to it must be less than the number of SPUs requested (i.e. readyCount)
-				//    OR the workload must be signalled
-				//    OR the workload flag is 0 and the workload is configured as the wokload receiver
-				if (runnable && priority > 0 && maxContention > contention[i])
-				{
-					if (wklFlag || wklSignal || readyCount > contention[i])
-					{
-						// The scheduling weight of the workload is equal to the priority of the workload for the SPU.
-						// The current workload is given a sligtly higher weight presumably to reduce the number of context switches.
-						// In case of a tie the lower numbered workload is chosen.
-						u8 weight = priority << 4;
-						if (ctxt->wklCurrentId == i)
-						{
-							weight |= 0x04;
-						}
-
-						if (weight > maxWeight)
-						{
-							wklSelectedId = i;
-							maxWeight = weight;
-							pollStatus = readyCount > contention[i] ? CELL_SPURS_MODULE_POLL_STATUS_READYCOUNT : 0;
-							pollStatus |= wklSignal ? CELL_SPURS_MODULE_POLL_STATUS_SIGNAL : 0;
-							pollStatus |= wklFlag ? CELL_SPURS_MODULE_POLL_STATUS_FLAG : 0;
-						}
-					}
-				}
-			}
-
-			// Not sure what this does. Possibly mark the SPU as idle/in use.
-			ctxt->spuIdling = wklSelectedId == CELL_SPURS_SYS_SERVICE_WORKLOAD_ID ? 1 : 0;
-
-			if (!isPoll || wklSelectedId == ctxt->wklCurrentId)
-			{
-				spurs->consume_workload_notification(wklSelectedId);
-			}
-		}
-
-		if (!isPoll)
-		{
-			// Called by kernel
-			// Increment the contention for the selected workload
-			if (wklSelectedId != CELL_SPURS_SYS_SERVICE_WORKLOAD_ID)
-			{
-				contention[wklSelectedId]++;
-			}
-
-			for (u32 i = 0; i < (CELL_SPURS_MAX_WORKLOAD2 >> 1); i++)
-			{
-				spurs->wklCurrentContention[i] = contention[i] | (contention[i + 0x10] << 4);
-				spurs->wklPendingContention[i] = spurs->wklPendingContention[i] - ctxt->wklLocPendingContention[i];
-				ctxt->wklLocContention[i] = 0;
-				ctxt->wklLocPendingContention[i] = 0;
-			}
-
-			ctxt->wklLocContention[wklSelectedId & 0x0F] = wklSelectedId < CELL_SPURS_MAX_WORKLOAD ? 0x01 : wklSelectedId < CELL_SPURS_MAX_WORKLOAD2 ? 0x10 : 0;
-			ctxt->wklCurrentId = wklSelectedId;
-		}
-		else if (wklSelectedId != ctxt->wklCurrentId)
-		{
-			// Not called by kernel but a context switch is required
-			// Increment the pending contention for the selected workload
-			if (wklSelectedId != CELL_SPURS_SYS_SERVICE_WORKLOAD_ID)
-			{
-				pendingContention[wklSelectedId]++;
-			}
-
-			for (u32 i = 0; i < (CELL_SPURS_MAX_WORKLOAD2 >> 1); i++)
-			{
-				spurs->wklPendingContention[i] = pendingContention[i] | (pendingContention[i + 0x10] << 4);
-				ctxt->wklLocPendingContention[i] = 0;
-			}
-
-			ctxt->wklLocPendingContention[wklSelectedId & 0x0F] = wklSelectedId < CELL_SPURS_MAX_WORKLOAD ? 0x01 : wklSelectedId < CELL_SPURS_MAX_WORKLOAD2 ? 0x10 : 0;
-		}
-		else
-		{
-			// Not called by kernel and no context switch is required
-			for (u32 i = 0; i < CELL_SPURS_MAX_WORKLOAD; i++)
-			{
-				spurs->wklPendingContention[i] = spurs->wklPendingContention[i] - ctxt->wklLocPendingContention[i];
-				ctxt->wklLocPendingContention[i] = 0;
-			}
-		}
-
-		std::memcpy(ctxt->tempArea, &state, sizeof(state));
+		// A retry must start with the original private contention deltas.
+		candidate = original;
+		std::memcpy(&candidate.line, &state, sizeof(state));
+		result = select_kernel2(candidate, poll);
+		std::memcpy(&state, &candidate.line, sizeof(state));
 	});
 
-	u64 result = u64{wklSelectedId} << 32;
-	result |= pollStatus;
-	spu.gpr[3]._u64[1] = result;
+	std::memcpy(ctxt->tempArea, &candidate.line, sizeof(candidate.line));
+	std::memcpy(ctxt->wklLocContention, candidate.local, sizeof(candidate.local));
+	std::memcpy(ctxt->wklLocPendingContention, candidate.local_pending, sizeof(candidate.local_pending));
+	ctxt->spuIdling = candidate.idling;
+	ctxt->wklCurrentId = kernel2_word(candidate.current_id);
+	spu.gpr[3]._u64[1] = result.value();
+	spu.gpr[3]._u64[0] = result.tail;
 	return true;
 }
 

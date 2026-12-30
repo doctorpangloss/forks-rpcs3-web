@@ -1,6 +1,6 @@
 import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
 import { writeReplayReport } from "./replay-report.mjs";
-import { mlaaVerificationError } from "../public/rpcs3-runtime-session.mjs";
+import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
 // Hardware (physical-adapter) acceptance runner. Drives the same page API
 // (`__rpcs3Runtime.run`) as the Playwright lanes and the hosted-origin iPad
 // runner, from a persistent Chrome profile whose origin-private storage holds
@@ -41,6 +41,7 @@ import { mlaaVerificationError } from "../public/rpcs3-runtime-session.mjs";
 //   RPCS3_SPU_WGSL_MIN_PREFIX=32   Minimum guaranteed GPU instructions per dispatch (0 disables filtering)
 //   RPCS3_SPU_MLAA_MODE=verify|hle|edges|runs|compact|verify-compact|transpose|verify-transpose   Verify or select native MLAA stages
 //   RPCS3_SPU_MLAA_MODE=hle-no-transpose   Compare combined HLE with the transpose left in AOT
+//   RPCS3_SPURS_SELECTOR=off|verify|hle   Run, compare or replace the verified second-kernel scheduler
 //   RPCS3_PPU_JIT=1   RPCS3_PPU_JIT_THRESHOLD=64   RPCS3_PPU_JIT_CAPACITY=65536
 //   RPCS3_WATCH_ADDRESS / RPCS3_TRACE_PC / RPCS3_TRACE_DELAY_PC / RPCS3_TRACE_DELAY_MS / RPCS3_DEBUG_ADDRESSES=a,b
 //   RPCS3_WATCH_START_FLIP=4601   Begin memory-write diagnostics at the requested flip
@@ -277,6 +278,7 @@ const runOptions = {
   spuAotBundle: process.env.RPCS3_SPU_AOT_BUNDLE || undefined,
   spuWgsl: env.RPCS3_SPU_WGSL === "1",
   spuMlaaMode: env.RPCS3_SPU_MLAA_MODE || undefined,
+  spursSelector: env.RPCS3_SPURS_SELECTOR || undefined,
   spursJobChainHle: env.RPCS3_SPURS_JOB_CHAIN_HLE === "0" ? false : undefined,
   // Opt-in until its job-completion signalling is fixed: with it on, cold
   // LBP2 loses an SPU job wakeup (stall ~flip 4697 / bogus DMA ~flip 3511).
@@ -778,6 +780,8 @@ try {
   if (mlaaVerification?.rgbMismatches) captureErrors.push("WebGPU MLAA output differs from the guest framebuffer");
   const mlaaError = mlaaVerificationError(env.RPCS3_SPU_MLAA_MODE, (result.frames?.at(-1) ?? result).spuAotTable);
   if (mlaaError) captureErrors.push(mlaaError);
+  const selectorError = spursSelectorError(env.RPCS3_SPURS_SELECTOR, (result.frames?.at(-1) ?? result).spuAotTable?.spursSelector);
+  if (selectorError) captureErrors.push(selectorError);
   for (const error of captureErrors) console.error(error);
   await finishCpuProfile();
   await stopTrace();

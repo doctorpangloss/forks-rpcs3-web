@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
-import { mlaaVerificationError, runtimeOptions } from "../public/rpcs3-runtime-session.mjs";
+import { mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
 import { encodePresentationPpm } from "./presentation-ppm.mjs";
@@ -159,6 +159,7 @@ function parseArgs(argv) {
     else if (a === "--spu-wgsl") opts.spuWgsl = true;
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
     else if (a === "--spu-mlaa-mode" && argv[i + 1]) opts.spuMlaaMode = argv[++i];
+    else if (a === "--spurs-selector" && argv[i + 1]) opts.spursSelector = argv[++i];
     else if (a === "--verify-mlaa-bundle" && argv[i + 1]) opts.mlaaVerifyBundle = path.resolve(argv[++i]);
     else if (a === "--capture-mlaa-framebuffer" && argv[i + 1]) opts.mlaaFramebufferCapture = path.resolve(argv[++i]);
     else if (a === "--mlaa-capture-start" && argv[i + 1]) opts.mlaaCaptureStart = Number(argv[++i]);
@@ -644,6 +645,7 @@ async function main() {
       directRenderer: opts.directRenderer,
       directSubmitDraws: opts.directSubmitDraws,
       spuMlaaMode: opts.spuMlaaMode,
+      spursSelector: opts.spursSelector,
       clockScale: opts.clockScale,
       accurateSpuDma: opts.accurateSpuDma,
       ppuAotBundle: opts.ppuAotBundle,
@@ -665,6 +667,7 @@ async function main() {
       spuWgsl: opts.spuWgsl,
       spuExecutionSlices: opts.spuExecutionSlices,
       spuMlaaMode: bundleOptions.spuMlaaMode,
+      spursSelector: bundleOptions.spursSelector,
       mlaaVerifyBundle: mlaaBundleUrl ? new URL(mlaaBundleUrl, originUrl).href : undefined,
       mlaaCaptureStart: opts.mlaaCaptureStart,
       mlaaSyncSpuCapture: opts.mlaaSyncSpuCapture,
@@ -930,6 +933,7 @@ async function main() {
       framesCaptured,
       gameplayWindow,
       ...(edgeWindow ? { diagnostic: true, edgeWindow, artifacts } : {}),
+      ...(opts.spursSelector === "verify" ? { diagnostic: true } : {}),
       runtimeOptions: {
         jspi: opts.jspi,
         strictAot: bundleOptions.strictAot,
@@ -939,6 +943,7 @@ async function main() {
         directSubmitDraws: bundleOptions.directSubmitDraws ?? 0,
         accurateSpuDma: bundleOptions.accurateSpuDma ?? null,
         spuMlaaMode: lastFrameResult.spuAotTable?.mlaaMode ?? null,
+        spursSelector: opts.spursSelector ?? "off",
         spuExecutionSlices: opts.spuExecutionSlices !== false,
         ppuInlineWrites: bundleOptions.ppuInlineWrites === true,
         ppuAotBundle: bundleOptions.ppuAotBundle,
@@ -989,6 +994,7 @@ async function main() {
       spuMlaaThresholdDispatches: lastFrameResult.spuAotTable?.mlaaThresholdDispatches,
       spuMlaaThresholdFallbacks: lastFrameResult.spuAotTable?.mlaaThresholdFallbacks,
       spuMlaaBlendDispatches: lastFrameResult.spuAotTable?.mlaaBlendDispatches,
+      spursSelector: lastFrameResult.spuAotTable?.spursSelector,
       spuMlaaBlendFallbacks: lastFrameResult.spuAotTable?.mlaaBlendFallbacks,
       spuMlaaMismatches: lastFrameResult.spuAotTable?.mlaaMismatches,
       spuMlaaDispatches: lastFrameResult.spuAotTable?.mlaaDispatches,
@@ -1113,6 +1119,11 @@ async function main() {
     }
     const mlaaCapture = shutdown?.mlaaFramebufferCapture;
     let mlaaError = mlaaVerificationError(opts.spuMlaaMode, lastFrameResult.spuAotTable);
+    const selectorError = spursSelectorError(opts.spursSelector, lastFrameResult.spuAotTable?.spursSelector);
+    if (selectorError) {
+      report.spursSelectorError = selectorError;
+      report.ok = false;
+    }
     if (opts.mlaaFramebufferCapture) {
       if (mlaaCapture?.byteLength === 2 * 1280 * 720 * 4) {
         fs.writeFileSync(opts.mlaaFramebufferCapture, mlaaCapture, { flag: "wx" });
@@ -1146,6 +1157,7 @@ async function main() {
     if (captureError) throw new Error(captureError);
     if (saveError) throw new Error(saveError);
     if (mlaaError) throw new Error(mlaaError);
+    if (selectorError) throw new Error(selectorError);
   } catch (error) {
     if (!reportWritten) {
       let stall;

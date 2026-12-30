@@ -1,6 +1,6 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
 import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
-import { ppuCodegenPolicies, spuMlaaModes } from "./rpcs3-runtime-session.mjs";
+import { ppuCodegenPolicies, spuMlaaModes, spursSelectorModes } from "./rpcs3-runtime-session.mjs";
 import { readJobQueueSnapshot } from "./rpcs3-job-queue-snapshot.mjs";
 import { startAtomicTrace } from "./rpcs3-atomic-trace.mjs";
 import { collectSpuWaitSamples } from "./rpcs3-spu-wait-samples.mjs";
@@ -76,6 +76,7 @@ let spuFallbackHistogram = false;
 let spuInterpFallback = false;
 let spuHotJitEnabled = false;
 let spuMlaaMode = "off";
+let spursSelector = "off";
 let ppuProfile = false;
 let diagnostics = false;
 let presentLatestOnly = false;
@@ -121,6 +122,7 @@ let collectFrameTiming = false;
 function spuAotStats() {
   if (!spuAotTable && !module?._rpcs3_web_spu_mlaa_dispatches) return null;
   const verifiedStage = module._rpcs3_web_spu_mlaa_verified_stage;
+  const selector = module._rpcs3_web_spurs_selector_count;
   const mlaaVerifiedByStage = verifiedStage && spuMlaaMode?.startsWith("verify")
     ? { edges: verifiedStage(0) >>> 0, runs: verifiedStage(1) >>> 0,
       compact: verifiedStage(2) >>> 0, transpose: verifiedStage(3) >>> 0, pairs: verifiedStage(4) >>> 0,
@@ -133,6 +135,10 @@ function spuAotStats() {
     overlaysLinked: module._rpcs3_web_spu_aot_overlays_linked?.() >>> 0,
     wgslDispatches: module._rpcs3_web_spu_wgsl_dispatches?.() >>> 0,
     mlaaMode: spuMlaaMode,
+    spursSelector: selector && spursSelector !== "off" ? {
+      mode: spursSelector, calls: selector(0) >>> 0, verified: selector(1) >>> 0, mismatches: selector(2) >>> 0,
+      retries: selector(3) >>> 0, fallbacks: selector(4) >>> 0, guestStores: selector(5) >>> 0,
+    } : undefined,
     mlaaVerified: module._rpcs3_web_spu_mlaa_verified?.() >>> 0,
     mlaaVerifiedByStage,
     mlaaPairFallbacks: module._rpcs3_web_spu_mlaa_pair_fallbacks?.() >>> 0,
@@ -1466,6 +1472,12 @@ scope.addEventListener("message", async (event) => {
     spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && spuMlaaModes.has(event.data.spuMlaaMode)
       ? event.data.spuMlaaMode : "off";
     module._rpcs3_web_set_spu_mlaa_mode?.(spuMlaaModes.get(spuMlaaMode));
+    spursSelector = event.data.spursSelector ?? "off";
+    if (!spursSelectorModes.has(spursSelector) || (spursSelector !== "off" &&
+        (!module._rpcs3_web_set_spurs_selector || !module._rpcs3_web_spurs_selector_count))) {
+      throw new Error(`Unsupported SPURS selector mode ${spursSelector}`);
+    }
+    module._rpcs3_web_set_spurs_selector?.(spursSelectorModes.get(spursSelector));
     // A framebuffer transfer of the right size is not evidence of an MLAA
     // job. In particular, a verifier must see the actual transferred pixels.
     module._rpcs3_web_set_gpu_mlaa?.(0);
@@ -1578,7 +1590,7 @@ scope.addEventListener("message", async (event) => {
         ...spuBundle,
         regions: event.data.spuAotRegions !== false,
         wgsl: suspendingCore && event.data.spuWgsl === true,
-        hleBoundaries: spuMlaaMode !== "off",
+        hleBoundaries: spuMlaaMode !== "off" || spursSelector !== "off",
         wgslMinPrefix: event.data.spuWgslMinPrefix,
         log: (line) => { recordLog(line); console.log(line); },
       });

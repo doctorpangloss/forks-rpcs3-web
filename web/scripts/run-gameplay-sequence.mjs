@@ -31,7 +31,7 @@ const replayKeys = [
   "WEB_URL", "CHROME_PROFILE", "CORE", "STRICT_AOT", "PPU_AOT_BUNDLE", "PRX_AOT_INDEX", "PPU_EXEC_INVENTORY",
   "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES", "PPU_LINK_RESERVE",
   "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
-  "SPU_SINGLE_BLOCK",
+  "SPU_SINGLE_BLOCK", "SPURS_SELECTOR",
   "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "SPURS_JOB_CHAIN_HLE", "SPURS_HANDLER_HLE", "SPURS_FIRMWARE_AOT", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",
   "DIRECT_BIND_CACHE", "DIRECT_SUBMIT_DRAWS", "READ_COLOR_BUFFERS", "PRESENTATION_YIELD", "CLOCK_SCALE", "RESOLUTION_SCALE",
 ].map((key) => `RPCS3_${key}`);
@@ -273,6 +273,7 @@ const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - perfor
 const summary = {
   ok: runtimeOk && meetsGameplayTarget,
   runtimeOk,
+  ...(env.RPCS3_SPURS_SELECTOR === "verify" ? { diagnostic: true } : {}),
   spursJobChainHleCreations,
   spursHandlerHleEntries,
   spursHleInitializations,
@@ -354,6 +355,7 @@ const summary = {
   spuWgsl: report.result?.spuLlvm?.spuWgsl ?? null,
   spuWgslDispatches: list.at(-1)?.spuAotTable?.wgslDispatches ?? null,
   spuMlaaMode: list.at(-1)?.spuAotTable?.mlaaMode ?? null,
+  spursSelector: list.at(-1)?.spuAotTable?.spursSelector ?? null,
   spuMlaaVerified: list.at(-1)?.spuAotTable?.mlaaVerified ?? null,
   spuMlaaVerifiedByStage: list.at(-1)?.spuAotTable?.mlaaVerifiedByStage ?? null,
   spuMlaaPairFallbacks: list.at(-1)?.spuAotTable?.mlaaPairFallbacks ?? null,
