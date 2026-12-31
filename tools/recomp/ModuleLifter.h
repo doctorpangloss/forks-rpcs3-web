@@ -39,6 +39,7 @@ namespace ps3recomp
 		uint32_t max_blocks_per_shard = 2048;
 		bool recover_jump_tables = true;
 		bool return_to_dispatcher = false;
+		bool link_ppu_imports = false;
 		bool link_hle_exports = false;
 		std::vector<uint32_t> observe_pcs;
 		bool ghidra_decomp_comments = false;
@@ -81,6 +82,7 @@ namespace ps3recomp
 	{
 		std::vector<LiftedShard> ppu_shards;
 		std::optional<bool> return_dispatch;
+		bool linked_ppu_imports = false;
 		uint32_t total_blocks = 0;
 		uint32_t jump_table_splits = 0;
 	};

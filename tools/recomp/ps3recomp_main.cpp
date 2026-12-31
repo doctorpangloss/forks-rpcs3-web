@@ -604,6 +604,9 @@ namespace
 			"  ps3recomp build    <elf_or_self> -o <wasm_dir> [--frontend llvm-ir|ghidra-cpp] [-j <threads>] [--prx-base 0x28000000] [--relocatable]\n"
 			"  ps3recomp firmware <dev_flash_external_dir> -o <firmware_wasm_dir> [-j <threads>] [--shard-blocks 4096]\n"
 			"    --paged-memory  Use mapped host pages for wasm64 PPU reads and stores (build or firmware).\n"
+			"    --return-dispatch --link-ppu-imports  Lower verified executable import calls across Wasm shards.\n"
+			"    --simd-ppu-spills  Use SIMD byte swaps for groups of 64-bit guest loads and stores.\n"
+			"    --group-ppu-reads  Share page guards across independent reads on paged wasm64.\n"
 			"    --return-dispatch --link-hle-exports  Link audited same-module PRX branches to the HLE bridge in the LLVM frontend.\n";
 	}
 }
@@ -783,11 +786,14 @@ int main(int argc, char** argv)
 			lift_opts.observe_pcs.push_back(static_cast<u32>(pc));
 		}
 		else if (arg == "--return-dispatch") lift_opts.return_to_dispatcher = true;
+		else if (arg == "--link-ppu-imports") lift_opts.link_ppu_imports = true;
 		else if (arg == "--link-hle-exports") lift_opts.link_hle_exports = true;
 		else if (arg == "-j" && i + 1 < argc) jobs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
 		else if (arg == "--shard-filter" && i + 1 < argc) shard_filter = argv[++i];
 		else if (arg == "--no-inline-reads") comp_opts.inline_reads = false;
 		else if (arg == "--inline-writes") comp_opts.inline_writes = true;
+		else if (arg == "--simd-ppu-spills") comp_opts.simd_ppu_spills = true;
+		else if (arg == "--group-ppu-reads") comp_opts.group_ppu_reads = true;
 		else if (arg == "--paged-memory") comp_opts.paged_memory = true;
 		else if (arg == "--static-lib") comp_opts.static_lib = true;
 		else if (arg == "--no-regions") comp_opts.form_regions = false;
@@ -821,6 +827,22 @@ int main(int argc, char** argv)
 	if (comp_opts.paged_memory && (!memory64 || (cmd != "build" && cmd != "firmware")))
 	{
 		std::cerr << "--paged-memory requires RPCS3_WASM64=1 with build or firmware\n";
+		clean_exit(2);
+	}
+	if (lift_opts.link_ppu_imports && (cmd != "build" || !lift_opts.return_to_dispatcher || lift_opts.frontend != ps3recomp::LiftFrontend::LlvmIr))
+	{
+		std::cerr << "--link-ppu-imports requires build with --return-dispatch and the LLVM IR frontend\n";
+		clean_exit(2);
+	}
+	if (comp_opts.group_ppu_reads && (!comp_opts.paged_memory || !comp_opts.inline_reads))
+	{
+		std::cerr << "--group-ppu-reads requires --paged-memory and inline reads\n";
+		clean_exit(2);
+	}
+	if ((comp_opts.simd_ppu_spills || comp_opts.group_ppu_reads) &&
+		((cmd != "build" && cmd != "firmware") || lift_opts.frontend != ps3recomp::LiftFrontend::LlvmIr))
+	{
+		std::cerr << "PPU memory passes require build or firmware with the LLVM IR frontend\n";
 		clean_exit(2);
 	}
 	if (lift_opts.link_hle_exports)
@@ -1785,6 +1807,8 @@ int main(int argc, char** argv)
 		          << compiled.parts.size() << " Wasm parts | stubs=" << desc.stubs.size()
 	          << " hle_calls=" << compiled.total_hle_calls << " inline_vm_stores=" << compiled.total_inline_vm_stores
 	          << " ordered_vm_reads=" << compiled.total_ordered_vm_reads
+	          << " simd_spills=" << compiled.total_simd_spills
+	          << " grouped_reads=" << compiled.total_grouped_reads
 	          << " jump_tables=" << desc.jump_tables.size()
 		          << " (extract=" << t_ext << "ms, lift=" << (t_lift - t_ext) << "ms, compile=" << (elapsed_ms() - t_lift) << "ms)\n";
 		clean_exit(0);
@@ -1908,6 +1932,8 @@ int main(int argc, char** argv)
 			hash_bytes(&memory64, sizeof(memory64));
 			hash_bytes(&comp_opts.paged_memory, sizeof(comp_opts.paged_memory));
 			hash_bytes(&comp_opts.unary_swizzles, sizeof(comp_opts.unary_swizzles));
+			hash_bytes(&comp_opts.simd_ppu_spills, sizeof(comp_opts.simd_ppu_spills));
+			hash_bytes(&comp_opts.group_ppu_reads, sizeof(comp_opts.group_ppu_reads));
 			hash_bytes(&comp_opts.optimize_ir, sizeof(comp_opts.optimize_ir));
 			for (const auto& sh : item.lifted.ppu_shards)
 			{
@@ -2031,6 +2057,8 @@ int main(int argc, char** argv)
 		           << std::boolalpha
 		           << "  \"codegen\": { \"semanticsVersion\": " << ppu_codegen_policy::semantics_version
 		           << ", \"returnDispatch\": " << lift_opts.return_to_dispatcher
+		           << ", \"simdPpuSpills\": " << comp_opts.simd_ppu_spills
+		           << ", \"groupPpuReads\": " << comp_opts.group_ppu_reads
 		           << ", \"inlineReads\": " << comp_opts.inline_reads
 		           << ", \"pagedMemory\": " << comp_opts.paged_memory
 		           << ", \"inlineWrites\": " << comp_opts.inline_writes

@@ -262,6 +262,10 @@ describe("benchmark accounting", () => {
       }));
       writeFileSync(`${target}.targets.json`, JSON.stringify({ clock: { offsetUs: 0, uncertaintyUs: 0 } }));
       writeFileSync(report, JSON.stringify({ result: {
+        pipeline: { first: 1, last: 4, events: [
+          ["fifoEmpty", 0, 11000, 79000, 0, 0, 0], ["RSX notify", 7, 52000, 52000, 0, 0, 0],
+          ["fifoEmpty", 0, 92000, 101000, 0, 0, 0], ["RSX notify", 8, 99000, 99000, 0, 0, 0],
+        ] },
         flipTimings: [0, 30, 80, 105, 150].map((hostTimeMs, emuFlipId) => ({
           hostTimeMs, emuFlipId, monotonicUs: hostTimeMs * 1000 + 1000,
           phasesUs: { semaphoreWait: emuFlipId === 2 || emuFlipId === 4 ? 10000 : 0 },
@@ -287,6 +291,11 @@ describe("benchmark accounting", () => {
       });
       const semaphore = [indexer, target, "--cpu-report", report, "--gameplay-start-flip", "1",
         "--gameplay-end-flip", "4", "--semaphore-address", "0x20300580"];
+      const worker = target + ".2";
+      writeFileSync(worker, readFileSync(target));
+      expect(JSON.parse(execFileSync(process.execPath, [indexer, worker, "--cpu-report", report,
+        "--gameplay-start-flip", "1", "--gameplay-end-flip", "4", "--fifo-publisher", "0x7"], { encoding: "utf8" })))
+        .toMatchObject({ window: { fifoPublisher: 7, flips: 2, spans: 2, elapsedMs: 41 }, totalSamples: 2 });
       expect(JSON.parse(execFileSync(process.execPath, [indexer, report, "--rsx-budget",
         "--gameplay-start-flip", "2", "--gameplay-end-flip", "3"], { encoding: "utf8" }))).toMatchObject({
         firstFlip: 1, lastFlip: 3, intervals: 2, intervalMs: { mean: 37.5 },

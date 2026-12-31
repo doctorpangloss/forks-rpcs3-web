@@ -188,6 +188,8 @@ namespace ps3recomp
 			uint32_t region_links = 0;
 			uint32_t inline_vm_stores = 0;
 			uint32_t ordered_vm_reads = 0;
+			uint32_t simd_spills = 0;
+			uint32_t grouped_reads = 0;
 			std::vector<uint32_t> defined_entry_addrs;
 		};
 
@@ -216,6 +218,11 @@ namespace ps3recomp
 				if (const auto* hle_fn = mod.getFunction("__hle_call_fnid"))
 					out_obj.hle_calls = static_cast<uint32_t>(hle_fn->getNumUses());
 				out_obj.hle_calls += wasm_codegen::lower_import_stub_calls(mod, sce_stubs, desc.is_relocatable_wasm);
+				// Insert entry register stores before O3. Tail recursion
+				// elimination can turn the entry check into a loop whose live
+				// r0-r2 are PHIs instead of the original function arguments.
+				for (auto& fn : mod)
+					wasm_codegen::ensure_check_flushes_entry_gprs(fn);
 				// Import lowering matches the translator's dispatch CFG. Run the
 				// shared O3 policy after the rewrite so canonicalization cannot
 				// erase the fallback shape before it is recognized.
@@ -238,9 +245,11 @@ namespace ps3recomp
 				{
 					wasm_codegen::optimize_ppu_loops(mod);
 				}
+				if (opts.simd_ppu_spills)
+					out_obj.simd_spills = wasm_codegen::lower_ppu_wide_swaps(mod);
 				if (opts.inline_reads)
 				{
-					wasm_codegen::inline_vm_reads(mod, opts.paged_memory);
+					wasm_codegen::inline_vm_reads(mod, opts.paged_memory, opts.group_ppu_reads ? &out_obj.grouped_reads : nullptr);
 				}
 				if (opts.inline_writes)
 				{
@@ -642,6 +651,12 @@ namespace ps3recomp
 			if (failed.load()) return false;
 		}
 
+		for (const auto& obj : objs)
+		{
+			out.total_simd_spills += obj.simd_spills;
+			out.total_grouped_reads += obj.grouped_reads;
+		}
+
 		// Step 2: Emit either a single static archive (--static-lib) for monolithic
 		// per-title linking, or coalesced shared PIC .wasm side modules.
 		std::string clean_base = desc.name;
@@ -813,6 +828,9 @@ namespace ps3recomp
 			mf << std::boolalpha
 			   << "  \"codegen\": { \"semanticsVersion\": " << ppu_codegen_policy::semantics_version
 			   << ", \"returnDispatch\": " << *lifted.return_dispatch
+			   << ", \"linkPpuImports\": " << lifted.linked_ppu_imports
+			   << ", \"simdPpuSpills\": " << opts.simd_ppu_spills
+			   << ", \"groupPpuReads\": " << opts.group_ppu_reads
 			   << ", \"inlineReads\": " << opts.inline_reads
 			   << ", \"pagedMemory\": " << opts.paged_memory
 			   << ", \"inlineWrites\": " << opts.inline_writes

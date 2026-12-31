@@ -11,6 +11,7 @@
 #ifdef USE_WEB_FUTEX
 #include <emscripten/threading.h>
 #include "web_wait.hpp"
+#include "web_reservation_wait.hpp"
 #endif
 
 #ifdef _MSC_VER
@@ -1065,6 +1066,28 @@ atomic_wait_engine::wait(const void* data, u32 old_value, u64 timeout, atomic_wa
 		return;
 	}
 
+#ifdef USE_WEB_FUTEX
+	// Reservation waiters use a single full-width generation word. Let Wasm
+	// compare and park on that word directly. If publication beats wait32,
+	// the changed generation prevents sleeping through the notification.
+	if (web_wait::reservations.contains(data))
+	{
+		ensure(!ext);
+		u64 attempts = 0;
+		while (ptr_cmp(data, old_value, nullptr))
+		{
+			if (s_tls_one_time_wait_cb && !s_tls_one_time_wait_cb(attempts)) break;
+			const bool poll = s_tls_one_time_wait_cb || !s_tls_interruptible_cb || s_tls_interruptible_cb();
+			const s64 ns = web_wait::timeout_ns(timeout, poll);
+			const int result = __builtin_wasm_memory_atomic_wait32(
+				static_cast<int*>(const_cast<void*>(data)), static_cast<int>(old_value), ns);
+			web_wait::record(ns, result);
+			if (!s_tls_wait_cb(data, ++attempts, 0) || (timeout + 1 && !s_tls_one_time_wait_cb)) break;
+		}
+		s_tls_one_time_wait_cb = nullptr;
+		return;
+	}
+#endif
 	const auto stamp0 = utils::get_unique_tsc();
 
 	const uptr iptr = reinterpret_cast<uptr>(data);
@@ -1467,6 +1490,15 @@ void atomic_wait_engine::notify_one(const void* data)
 SAFE_BUFFERS(void)
 atomic_wait_engine::notify_all(const void* data)
 {
+#ifdef USE_WEB_FUTEX
+	// This covers both immediate SPURS ready-count stores and deferred
+	// notifications drained by lv2_obj::notify_all or the PPU scheduler.
+	if (web_wait::reservations.contains(data))
+	{
+		__builtin_wasm_memory_atomic_notify(static_cast<int*>(const_cast<void*>(data)), 0x7fffffff);
+		return;
+	}
+#endif
 #ifdef __linux__
 	if (has_waitv())
 	{

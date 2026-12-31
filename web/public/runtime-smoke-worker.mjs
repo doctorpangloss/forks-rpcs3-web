@@ -1810,6 +1810,21 @@ scope.addEventListener("message", async (event) => {
     if (module._rpcs3_web_ppu_batched_diagnostics_enable) module.ccall("rpcs3_web_ppu_batched_diagnostics_enable", null, ["number"], [event.data.ppuBatchedDiagnostics === false ? 0 : 1]);
     module._rpcs3_web_ppu_boundary_history_enable?.(diagnostics ? 1 : 0);
     module.ccall("rpcs3_web_spu_dispatch_cache_enable", null, ["number"], [event.data.spuDispatchCache === false ? 0 : 1]);
+    if (event.data.directReservationWait) {
+      if (!module._rpcs3_web_enable_reservation_wait) throw new Error("The core lacks direct reservation waits");
+      module._rpcs3_web_enable_reservation_wait();
+      startup.directReservationWait = true;
+    }
+    if (event.data.ppuTimerDeadlines) {
+      if (!module._rpcs3_web_enable_timer_deadlines) throw new Error("The core lacks PPU timer deadlines");
+      module._rpcs3_web_enable_timer_deadlines();
+      startup.ppuTimerDeadlines = true;
+    }
+    if (event.data.ppuZeroYield) {
+      if (!module._rpcs3_web_enable_zero_yield) throw new Error("The core lacks PPU zero-duration yields");
+      module._rpcs3_web_enable_zero_yield();
+      startup.ppuZeroYield = true;
+    }
     if (module._rpcs3_web_spu_execution_slices_enable) {
       const enableSlices = event.data.spuExecutionSlices !== false;
       module.ccall("rpcs3_web_spu_execution_slices_enable", null, ["number"], [enableSlices ? 1 : 0]);
@@ -1892,8 +1907,19 @@ scope.addEventListener("message", async (event) => {
     }
     progress();
     progressTimer = setInterval(() => progress(diagnostics && Boolean(initialized)), progressIntervalMs);
-    if (event.data.frameTiming === "pipeline" && module._rpcs3_web_pipeline_sample_ppu) {
-      pipelineSampleTimer = setInterval(() => module._rpcs3_web_pipeline_sample_ppu(), 4);
+    if (event.data.frameTiming === "pipeline") {
+      // At hundreds of ready stores per flip the submitting PPU can wrap
+      // its 1024-entry ring between progress reports. Drain just the timing
+      // records during capture without running host tasks more frequently.
+      const { pipelineStart = 1, pipelineEnd = Infinity } = event.data;
+      let ticks = 0;
+      pipelineSampleTimer = setInterval(() => {
+        module._rpcs3_web_pipeline_sample_ppu?.();
+        if (++ticks % 6 || consumedFlips + 1 < pipelineStart || consumedFlips > pipelineEnd) return;
+        const batch = frameTimings();
+        if (batch?.frames.length || batch?.pipeline?.length)
+          scope.postMessage({ type: "runtime-timings", frameTimings: batch });
+      }, 4);
     }
     if (event.data.completion === "dispatch") {
       await captureDispatch(String(event.data.expectedVerdict ?? ""), Number(event.data.dispatchTimeoutMs) || 30_000);

@@ -206,6 +206,41 @@ fallback:
   assert.match(lowered, /fallback:[\s\S]*?store i32 512/);
 });
 
+test('constant HLE returns find the actual local block or sibling without assuming every return matches', () => {
+  for (const target of ['local', 'sibling', 'unavailable']) {
+    const input = join(scratch, target + '.ll'), output = join(scratch, target + '-out.ll');
+    const signature = '(ptr %0, ptr %1, i64 %2, ptr %3, i64 %4, i64 %5, i64 %6)';
+    writeFileSync(input, `%context_t = type { ${Array(167).fill('i64').join(', ')} }
+declare void @__0x4000(ptr, ptr, i64, ptr, i64, i64, i64)
+define void @__0x1000${signature} {
+entry:
+  %lr = getelementptr %context_t, ptr %1, i32 0, i32 163
+  store i64 4252, ptr %lr
+  musttail call void @__0x4000${signature}
+  ret void
+${target === 'local' ? '__bb_0x109c:\n  ret void' : ''}
+}
+${target === 'sibling' ? 'define void @__0x109c' + signature + ' { ret void }' : ''}
+`);
+    const report = JSON.parse(execFileSync(tool, [
+      input, output, '--stubs-only', '--no-regions', '--no-optimize', '--stub', '4000:6010:12345678',
+    ], { encoding: 'utf8' }));
+    assert.equal(report.stubCalls, 1);
+    const ir = readFileSync(output, 'utf8');
+    assert.doesNotMatch(ir, /musttail call void @__0x4000/);
+    assert.match(ir, /call i32 @__hle_call_fnid\(ptr %1, i32 -2147459056, i32 305419896, i32 4252\)/);
+    assert.match(ir, /%hle_ok = icmp ne i32 %hle_ret_pc, 0/);
+    if (target === 'unavailable') assert.doesNotMatch(ir, /hle_dok/);
+    else {
+      assert.match(ir, /%hle_dok = icmp eq i32 %hle_ret_pc, 4252/);
+      if (target === 'local') {
+        assert.match(ir, /load volatile i32[\s\S]*?br i1 [^\n]*label %__bb_0x109c, label %hle_x/);
+        assert.doesNotMatch(ir, /musttail call void @__0x1000/);
+      } else assert.match(ir, /musttail call void @__0x109c/);
+    }
+  }
+});
+
 test('self import stubs lower after large dispatch fallback canonicalization', () => {
   const input = join(scratch, 'hle-self-stub.ll'), output = join(scratch, 'hle-self-stub-out.ll');
   const contextFields = Array.from({ length: 167 }, () => 'i64').join(', ');

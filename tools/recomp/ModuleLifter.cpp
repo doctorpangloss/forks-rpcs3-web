@@ -773,6 +773,7 @@ namespace ps3recomp
 	{
 		out = {};
 		out.return_dispatch = opts.return_to_dispatcher;
+		out.linked_ppu_imports = opts.link_ppu_imports && !desc.is_relocatable_wasm;
 		if (!opts.observe_pcs.empty() && (desc.is_relocatable_wasm || opts.frontend != LiftFrontend::LlvmIr))
 		{
 			err = "PPU instruction probes require a non-relocatable LLVM executable";
@@ -837,6 +838,18 @@ namespace ps3recomp
 		// cross-shard bl/b edges emit direct return_call @__0x<target> instead of
 		// WasmCallThroughTable().
 		std::vector<u32> extra_direct_targets;
+		// Keep a symbolic edge until lower_import_stub_calls has seen the
+		// exact caller registers and LR. The ordinary cross-shard table
+		// expansion loses that information. Only recognized tail stubs may
+		// cross this boundary. The runtime bridge still resolves the live OPD.
+		if (out.linked_ppu_imports)
+		{
+			for (const auto& stub : desc.materialize_sce_stubs(true))
+			{
+				if (stub.is_direct_hle && stub.fnid && *stub.module_name)
+					extra_direct_targets.push_back(stub.stub_pc);
+			}
+		}
 		if (const char* env = std::getenv("RPCS3_PPU_STATIC_CROSS_SHARD"); env && env[0] == '1')
 		{
 			extra_direct_targets.reserve(all_blocks.size() / 4);

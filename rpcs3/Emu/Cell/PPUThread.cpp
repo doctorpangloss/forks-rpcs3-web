@@ -4458,7 +4458,7 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 	}
 #endif
 
-	utils::frame_timing::pipeline::scope waiting("PPU park", id, cia, 0, 0, 50);
+	utils::frame_timing::pipeline::scope waiting("PPU park", id, cia, static_cast<u32>(old), static_cast<u32>(lr), 50);
 	state.wait(old);
 }
 

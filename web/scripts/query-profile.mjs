@@ -11,6 +11,7 @@
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --window-sec 30 --top 5
 //   --trailing-sec removes time from the end of that window, such as shutdown.
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702
+//   node web/scripts/query-profile.mjs run.cpuprofile --all-workers --cpu-report report.json --gameplay-start-flip 41 --gameplay-end-flip 160 --fifo-publisher 0x1000000
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702 --semaphore-address 0x20300580 --semaphore-span
 //   Add --min-flip-ms or --max-flip-ms to select frames by RSX flip interval.
 //   node web/scripts/query-profile.mjs report.json --reservation-waits replay.log --semaphore-address 0x20300580
@@ -129,6 +130,11 @@ function parseArgs(argv) {
       opts.semaphoreAddress = address;
     }
     else if (a === "--semaphore-span") opts.semaphoreSpan = true;
+    else if (a === "--fifo-publisher") {
+      opts.fifoPublisher = Number(argv[++i]);
+      if (!Number.isInteger(opts.fifoPublisher) || opts.fifoPublisher < 1 || opts.fifoPublisher > 0xffffffff)
+        throw new Error("--fifo-publisher requires a guest PPU thread ID");
+    }
     else if (a === "--reservation-waits") {
       const log = argv[++i];
       if (!log || log.startsWith("--")) throw new Error("--reservation-waits requires a replay log");
@@ -927,7 +933,7 @@ function intervalUnionUs(intervals) {
 
 // The capture ranks waits by duration. Select the union in time order,
 // clipping to the enclosing guest frame before converting to a host clock.
-function semaphoreIntervals(waits, startUs, endUs) {
+function clippedWaitIntervals(waits, startUs, endUs) {
   const intervals = [];
   let through = startUs;
   for (const stall of waits.sort((a, b) => a.startedUs - b.startedUs)) {
@@ -963,7 +969,7 @@ function summarizeReservationWaits(result, log, opts) {
       continue;
     }
     const waits = semaphoreStalls(timing).filter(stall => stall.address === opts.semaphoreAddress);
-    windows.push(...semaphoreIntervals(waits, previous.monotonicUs, timing.monotonicUs));
+    windows.push(...clippedWaitIntervals(waits, previous.monotonicUs, timing.monotonicUs));
   }
   if (!windows.length || windows.some(([begin, end]) => !Number.isFinite(begin) || !(end > begin))) {
     throw new Error("No matching RSX intervals with monotonic timestamps");
@@ -1289,7 +1295,8 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   if (opts.semaphoreSpan && opts.semaphoreAddress === undefined) {
     throw new Error("--semaphore-span requires --semaphore-address");
   }
-  const targetsPath = `${targetFile}.targets.json`;
+  // Ranked worker profiles share their base capture's clock calibration.
+  const targetsPath = `${targetFile.replace(/(\.cpuprofile)\.\d+$/, "$1")}.targets.json`;
   const meta = (opts.allWorkers || opts.cpuReport) && fs.existsSync(targetsPath)
     ? JSON.parse(fs.readFileSync(targetsPath, "utf8")) : undefined;
   if (opts.cpuReport) {
@@ -1320,7 +1327,17 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
       elapsedMs: Math.round(close - open),
       clockUncertaintyUs: Math.round(clock.uncertaintyUs),
     };
-    if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined) {
+    // Keep each Chrome worker separate. A guest ID selects time windows
+    // ending at its RSX publication, never a worker by CPU rank.
+    let publications, nextPublication = 0;
+    if (opts.fifoPublisher !== undefined) {
+      if (opts.semaphoreAddress !== undefined) throw new Error("Choose a FIFO publisher or a semaphore");
+      const pipeline = pipelineReport(result, opts);
+      if (!pipeline.summary.complete) throw new Error("FIFO publisher filtering requires a complete pipeline");
+      publications = pipeline.publishing.filter(e => e.thread === opts.fifoPublisher)
+        .map(e => ({ startedUs: e.begin, durationUs: e.end - e.begin }));
+    }
+    if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined || publications) {
       const timings = new Map((result.flipTimings ?? []).map(timing => [flip(timing), timing]));
       const intervals = [];
       let elapsedMs = 0;
@@ -1339,21 +1356,30 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
           semaphoreStalls(timing).filter(stall => stall.address === opts.semaphoreAddress);
         omittedSemaphores += timing.omittedSemaphores ?? 0;
         if (opts.semaphoreAddress !== undefined && !matched.length) continue;
-        if (!opts.semaphoreSpan) {
+        if (!opts.semaphoreSpan && !publications) {
           intervals.push([start * 1000 + clock.offsetUs, end * 1000 + clock.offsetUs]);
           elapsedMs += duration;
           selectedFlips++;
           continue;
         }
         const offset = end * 1000 - timing.monotonicUs + clock.offsetUs;
-        const spans = semaphoreIntervals(matched, timing.monotonicUs - duration * 1000, timing.monotonicUs);
+        const leftUs = timings.get(frame - 1).monotonicUs ?? timing.monotonicUs - duration * 1000;
+        let candidates = matched;
+        if (publications) {
+          while (nextPublication < publications.length &&
+            publications[nextPublication].startedUs + publications[nextPublication].durationUs <= leftUs) nextPublication++;
+          let i = nextPublication;
+          while (i < publications.length && publications[i].startedUs < timing.monotonicUs) i++;
+          candidates = publications.slice(nextPublication, i);
+        }
+        const spans = clippedWaitIntervals(candidates, leftUs, timing.monotonicUs);
         for (const [left, right] of spans) {
           intervals.push([left + offset, right + offset]);
           elapsedMs += (right - left) / 1000;
         }
         if (spans.length) selectedFlips++;
       }
-      if (!intervals.length) throw new Error("No measured flip intervals matched the duration or semaphore filters");
+      if (!intervals.length) throw new Error("No measured flip intervals matched the duration, publisher or semaphore filters");
       opts.flipIntervals = intervals;
       Object.assign(opts.profileWindow, {
         flips: selectedFlips,
@@ -1362,10 +1388,11 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
         maxFlipMs: opts.maxFlipMs,
         ...(opts.semaphoreAddress !== undefined && { semaphoreAddress: opts.semaphoreAddress, semaphoreSpan: !!opts.semaphoreSpan }),
         ...(opts.semaphoreSpan && { spans: intervals.length }),
+        ...(publications && { fifoPublisher: opts.fifoPublisher, spans: intervals.length }),
         ...(opts.semaphoreAddress !== undefined && omittedSemaphores > 0 && { omittedSemaphores }),
       });
     }
-  } else if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined) {
+  } else if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined || opts.fifoPublisher !== undefined) {
     throw new Error("CPU profile flip filtering requires --cpu-report");
   }
   if (opts.allWorkers && meta) {

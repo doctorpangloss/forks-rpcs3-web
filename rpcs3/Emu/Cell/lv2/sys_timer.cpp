@@ -1,5 +1,23 @@
 #include "stdafx.h"
 #include "sys_timer.h"
+#ifdef __EMSCRIPTEN__
+#include "web_timer.h"
+#include "Utilities/FrameTiming.h"
+#include <emscripten.h>
+
+static bool s_web_timer_deadlines = false;
+static bool s_web_zero_yield = false;
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_enable_zero_yield()
+{
+	s_web_zero_yield = true;
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_enable_timer_deadlines()
+{
+	// Set once, before booting guest workers.
+	s_web_timer_deadlines = true;
+}
+#endif
 
 #include "Emu/IdManager.h"
 #include "Emu/Cell/ErrorCodes.h"
@@ -454,14 +472,24 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 	sys_timer.trace("sys_timer_usleep(sleep_time=0x%llx)", sleep_time);
 
 #ifdef __EMSCRIPTEN__
-	if (sleep_time < 100)
+	const u64 requested = sleep_time;
+	if (s_web_zero_yield) [[unlikely]]
 	{
-		// std::this_thread::yield() is a no-op on WebAssembly pthread workers and does not
-		// yield in the LV2 PPU scheduler (g_ppu) or notify SPU reservation waiters.
-		// Clamp tiny/zero usleep polling calls so runnable PPU/SPU workers can make progress
-		// without hammering lv2_obj::g_mutex millions of times.
-		sleep_time = 100;
+		static thread_local web_timer::yield_budget budget;
+		if (budget.try_yield(requested))
+		{
+			// Native RPCS3 yields here. Wasm's host yield is a no-op.
+			// Use the same handoff and wakeup rules as sys_ppu_thread_yield,
+			// retaining sys_timer_usleep's return value.
+			utils::frame_timing::pipeline::scope timer("PPU usleep", ppu.id, ppu.cia, 0, 0);
+			if (lv2_obj::yield(ppu))
+				budget.misses = 0;
+			else
+				lv2_obj::notify_all();
+			return CELL_OK;
+		}
 	}
+	sleep_time = web_timer::request_us(requested, s_web_timer_deadlines);
 #endif
 
 	if (sleep_time)
@@ -478,7 +506,16 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 			sleep_time = std::max<u64>(1, utils::sub_saturate<u64>(sleep_time, -add_time));
 		}
 
-		lv2_obj::sleep(ppu, g_cfg.core.sleep_timers_accuracy < sleep_timers_accuracy_level::_usleep ? sleep_time : 0);
+		bool register_deadline = g_cfg.core.sleep_timers_accuracy < sleep_timers_accuracy_level::_usleep;
+#ifdef __EMSCRIPTEN__
+		// Count time spent changing the runnable queue against the guest's
+		// deadline. wait_timeout checks end_time before parking and preserves
+		// clock scaling, stop/retry and the normal LV2 wakeup protocol.
+		register_deadline |= web_timer::short_deadline(requested, sleep_time, s_web_timer_deadlines);
+		utils::frame_timing::pipeline::scope timer("PPU usleep", ppu.id, ppu.cia,
+			static_cast<u32>(std::min<u64>(requested, UINT32_MAX)), static_cast<u32>(std::min<u64>(sleep_time, UINT32_MAX)));
+#endif
+		lv2_obj::sleep(ppu, register_deadline ? sleep_time : 0);
 
 		if (!lv2_obj::wait_timeout(sleep_time, &ppu, true, true))
 		{

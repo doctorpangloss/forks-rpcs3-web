@@ -192,6 +192,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         recorder?.batch(event.data.frameTimings);
         flipTimings.push(...event.data.frameTimings.frames);
         timingDrops = event.data.frameTimings.dropped;
+        if (event.data.type === "runtime-timings") return;
       }
       if (options.progressEvery > 0 && event.data?.type === "runtime-progress" && performance.now() - lastProgressLog >= 30_000) {
         lastProgressLog = performance.now();
@@ -476,6 +477,9 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       pipelineEnd: options.pipelineEnd,
       spuDispatchCache: options.spuDispatchCache !== false,
       spuExecutionSlices: options.spuExecutionSlices !== false,
+      directReservationWait: options.directReservationWait === true,
+      ppuTimerDeadlines: options.ppuTimerDeadlines === true,
+      ppuZeroYield: options.ppuZeroYield === true,
       spuPortableCalls: options.spuPortableCalls === true,
       wasmRegions: options.strictAot === true ? options.wasmRegions : options.wasmRegions === true,
       dumpSurfaces: options.dumpSurfaces === true,

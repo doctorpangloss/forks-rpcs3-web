@@ -15,6 +15,8 @@ namespace ps3recomp
 		bool inline_writes = false;
 		bool paged_memory = false;
 		bool unary_swizzles = true;
+		bool simd_ppu_spills = false;
+		bool group_ppu_reads = false;
 		bool optimize_ir = true;
 		bool static_lib = false;
 	};
@@ -40,6 +42,8 @@ namespace ps3recomp
 		uint32_t total_hle_calls = 0;
 		uint32_t total_inline_vm_stores = 0;
 		uint32_t total_ordered_vm_reads = 0;
+		uint32_t total_simd_spills = 0;
+		uint32_t total_grouped_reads = 0;
 		uint32_t total_jump_tables = 0;
 		uint32_t total_region_links = 0;
 		// Populated when CompileOptions::static_lib is true.

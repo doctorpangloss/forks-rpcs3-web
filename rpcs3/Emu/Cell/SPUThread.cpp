@@ -47,6 +47,9 @@
 #include "util/simd.hpp"
 #include "util/sysinfo.hpp"
 #include "util/serialization.hpp"
+#ifdef RPCS3_WEB_JSPI
+#include "util/web_reservation_wait.hpp"
+#endif
 
 #ifdef RPCS3_WEB_JSPI
 #include <emscripten.h>
@@ -4362,6 +4365,17 @@ waitpkg_func static void __tpause(u32 cycles, u32 cstate)
 namespace vm
 {
 	std::array<atomic_t<reservation_waiter_t, 128>, 1024> g_resrv_waiters_count{};
+#ifdef RPCS3_WEB_JSPI
+	// Called during configuration, before starting any guest workers. The
+	// table lives for the lifetime of this core, including state restores.
+	extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_enable_reservation_wait()
+	{
+		static_assert(offsetof(reservation_waiter_t, wait_flag) == 0);
+		static_assert(sizeof(g_resrv_waiters_count[0]) == web_wait::reservation_table::stride);
+		static_assert(std::tuple_size_v<decltype(g_resrv_waiters_count)> == web_wait::reservation_table::count);
+		web_wait::reservations.base.store(reinterpret_cast<std::uintptr_t>(&g_resrv_waiters_count[0].raw().wait_flag));
+	}
+#endif
 }
 
 void do_cell_atomic_128_store(u32 addr, const void* to_write);

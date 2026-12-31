@@ -58,7 +58,10 @@ test("the signal worker's earlier activity excludes peers and nested waits", () 
     ["SPU event wait", 2, 9500, 11000, 128, 1024, 7],
     ["SPU event wait", 3, 7500, 12500, 128, 1024, 7],
     ["PPU ready count", 11, 9200, 9200, 256, 3, 1],
-    ["PPU ready count", 11, 10000, 10000, 128, 3, 1]);
+    ["PPU ready count", 11, 10000, 10000, 128, 3, 1],
+    ["fifoEmpty", 0, 2000, 4000, 0, 0, 0], ["RSX notify", 11, 3400, 3400, 0x1000, 0, 0],
+    ["PPU park", 11, 7500, 9300, 44, 32, 1], ["PPU park", 12, 8100, 11800, 50, 32, 2],
+    ["PPU usleep", 11, 10000, 14000, 56, 10, 100]);
   const { summary } = pipelineReport(result);
   const before = summary.signalWorkerBeforeDispatchMs;
   assert.equal(before.interval.mean, 4);
@@ -69,6 +72,12 @@ test("the signal worker's earlier activity excludes peers and nested waits", () 
   assert.equal(line.beforeDispatchTotalMs, 1.5);
   assert.equal(line.afterReadyWithinTotalMs, 1);
   assert.deepEqual(summary.readyCounts.find(e => e.address === "0x80").values, { 3: 1 });
+  assert.deepEqual(summary.readyCounts.find(e => e.address === "0x80").writers, { "0xb": 1 });
+  const [ppu] = summary.fifoNotifications;
+  assert.equal(ppu.duringSignalJobLeadMs.park.mean, 1.3);
+  assert.equal(ppu.duringSignalJobLeadMs.timer.mean, 2);
+  assert.equal(ppu.duringSignalJobLeadMs.unclassified.mean, .7);
+  assert.deepEqual(ppu.parksBeforeSignalJob.map(p => [p.key, p.overlapMsPerFrame]), [["0x2c", .65]]);
   assert.equal(line.firstReadyStoreToReturnMs.mean, 1.75);
 });
 
@@ -89,22 +98,53 @@ test("only the notifying thread is counted in the FIFO publisher breakdown", () 
     ["PPU sample", 12, 3100, 3100, 88, 0, 16],
     ["PPU ready count", 11, 3400, 3400, 128, 8, 3], ["PPU ready count", 11, 3950, 3950, 128, 8, 3],
     ["PPU HLE", 11, 1500, 3000, 7, 0, 0], ["PPU HLE", 12, 1000, 3100, 8, 0, 0],
+    ["PPU park", 11, 3500, 4200, 0x100, 0, 0], ["PPU park", 12, 2000, 3900, 0x200, 0, 0],
     ["RSX notify", 11, 3900, 3900, 0x1000, 0, 0]);
   const symbols = pipelineSymbols({ modules: [{ imports: [
     { fnid: 7, module: "cellSpurs", name: "ready" }, { fnid: 7, module: "test", name: "ready" },
   ] }] });
   const { summary } = pipelineReport(result, {}, symbols);
   const [source] = summary.fifoNotifications;
+  assert.deepEqual(summary.ppuHleByThread.map(t => [t.thread, t.spans, t.calls[0].key]),
+    [["0xc", 1, "0x8"], ["0xb", 1, "0x7"]]);
   assert.equal(source.hleInFifo.length, 1);
   assert.equal(source.hleInFifo[0].symbol, "cellSpurs.ready / test.ready");
   assert.equal(source.hleInFifo[0].overlapMsPerFrame, .5);
   assert.equal(source.afterNotifyMs.mean, .1);
   assert.equal(source.beforeNotifyMs.interval.mean, 1.9);
   assert.equal(source.beforeNotifyMs.hle.mean, 1);
-  assert.equal(source.beforeNotifyMs.unclassified.mean, .9);
+  assert.equal(source.beforeNotifyMs.unclassified.mean, .5);
+  assert.deepEqual(source.parksBeforeNotify.map(p => [p.key, p.overlapMsPerFrame]), [["0x100", .2]]);
   assert.equal(source.publisherSamples, 1);
   assert.deepEqual(source.readyStoresBeforeNotify, [{ address: "0x80", workload: 3, count: 1 }]);
   assert.deepEqual(source.publisherLocations, [{ pc: "0x2c", lr: "0x10", count: 1 }]);
+});
+
+test("PPU timer deadlines, contention and return from a unique LV2 wake stay separate", () => {
+  const result = fixture();
+  result.pipeline.events.push(["fifoEmpty", 0, 2000, 6000, 0, 0, 0],
+    ["PPU usleep", 11, 2000, 2200, 44, 10, 100], ["PPU usleep", 12, 2000, 3200, 44, 10, 100],
+    ["PPU park", 11, 2200, 4100, 44, 32, 1], ["LV2 runnable", 8, 2300, 2300, 12, 0, 0],
+    ["LV2 runnable", 3, 3800, 3800, 11, 0, 0], ["PPU park", 11, 4200, 4900, 44, 32, 1],
+    ["LV2 runnable", 8, 4300, 4300, 11, 0, 0], ["LV2 runnable", 8, 4800, 4800, 11, 0, 0],
+    ["RSX notify", 11, 5000, 5000, 0x1000, 0, 0]);
+  const data = pipelineReport(result);
+  const { scheduler, beforeNotifyMs } = data.summary.fifoNotifications[0];
+  assert.deepEqual(data.events.filter(e => e.name === "PPU park").map(e => e.runnableAt), [3800, undefined]);
+  assert.equal(beforeNotifyMs.timer.mean, .2);
+  assert.equal(scheduler.timers[0].requestedUs, 10);
+  assert.equal(scheduler.timers[0].effectiveUs, 100);
+  assert.equal(scheduler.timers[0].durationMs.count, 1);
+  assert.equal(scheduler.timers[0].beforeNotifyMsPerFrame, .1);
+  assert.equal(scheduler.parks[0].durationMs.count, 2);
+  assert.equal(scheduler.parks[0].matched, 1);
+  assert.equal(scheduler.parks[0].beforeRunnableMs.mean, 1.6);
+  assert.equal(scheduler.parks[0].runnableToReturnMs.mean, .3);
+  result.pipeline.events.push(["PPU usleep", 11, 4900, 5700, 44, 0, 0]);
+  const timers = pipelineReport(result).summary.fifoNotifications[0].scheduler.timers;
+  assert.equal(timers.find(e => e.requestedUs === 0).beforeNotifyMsPerFrame, .05);
+  result.pipeline.dropped = 1;
+  assert.equal(pipelineReport(result).summary.fifoNotifications[0].scheduler.parks[0].matched, 0);
 });
 
 test("an ambiguous or stale write never becomes a causal link", () => {
@@ -158,9 +198,19 @@ test("standalone timeline supports frame selection and zoom", { skip: !process.e
   const page = await browser.newPage();
   const errors = [];
   page.on("pageerror", e => errors.push(e.message));
-  await page.setContent(pipelineHtml(pipelineReport(fixture())));
+  const capture = fixture();
+  capture.pipeline.events.push(["fifoEmpty", 0, 1000, 5700, 0, 0, 0],
+    ["PPU park", 11, 2000, 5000, 44, 32, 1], ["LV2 runnable", 8, 4700, 4700, 11, 0, 0],
+    ["RSX notify", 11, 5500, 5500, 0, 0, 0], ["PPU usleep", 12, 3000, 4500, 44, 10, 100]);
+  await page.setContent(pipelineHtml(pipelineReport(capture)));
   await page.click("#prev");
   assert.match(await page.textContent("#sample"), /Frame 6 /);
+  assert.match(await page.textContent("#producer"), /PPU 0xb.*Before LV2 wake 2.70 ms.*Runnable to resume 0.30 ms/);
+  const focused = await page.locator("#time").evaluate(canvas => canvas.height);
+  await page.click("#focus");
+  assert.ok(await page.locator("#time").evaluate(canvas => canvas.height) > focused);
+  await page.click("#ppu");
+  assert.equal(await page.textContent("#producer"), "");
   await page.click("#plus");
   assert.match(await page.textContent("#sample"), /View 7.25 ms/);
   await page.click("#mean");

@@ -58,6 +58,58 @@ function producerTime(events, threadWindows, categories) {
   return Object.fromEntries(Object.entries(values).map(([key, spans]) => [key, stats(spans)]));
 }
 
+const ppuStates = {
+  queueWait: e => e.name === "PPU queue wait", park: e => e.name === "PPU park",
+  timer: e => e.name === "PPU usleep", hle: e => e.name === "PPU HLE", slice: e => e.name === "PPU slice",
+};
+
+// A timer returns before the scheduler lets the PPU resume guest execution.
+// Split only a park containing one unambiguous runnable transition for this
+// thread. A timer and a later park at the same PC are separate populations.
+function schedulerStats(byName, thread, top, start, stop, dropped, publishing, frameCount) {
+  const timers = new Map(), parks = new Map();
+  const signals = (byName.get("LV2 runnable") ?? []).filter(e => hex(e.key) === thread);
+  let next = 0;
+  for (const e of byName.get("PPU usleep") ?? []) {
+    if (hex(e.thread) !== thread) continue;
+    const key = [e.key, e.value, e.site].join("/");
+    if (!timers.has(key)) timers.set(key, {
+      pc: hex(e.key), requestedUs: e.value, effectiveUs: e.site, spans: [], inFifo: 0,
+    });
+    const row = timers.get(key);
+    row.spans.push(e.end - e.begin);
+    // Publishing intervals only cover time before this thread notified
+    // RSX. A sleep may straddle a publication or a frame boundary.
+    while (next < publishing.length && publishing[next].end <= e.begin) next++;
+    let endIndex = next;
+    while (endIndex < publishing.length && publishing[endIndex].begin < e.end) endIndex++;
+    row.inFifo += covered(publishing.slice(next, endIndex), e.begin, e.end);
+  }
+  let i = 0;
+  for (const e of byName.get("PPU park") ?? []) {
+    if (hex(e.thread) !== thread) continue;
+    const key = [e.key, e.value].join("/");
+    if (!parks.has(key)) parks.set(key, { pc: hex(e.key), state: hex(e.value), spans: [], blocked: [], runnable: [] });
+    const row = parks.get(key);
+    row.spans.push(e.end - e.begin);
+    while (i < signals.length && signals[i].begin < e.begin) i++;
+    if (!dropped && e.begin >= start && e.end <= stop &&
+        i < signals.length && signals[i].begin < e.end && !(signals[i + 1]?.begin < e.end)) {
+      // Attach the same split to the exported timeline. A second mark, a
+      // truncated interval or missing events leave the park unsplit.
+      e.runnableAt = signals[i].begin;
+      row.blocked.push(signals[i].begin - e.begin);
+      row.runnable.push(e.end - signals[i].begin);
+    }
+  }
+  const ranked = groups => [...groups.values()].map(({ spans, blocked, runnable, inFifo, ...row }) => ({
+    ...row, totalMs: ms(spans.reduce((a, b) => a + b, 0)), durationMs: stats(spans),
+    ...(inFifo != null && { beforeNotifyMsPerFrame: ms(inFifo / frameCount) }),
+    ...(blocked && { matched: blocked.length, beforeRunnableMs: stats(blocked), runnableToReturnMs: stats(runnable) }),
+  })).sort((a, b) => b.totalMs - a.totalMs).slice(0, top);
+  return { timers: ranked(timers), parks: ranked(parks) };
+}
+
 // Both ready-count banks occupy the first reservation line of CellSpurs.
 // A store can wake several SPUs and can race the return from RdEventStat.
 // Report coincidence on that line, never assign a workload to a wake.
@@ -239,6 +291,18 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   const fifo = visible.filter(isFifo);
   const jobsInFifo = rank(jobs, fifo);
   const hleInFifo = rank(byName.get("PPU HLE") ?? [], fifo);
+  // An expensive background caller can be running throughout an empty FIFO.
+  // Keep the guest thread ID when reporting observed HLE spans. Short calls
+  // below the recording threshold are counted by the separate import probe.
+  const hleThreads = new Map();
+  for (const e of byName.get("PPU HLE") ?? []) {
+    if (!hleThreads.has(e.thread)) hleThreads.set(e.thread, []);
+    hleThreads.get(e.thread).push(e);
+  }
+  const ppuHleByThread = [...hleThreads].map(([thread, rows]) => ({
+    thread: hex(thread), spans: rows.length, coveredMs: ms(covered(rows, start, stop)),
+    calls: rank(rows, [{ begin: start, end: stop }]),
+  })).sort((a, b) => b.coveredMs - a.coveredMs);
   const current = new Map();
   let indexJob = 0;
   for (const l of links) {
@@ -260,11 +324,12 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   for (const store of byName.get("PPU ready count") ?? []) {
     const key = identity(store.key, store.site);
     if (!workloadStores.has(key)) workloadStores.set(key, {
-      address: hex(store.key), workload: store.site, count: 0, values: {},
+      address: hex(store.key), workload: store.site, count: 0, values: {}, writers: {},
     });
     const row = workloadStores.get(key);
     row.count++;
     row.values[store.value] = (row.values[store.value] ?? 0) + 1;
+    row.writers[hex(store.thread)] = (row.writers[hex(store.thread)] ?? 0) + 1;
   }
   const readyCounts = [...workloadStores.values()].sort((a, b) => b.count - a.count).slice(0, top);
   for (const release of releases) {
@@ -296,11 +361,19 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   }
   const fifoNotifications = Object.entries(fifoPublishers).map(([thread, info]) => ({
     thread, count: info.count, addresses: info.addresses, afterNotifyMs: stats(info.afterNotify),
-    beforeNotifyMs: producerTime(visible, info.publishing, {
-      queueWait: e => e.name === "PPU queue wait", park: e => e.name === "PPU park",
-      hle: e => e.name === "PPU HLE", slice: e => e.name === "PPU slice",
-    }),
+    scheduler: schedulerStats(byName, thread, top, start, stop, dropped, info.publishing, frames.length),
+    beforeNotifyMs: producerTime(visible, info.publishing, ppuStates),
+    // The RSX can also wait on an SPU while the PPU submits work for
+    // another frame. Preserve the PPU lane during that interval. This
+    // measures overlap and does not infer a dispatch from a ready store.
+    duringSignalJobLeadMs: producerTime(visible, beforeDispatch.map(w => ({ ...w, thread: Number(thread) })), ppuStates),
+    parksBeforeSignalJob: rank((byName.get("PPU park") ?? []).filter(e => hex(e.thread) === thread),
+      beforeDispatch).filter(group => group.overlapMsPerFrame > 0),
     hleInFifo: rank((byName.get("PPU HLE") ?? []).filter(e => hex(e.thread) === thread), info.hle),
+    // CIA identifies where the producer stopped. Filter by the same guest
+    // thread and clip the stall to the time *before* its publication.
+    parksBeforeNotify: rank((byName.get("PPU park") ?? []).filter(e => hex(e.thread) === thread),
+      info.publishing).filter(group => group.overlapMsPerFrame > 0),
   }));
   for (const source of fifoNotifications) {
     const intervals = fifoPublishers[source.thread].publishing;
@@ -328,8 +401,9 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   return {
     summary: { first, last, dropped, complete: !dropped, maxQueueDepth, frameMs, releases, spansMs, longest,
       jobsInWait, jobsInFifo, signalJobs, signalWorkerBeforeDispatchMs, reservationWaits, readyCounts,
-      hleInFifo, fifoNotifications, queueWake, landmarks },
+      hleInFifo, ppuHleByThread, fifoNotifications, queueWake, landmarks },
     frames, events: visible, links, wakes,
+    publishing: Object.values(fifoPublishers).flatMap(owner => owner.publishing).sort((a, b) => a.begin - b.begin),
   };
 }
 

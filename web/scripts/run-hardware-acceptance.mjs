@@ -36,6 +36,9 @@ import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runti
 //   RPCS3_SPU_RESERVATION_TRACE_US=100  Trace SPU reservation waits at least this long when SPU profiling starts
 //   RPCS3_SPURS_JOB_CHAIN_HLE=0   Run the firmware job-chain constructor through guest AOT
 //   RPCS3_SPURS_HANDLER_HLE=1      Use the host PPU scheduler for resource-backed SPURS
+//   RPCS3_DIRECT_RESERVATION_WAIT=1   Park SPU workers on the VM generation changed by PPU stores
+//   RPCS3_PPU_TIMER_DEADLINES=1   Use LV2 deadlines for short positive sys_timer_usleep requests
+//   RPCS3_PPU_ZERO_YIELD=1        Try LV2 yield before falling back to a timed sleep for zero requests
 //   RPCS3_SPURS_FIRMWARE_AOT=1     Use the offline firmware provider for cellSpurs exports
 //   RPCS3_FIBER_CONTEXT_HLE=0     Execute Cell Fiber context routines through guest AOT
 //   RPCS3_SPU_SINGLE_BLOCK=1   Dispatch one compiled SPU entry at a time for fault isolation
@@ -298,6 +301,9 @@ const runOptions = {
   spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",
   spuDispatchCache: env.RPCS3_SPU_DISPATCH_CACHE !== "0",
   spuExecutionSlices: env.RPCS3_SPU_EXECUTION_SLICES === "1",
+  directReservationWait: env.RPCS3_DIRECT_RESERVATION_WAIT === "1",
+  ppuTimerDeadlines: env.RPCS3_PPU_TIMER_DEADLINES === "1",
+  ppuZeroYield: env.RPCS3_PPU_ZERO_YIELD === "1",
   spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
   frameTiming: env.RPCS3_FRAME_TIMING === "1" ? "waits"
     : ["waits", "readback", "pipeline"].includes(env.RPCS3_FRAME_TIMING) ? env.RPCS3_FRAME_TIMING

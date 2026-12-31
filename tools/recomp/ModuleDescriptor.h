@@ -152,6 +152,14 @@ namespace ps3recomp
 				const bool lis = (instructions[0] & 0xffff0000u) == 0x3d800000u &&
 					(instructions[1] & 0xffff0000u) == 0x818c0000u && is_tail(2);
 				if (!li_oris && !lis) continue;
+				if (!is_relocatable_wasm)
+				{
+					// The branch target is not sufficient. Verify the slot
+					// actually dereferenced by the stub, including signed D-form LO.
+					const unsigned hi = li_oris ? 1 : 0;
+					const uint32_t slot = (instructions[hi] << 16) + static_cast<int16_t>(instructions[hi + 1]);
+					if (slot != st.faddr) continue;
+				}
 				out.push_back(wasm_codegen::sce_stub_entry{
 					st.stub_pc - stub_base,
 					st.faddr - import_base,

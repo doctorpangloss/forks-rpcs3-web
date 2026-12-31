@@ -104,10 +104,17 @@ namespace
 			return false;
 		}
 		const auto exits = opts.direct_exits ? wasm_codegen::lower_spu_dispatch_returns(*module) : 0;
+		wasm_codegen::set_active_sce_stubs(opts.stubs);
+		unsigned stub_calls = 0;
 		if (opts.regions || opts.stubs_only || opts.inline_reads || opts.inline_writes)
 		{
 			wasm_codegen::mark_nocapture_helpers(*module);
 			wasm_codegen::preserve_ordered_vm_reads(*module);
+			// Match the offline compiler. The translator's original call
+			// operands and register stores are still visible before O3.
+			stub_calls = wasm_codegen::lower_import_stub_calls(*module);
+			for (auto& fn : *module)
+				wasm_codegen::ensure_check_flushes_entry_gprs(fn);
 		}
 		if (opts.optimize_ir && tm)
 		{
@@ -132,8 +139,6 @@ namespace
 				llvm_opt::optimize_module(*module, tm, ppu_llvm_optimization::o3);
 			}
 		}
-		wasm_codegen::set_active_sce_stubs(opts.stubs);
-		const auto stub_calls = (opts.regions || opts.stubs_only || opts.inline_reads || opts.inline_writes) ? wasm_codegen::lower_import_stub_calls(*module) : 0;
 		const auto sc_calls = (opts.regions || opts.inline_reads || opts.inline_writes) ? wasm_codegen::lower_syscall_continuations(*module) : 0;
 		const auto stats = opts.regions
 			? wasm_codegen::form_regions(*module)

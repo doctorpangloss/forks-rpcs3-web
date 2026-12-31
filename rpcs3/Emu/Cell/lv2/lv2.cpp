@@ -1,4 +1,5 @@
 #include "stdafx.h"
+#include "Utilities/FrameTiming.h"
 #include <shared_mutex>
 #include "Emu/System.h"
 #include "Emu/system_config.h"
@@ -1885,6 +1886,13 @@ void lv2_obj::schedule_all(u64 current_time)
 
 				target->start_time = 0;
 
+#ifdef RPCS3_WEB
+				if (utils::frame_timing::pipeline::enabled()) [[unlikely]]
+				{
+					const auto* sender = cpu_thread::get_current();
+					utils::frame_timing::pipeline::mark("LV2 runnable", sender ? sender->id : 0, target->id);
+				}
+#endif
 				if ((target->state.fetch_op(AOFN(x += cpu_flag::signal, x -= cpu_flag::suspend, x-= remove_yield, void())) & (cpu_flag::wait + cpu_flag::signal)) != cpu_flag::wait)
 				{
 					continue;

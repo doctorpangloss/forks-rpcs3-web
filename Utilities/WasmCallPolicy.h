@@ -611,7 +611,8 @@ namespace wasm_codegen
 			// functions straight from recompiled PPU code without @__hle_call_fnid,
 			// OPD checks, cache lookups, or ppu_intrp_func_t trampolines.
 			llvm::Value* ret_pc = nullptr;
-			if (!is_relocatable_wasm && direct_stub && direct_stub->is_direct_hle && context_ty)
+			if (!is_relocatable_wasm && direct_stub && direct_stub->is_direct_hle && context_ty &&
+				direct_stub->module_name && llvm::StringRef(direct_stub->module_name) == "sysPrxForUser")
 			{
 				const auto emit_direct_call = [&](const char* sym, llvm::ArrayRef<llvm::Type*> arg_tys, llvm::ArrayRef<llvm::Value*> args) -> llvm::Value*
 				{
@@ -691,21 +692,22 @@ namespace wasm_codegen
 			auto* unwind_bb = llvm::BasicBlock::Create(ctx, "hle_x", &function);
 
 			llvm::Function* direct_lr_fn = (!is_relocatable_wasm && const_lr)
-				? module.getFunction(llvm::formatv("__0x{0:x}", const_lr).str())
+				? module.getFunction(llvm::formatv("__{0:x}", const_lr).str())
 				: nullptr;
+			llvm::BasicBlock* local_return = nullptr;
 			if (!direct_lr_fn && !is_relocatable_wasm && const_lr)
 			{
-				const std::string bb_name = llvm::formatv("__bb_0x{0:x}", const_lr).str();
-				for (const auto& bb : function)
+				const std::string bb_name = llvm::formatv("__bb_{0:x}", const_lr).str();
+				for (auto& bb : function)
 				{
-					if (bb.getName() == bb_name)
+					if (bb.getName() == bb_name && bb.phis().empty())
 					{
-						direct_lr_fn = &function;
+						local_return = &bb;
 						break;
 					}
 				}
 			}
-			if (direct_lr_fn && !direct_lr_fn->isDeclaration())
+			if (local_return || (direct_lr_fn && !direct_lr_fn->isDeclaration()))
 			{
 				auto* direct_bb = llvm::BasicBlock::Create(ctx, "hle_d", &function);
 				auto* chk_bb = llvm::BasicBlock::Create(ctx, "hle_chk", &function);
@@ -716,20 +718,32 @@ namespace wasm_codegen
 				llvm::IRBuilder<> ird(direct_bb);
 				auto* d_gep_cia = ird.CreateInBoundsGEP(context_ty, function.getArg(1), {ird.getInt32(0), ird.getInt32(166)});
 				ird.CreateAlignedStore(ird.getInt32(const_lr), d_gep_cia, llvm::Align(4));
-				auto* d_gep0 = ird.CreateInBoundsGEP(context_ty, function.getArg(1), {ird.getInt32(0), ird.getInt32(3)});
-				auto* d_r0 = ird.CreateAlignedLoad(i64_ty, d_gep0, llvm::Align(8), "hle_dr0");
-				auto* d_gep1 = ird.CreateInBoundsGEP(context_ty, function.getArg(1), {ird.getInt32(0), ird.getInt32(4)});
-				auto* d_r1 = ird.CreateAlignedLoad(i64_ty, d_gep1, llvm::Align(8), "hle_dr1");
-				auto* d_gep2 = ird.CreateInBoundsGEP(context_ty, function.getArg(1), {ird.getInt32(0), ird.getInt32(5)});
-				auto* d_r2 = ird.CreateAlignedLoad(i64_ty, d_gep2, llvm::Align(8), "hle_dr2");
-				auto* d_call = ird.CreateCall(direct_lr_fn, {
-					function.getArg(0), function.getArg(1), function.getArg(2), function.getArg(3),
-					d_r0, d_r1, d_r2
-				});
-				d_call->setTailCallKind(llvm::CallInst::TCK_MustTail);
-				d_call->addParamAttr(0, nocap);
-				d_call->addParamAttr(1, nocap);
-				ird.CreateRetVoid();
+				if (local_return)
+				{
+					// The translator reloads committed registers at every local
+					// block. Re-entering the prologue with a self call can replay
+					// the outer stack pointer on an interrupted continuation.
+					auto* state = ird.CreateStructGEP(context_ty, function.getArg(1), 1);
+					auto* pending = ird.CreateAlignedLoad(i32_ty, state, llvm::Align(4), true);
+					ird.CreateCondBr(ird.CreateIsNull(pending), local_return, unwind_bb);
+				}
+				else
+				{
+					auto* d_gep0 = ird.CreateInBoundsGEP(context_ty, function.getArg(1), {ird.getInt32(0), ird.getInt32(3)});
+					auto* d_r0 = ird.CreateAlignedLoad(i64_ty, d_gep0, llvm::Align(8), "hle_dr0");
+					auto* d_gep1 = ird.CreateInBoundsGEP(context_ty, function.getArg(1), {ird.getInt32(0), ird.getInt32(4)});
+					auto* d_r1 = ird.CreateAlignedLoad(i64_ty, d_gep1, llvm::Align(8), "hle_dr1");
+					auto* d_gep2 = ird.CreateInBoundsGEP(context_ty, function.getArg(1), {ird.getInt32(0), ird.getInt32(5)});
+					auto* d_r2 = ird.CreateAlignedLoad(i64_ty, d_gep2, llvm::Align(8), "hle_dr2");
+					auto* d_call = ird.CreateCall(direct_lr_fn, {
+						function.getArg(0), function.getArg(1), function.getArg(2), function.getArg(3),
+						d_r0, d_r1, d_r2
+					});
+					d_call->setTailCallKind(llvm::CallInst::TCK_MustTail);
+					d_call->addParamAttr(0, nocap);
+					d_call->addParamAttr(1, nocap);
+					ird.CreateRetVoid();
+				}
 			}
 			else
 			{
@@ -1014,10 +1028,10 @@ namespace wasm_codegen
 			auto* cont_bb = llvm::BasicBlock::Create(ctx, "sc_c", &function);
 			auto* unwind_bb = llvm::BasicBlock::Create(ctx, "sc_x", &function);
 
-			llvm::Function* next_fn = module.getFunction(llvm::formatv("__0x{0:x}", next_pc).str());
+			llvm::Function* next_fn = module.getFunction(llvm::formatv("__{0:x}", next_pc).str());
 			if (!next_fn && !is_reloc_sc)
 			{
-				const std::string bb_name = llvm::formatv("__bb_0x{0:x}", next_pc).str();
+				const std::string bb_name = llvm::formatv("__bb_{0:x}", next_pc).str();
 				for (const auto& bb : function)
 				{
 					if (bb.getName() == bb_name)
@@ -1602,9 +1616,90 @@ namespace wasm_codegen
 	// function cannot suppress the fast path in the rest of the shard.
 	inline constexpr std::size_t max_guarded_vm_sites_per_kind = 1024;
 
+	// Group independent D-form reads before expanding the scalar diamonds.
+	// A single page lookup covers a span, including negative offsets and
+	// out-of-order register restores. Keep every load volatile and in order.
+	// Stores cannot share this check: reservations can revoke their permission.
+	inline unsigned inline_paged_read_run(llvm::ArrayRef<llvm::CallInst*> calls,
+		llvm::Type* pages_ty, llvm::Value* pages, llvm::MDNode* table_tag, llvm::MDNode* ram_tag)
+	{
+		if (calls.size() < 3) return 0;
+		auto* first = calls.front();
+		auto* bb = first->getParent();
+		auto* fn = bb->getParent();
+		auto& ctx = fn->getContext();
+		const auto split_ea = [](llvm::Value* ea) -> std::pair<llvm::Value*, uint32_t>
+		{
+			if (auto* add = llvm::dyn_cast<llvm::BinaryOperator>(ea); add && add->getOpcode() == llvm::Instruction::Add)
+			{
+				if (auto* k = llvm::dyn_cast<llvm::ConstantInt>(add->getOperand(1)))
+					return {add->getOperand(0), static_cast<uint32_t>(k->getZExtValue())};
+			}
+			return {ea, 0};
+		};
+		const auto [base, initial] = split_ea(first->getArgOperand(0));
+		llvm::SmallVector<int32_t, 16> offsets;
+		int64_t low = 0, high = 0;
+		bool check_raw_spu = false;
+		auto* cursor = static_cast<llvm::Instruction*>(first);
+		for (auto* call : calls.take_front(32))
+		{
+			if (call->getParent() != bb) break;
+			const auto [root, displacement] = split_ea(call->getArgOperand(0));
+			if (root != base) break;
+			// Never bypass an ordered read, another helper, a context access,
+			// a fence or an instruction which might not return.
+			while (cursor != call && !cursor->mayReadOrWriteMemory() && llvm::isSafeToSpeculativelyExecute(cursor))
+				cursor = cursor->getNextNode();
+			if (cursor != call) break;
+			const int64_t offset = static_cast<int32_t>(displacement - initial);
+			const unsigned width = call->getType()->getIntegerBitWidth() / 8;
+			if (std::max(high, offset + width) - std::min(low, offset) > 4096) break;
+			low = std::min(low, offset);
+			high = std::max(high, offset + width);
+			check_raw_spu |= width == 4;
+			offsets.push_back(static_cast<int32_t>(offset));
+			cursor = call->getNextNode();
+		}
+		if (offsets.size() < 3) return 0;
+
+		auto* merge = bb->splitBasicBlock(first, "vmrun.cont");
+		auto* fast = llvm::BasicBlock::Create(ctx, "vmrun.fast", fn, merge);
+		auto* slow = llvm::BasicBlock::Create(ctx, "vmrun.slow", fn, merge);
+		bb->getTerminator()->eraseFromParent();
+		llvm::IRBuilder<> ir(bb), direct(fast), fallback(slow), join(first);
+		auto* start = ir.CreateAdd(first->getArgOperand(0), ir.getInt32(static_cast<uint32_t>(low)));
+		auto* entry = ir.CreateInBoundsGEP(pages_ty, pages, {ir.getInt64(0), ir.CreateLShr(start, 12)});
+		auto* page = ir.CreateAlignedLoad(ir.getInt64Ty(), entry, llvm::Align(8));
+		page->setMetadata(llvm::LLVMContext::MD_tbaa, table_tag);
+		auto* offset = ir.CreateAnd(start, 4095);
+		auto* ok = ir.CreateAnd(ir.CreateIsNotNull(page), ir.CreateICmpULE(offset, ir.getInt32(4096 - (high - low))));
+		if (check_raw_spu)
+			ok = ir.CreateAnd(ok, ir.CreateICmpULT(start, ir.getInt32(0xe0000000u)));
+		ir.CreateCondBr(ok, fast, slow);
+		auto* host = direct.CreateAdd(page, direct.CreateZExt(offset, ir.getInt64Ty()));
+		for (unsigned i = 0; i < offsets.size(); ++i)
+		{
+			auto* call = calls[i];
+			const uint32_t delta = static_cast<uint32_t>(offsets[i] - low);
+			auto* ptr = direct.CreateIntToPtr(direct.CreateAdd(host, ir.getInt64(delta)), ir.getPtrTy());
+			auto* value = direct.CreateAlignedLoad(call->getType(), ptr, llvm::Align(1), true);
+			value->setMetadata(llvm::LLVMContext::MD_tbaa, ram_tag);
+			auto* raw = fallback.CreateCall(call->getCalledFunction(), {fallback.CreateAdd(start, ir.getInt32(delta))});
+			auto* result = join.CreatePHI(call->getType(), 2);
+			result->addIncoming(value, fast);
+			result->addIncoming(raw, slow);
+			call->replaceAllUsesWith(result);
+		}
+		direct.CreateBr(merge);
+		fallback.CreateBr(merge);
+		for (auto* call : calls.take_front(offsets.size())) call->eraseFromParent();
+		return static_cast<unsigned>(offsets.size());
+	}
+
 	// Expand rpcs3_web_vm_read{8,16,32,64}_raw calls into inline guest-page table lookups
 	// over @__rpcs3_guest_pages with fallback to the helper for unmapped or page-straddling reads.
-	inline unsigned inline_vm_reads(llvm::Module& module, bool paged_memory = false)
+	inline unsigned inline_vm_reads(llvm::Module& module, bool paged_memory = false, uint32_t* grouped = nullptr)
 	{
 		const bool memory64 = module.getTargetTriple().isArch64Bit();
 		if (memory64 && !paged_memory)
@@ -1728,6 +1823,16 @@ namespace wasm_codegen
 
 		for (std::size_t idx = 0; idx < calls.size(); ++idx)
 		{
+			if (grouped && memory64 && paged_memory)
+			{
+				if (const unsigned n = inline_paged_read_run(llvm::ArrayRef(calls).drop_front(idx),
+					pages_ty, pages, tbaa_page_table_tag, tbaa_guest_ram_tag))
+				{
+					*grouped += n;
+					idx += n - 1;
+					continue;
+				}
+			}
 			auto* call = calls[idx];
 			auto* guest_addr = call->getArgOperand(0);
 			auto* val_ty = call->getType();

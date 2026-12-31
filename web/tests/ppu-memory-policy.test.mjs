@@ -56,6 +56,23 @@ test("paged wasm64 guest uses 32-bit EAs, 64-bit host pages, and precise slow pa
     slot("__rpcs3_guest_pages", ea, base);
     slot("__rpcs3_guest_pages", alias, base);
     slot("__rpcs3_guest_write_pages", ea, base);
+    const values = [0xfedad00dcafe0102n, 0x0123456789abcdefn, 0x8070605004030201n];
+    w.save(ea + 4072, ...values);
+    assert.deepEqual(values.map((_, i) => data.getBigUint64(base + 4072 + i * 8)), values);
+    assert.equal(w.restore(alias + 4072), BigInt.asIntN(64, values.reduce((a, b) => a + b)));
+    assert.equal(w.isolated(alias + 4072), BigInt.asIntN(64, values[0]));
+    w.save(ea + 4080, ...values);
+    assert.deepEqual(calls.splice(0), [["rpcs3_web_vm_write64_raw", ea + 4096, 0x0102030450607080n]]);
+    assert.equal(w.restore(alias + 4080), BigInt.asIntN(64, 3n * (123n << 56n)));
+    assert.deepEqual(calls.splice(0), [4080, 4088, 4096].map(off => ["rpcs3_web_vm_read64_raw", alias + off]));
+    for (const [i, n] of [13, 29, 51].entries()) data.setUint32(base + i * 4, n, true);
+    assert.equal(w.triplet(alias + 4), 67);
+    assert.deepEqual(calls, []);
+    slot("__rpcs3_guest_pages", 0xe0040000, base);
+    for (const address of [alias, 0, 0xfffffffc, 0xe0040004, 0x3000004]) {
+      assert.equal(w.triplet(address), 123);
+      assert.deepEqual(calls.splice(0), [0, -4, 4].map(off => ["rpcs3_web_vm_read32_raw", (address + off) >>> 0]));
+    }
     w.wide(ea);
     assert.equal(calls.length, 2050);
     for (let i = 0; i < 1025; ++i) {

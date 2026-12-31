@@ -12,6 +12,30 @@ function gaps(values) {
   };
 }
 
+// A checkpoint can animate a single pose indefinitely while reporting high
+// draw coverage. Expose the distribution to compare a replay with its cold
+// control. Counts alone cannot establish motion or controller response.
+function drawDistribution(first, last, frames) {
+  const totals = new Map(), counts = new Map();
+  for (const { emuFlipId: id, directStats } of frames) {
+    if (!Number.isSafeInteger(id) || id < first || id > last || !Number.isSafeInteger(directStats?.draws)) continue;
+    // A duplicate with conflicting counters cannot anchor either interval.
+    if (!totals.has(id)) totals.set(id, directStats.draws);
+    else if (totals.get(id) !== directStats.draws) totals.set(id, NaN);
+  }
+  let samples = 0;
+  for (const [id, total] of totals) {
+    const draws = total - totals.get(id - 1);
+    if (!(draws >= 0)) continue;
+    counts.set(draws, (counts.get(draws) ?? 0) + 1);
+    samples++;
+  }
+  if (!samples) return {};
+  const common = [...counts].sort(([a, x], [b, y]) => y - x || a - b).slice(0, 3)
+    .map(([draws, flips]) => ({ draws, flips }));
+  return { drawDistribution: { samples, distinct: counts.size, common } };
+}
+
 export function replayTiming(first, last, frames, timings = [], callbacks = []) {
   if (!first || !last || last.emuFlipId <= first.emuFlipId) return {};
   const flips = last.emuFlipId - first.emuFlipId;
@@ -53,7 +77,8 @@ export function replayTiming(first, last, frames, timings = [], callbacks = []) 
     }
     previous = { hostTimeMs, presented };
   }
-  return { msPerFrame, ...(callbackGaps.length && { notificationGapsMs: { ...gaps(callbackGaps), coalesced } }) };
+  return { msPerFrame, ...drawDistribution(first.emuFlipId, last.emuFlipId, frames),
+    ...(callbackGaps.length && { notificationGapsMs: { ...gaps(callbackGaps), coalesced } }) };
 }
 
 export function mlaaWindow(first, last) {

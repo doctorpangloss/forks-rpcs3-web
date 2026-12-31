@@ -1,6 +1,15 @@
 import { expect, it } from "vitest";
 import { processCpuBetween, measureWindow, hostPressureBetween, mlaaWindow, presentationGaps, replayTiming } from "../scripts/performance-metrics.mjs";
 
+it("distinguishes repeated draw counts from coverage without averaging gaps or ambiguous counters", () => {
+  const sample = (emuFlipId, draws) => ({ emuFlipId, hostTimeMs: emuFlipId * 10, directStats: { draws } });
+  const frames = [sample(0, 1), sample(1, 2), sample(2, 502), sample(3, 1002), sample(3, 1002),
+    sample(4, 1502), sample(4, 1501), sample(5, 2001), sample(7, 3001), sample(8, 0), sample(9, 700), sample(10, 800)];
+  expect(replayTiming(frames[1], frames.at(-2), frames).drawDistribution).toEqual({
+    samples: 3, distinct: 2, common: [{ draws: 500, flips: 2 }, { draws: 700, flips: 1 }],
+  });
+});
+
 it("links gaps to the adjacent samples and preserves coalescing, duplicate and reset boundaries", () => {
   const frame = (emuFlipId, hostTimeMs, draws, padScheduleApplied) =>
     ({ emuFlipId, hostTimeMs, directStats: { draws }, padScheduleApplied });

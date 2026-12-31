@@ -1,9 +1,14 @@
 // The HTML export contains no dependencies and can be opened offline.
 export function pipelineHtml({ frames, events, links, summary }) {
-  const rows = events.map(e => [e.name, e.thread, e.begin, e.end, e.key, e.value, e.site, e.symbol, e.slot]);
+  const rows = events.map(e => {
+    const row = [e.name, e.thread, e.begin, e.end, e.key, e.value, e.site, e.symbol, e.slot];
+    if (e.runnableAt != null) row.push(e.runnableAt);
+    return row;
+  });
+  const producers = summary.fifoNotifications.map(p => p.thread);
   const flows = links.map(({ wait, signal, batch, job }) =>
     [wait.begin, wait.end, wait.key, signal.thread, signal.begin, batch[0]?.begin, job?.begin, job?.key]);
-  const json = JSON.stringify({ frames, rows, flows, stats: summary.frameMs.interval, dropped: summary.dropped,
+  const json = JSON.stringify({ frames, rows, flows, producers, stats: summary.frameMs.interval, dropped: summary.dropped,
     ranks: [summary.jobsInFifo, summary.jobsInWait], mean: Object.fromEntries(Object.entries(summary.frameMs).map(([key, s]) => [key, s?.mean])) })
     .replaceAll("<", "\\u003c");
   return `<!doctype html><html lang="en"><meta charset="utf-8">
@@ -30,13 +35,15 @@ border:1px solid #617186;padding:10px 12px;border-radius:5px;font:12px/1.6 ui-mo
 <button id="minus" aria-label="Zoom out">−</button><button id="plus" aria-label="Zoom in">+</button><button id="fit">Fit frame</button>
 <label><input type="checkbox" id="arrows" checked>Signal links</label>
 <label><input type="checkbox" id="ppu" checked>PPU</label>
-<label><input type="checkbox" id="parks">Show parks</label></nav>
+<label><input type="checkbox" id="parks" checked>Show parks</label>
+<label id="focusLabel"><input type="checkbox" id="focus" checked>Only FIFO producers on PPU</label></nav>
 <details><summary id="mean"></summary>
 <p>SPU jobs ranked by overlap with RSX waits. Click a job to highlight it and jump to its longest call. Click it again to clear.</p>
 <table><thead><tr><th>Image key</th><th>Calls</th><th>p95 per call</th><th>FIFO overlap / frame</th><th>Semaphore overlap / frame</th></tr></thead>
 <tbody id="jobs"></tbody></table>
 <small>Each ranking shows its leading jobs. A dash means the job was outside that list. Concurrent work may overlap a wait without causing it.</small></details>
 <div id="sample"></div>
+<div id="producer"></div>
 <small><span style="color:#e8bb70">■ FIFO idle</span>　<span style="color:#ff8f8d">■ Semaphore wait</span>　<span style="color:#bb9df0">■ MLAA</span>　<span style="color:#8fa4ba">■ Worker wait</span>　<span style="color:#ffebaa">■ Signal</span>　Frame budget 33.33 ms</small>
 <div id="panel"><canvas id="time" aria-label="Parallel worker spans"></canvas></div>
 <div id="info"></div><small>Pick a frame above. Drag horizontally to pan and use the wheel to zoom. Hover or tap a span for its identity.
@@ -45,7 +52,7 @@ The browser lane shows animation callbacks that observed a new presentation. Ove
 <div id="tip" hidden></div></main><script>(${viewer.toString()})(${json})</script></html>`;
 }
 
-function viewer({ frames, rows, flows, stats, dropped, ranks, mean }) {
+function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean }) {
   const el = id => document.getElementById(id);
   const ms = v => (v / 1000).toFixed(2);
   const hex = n => "0x" + n.toString(16);
@@ -54,13 +61,16 @@ function viewer({ frames, rows, flows, stats, dropped, ranks, mean }) {
     present: "#7caceb", submit: "#78d2eb", "SPU command": "#d4b4ff", "SPU signal": "#ffebaa",
     "RSX notify": "#e5bffd", "WebGPU queue": "#8da5f3", "rAF observation": "#eef6ff",
     "SPU event wait": "#647a91", "PPU queue wait": "#647a91", "PPU SPURS flag": "#70869c",
-    "PPU ready count": "#68e4cb", "LV2 wake": "#ffebaa",
+    "PPU ready count": "#68e4cb", "LV2 wake": "#ffebaa", "LV2 runnable": "#ffebaa", "PPU usleep": "#ccabed",
     "PPU park": "#758496", "PPU HLE": "#66cfb6", "PPU slice": "#537898", "PPU flip": "#faf0b8" };
   const start = frames[0].begin, end = frames.at(-1).end;
   const peak = frames.reduce((a, b) => a.interval >= b.interval ? a : b);
   const left = 122, height = 25;
   let index, center, span, hit, drag, highlight;
-  const lane = ([name, id, , , , , , , slot]) => {
+  const primary = producers.map(id => "PPU " + id);
+  el("focusLabel").hidden = !primary.length;
+  const lane = ([name, id, , , key, , , , slot]) => {
+    if (name === "LV2 runnable") return "PPU " + hex(key);
     if (name === "WebGPU queue") return "GPU callback " + (slot + 1);
     if (name === "rAF observation") return "Browser";
     if (name === "RSX notify" || name.startsWith("submit") && name !== "submit") return "RSX detail";
@@ -98,9 +108,26 @@ function viewer({ frames, rows, flows, stats, dropped, ranks, mean }) {
     s.fillRect(0, 86 - 33333 * scale, sw, 1);
     const lo = center - span / 2, hi = center + span / 2;
     const usable = row => row[2] <= hi && row[3] >= lo && (row[0] !== "PPU park" || el("parks").checked);
-    const fixed = ["RSX", "RSX detail", ...[...tracks.keys()].filter(k => k.startsWith("GPU callback ")), "Browser"];
-    const lanes = [...fixed, ...[...tracks.keys()].filter(k => !fixed.includes(k)).sort().reverse()
-      .filter(k => !k.startsWith("PPU") || el("ppu").checked)].filter(k => tracks.get(k)?.some(usable));
+    const fixed = ["RSX", "RSX detail", ...primary, ...[...tracks.keys()].filter(k => k.startsWith("GPU callback ")), "Browser"];
+    const focus = primary.length && el("focus").checked;
+    const lanes = [...fixed, ...[...tracks.keys()].filter(k => !fixed.includes(k)).sort().reverse()]
+      .filter(k => !k.startsWith("PPU") || (el("ppu").checked && (!focus || primary.includes(k))))
+      .filter(k => tracks.get(k)?.some(usable));
+    el("producer").textContent = !el("ppu").checked ? "" : primary.map(name => {
+      let blocked = 0, runnable = 0, unknown = 0, sleep = 0;
+      const overlap = (a, b) => Math.max(0, Math.min(current.end, b) - Math.max(current.begin, a));
+      for (const [label, , a, b, , , , , , ready] of tracks.get(name) ?? []) {
+        if (label === "PPU usleep") sleep += overlap(a, b);
+        if (label !== "PPU park") continue;
+        if (ready == null) unknown += overlap(a, b);
+        else {
+          blocked += overlap(a, ready);
+          runnable += overlap(ready, b);
+        }
+      }
+      return name + "   ·   Sleep " + ms(sleep) + " ms   ·   Before LV2 wake " + ms(blocked) +
+        " ms   ·   Runnable to resume " + ms(runnable) + " ms   ·   Other parks " + ms(unknown) + " ms";
+    }).join("   /   ");
     const [c, w] = canvas(time, height * (lanes.length + 1) + 8);
     const x = t => left + (t - lo) / span * (w - left);
     hit = [];
@@ -120,6 +147,11 @@ function viewer({ frames, rows, flows, stats, dropped, ranks, mean }) {
         c.fillStyle = colors[label] || (label.startsWith("MLAA") ? "#bb9df0" :
           label === "SPU job" ? "hsl(" + (key % 110 + 135) + ",52%,66%)" : "#79b8df");
         c.fillRect(x1, top, width, h);
+        if (row[9] != null && x(row[9]) < x2) {
+          c.fillStyle = "#f5b57b";
+          const split = Math.max(x1, x(row[9]));
+          c.fillRect(split, top, x2 - split, h);
+        }
         if (highlight && (label === "SPU job" || label === "SPU entry")) {
           if (hex(key) === highlight) {
             c.strokeStyle = "#fff2ad";
@@ -214,7 +246,7 @@ function viewer({ frames, rows, flows, stats, dropped, ranks, mean }) {
   el("plus").onclick = () => zoom(.5);
   el("minus").onclick = () => zoom(2);
   el("fit").onclick = () => select(index);
-  for (const key of ["arrows", "ppu", "parks"]) el(key).onchange = draw;
+  for (const key of ["arrows", "ppu", "parks", "focus"]) el(key).onchange = draw;
   strip.onclick = e => select(Math.floor(e.offsetX / strip.clientWidth * frames.length));
   time.onwheel = e => {
     e.preventDefault();
@@ -234,6 +266,9 @@ function viewer({ frames, rows, flows, stats, dropped, ranks, mean }) {
     const [name, id, begin, finish, key, value, site, symbol] = item.row;
     tip.textContent = (symbol || name) + "   " + ms(finish - begin) + " ms\n" + ms(begin - frames[index].begin) +
       " ms from frame start\nWorker " + hex(id) + "   Key " + hex(key) + "\nValue " + hex(value) + "   Site " + hex(site);
+    if (name === "PPU usleep") tip.textContent += "\nRequested " + value + " µs   Effective " + site + " µs";
+    if (item.row[9] != null) tip.textContent += "\nBefore LV2 wake " + ms(item.row[9] - begin) +
+      " ms   Runnable to resume " + ms(finish - item.row[9]) + " ms";
     tip.style.left = Math.max(0, Math.min(innerWidth - tip.offsetWidth - 4, e.clientX + 12)) + "px";
     tip.style.top = Math.max(0, Math.min(innerHeight - tip.offsetHeight - 4, e.clientY + 12)) + "px";
   };

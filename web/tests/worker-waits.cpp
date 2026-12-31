@@ -1,10 +1,42 @@
 #include "rpcs3/util/web_wait.hpp"
+#include "rpcs3/util/web_reservation_wait.hpp"
+#include "rpcs3/Emu/Cell/lv2/web_timer.h"
 
 #include <cassert>
 #include <thread>
 
 int main()
 {
+	static_assert(web_timer::request_us(0, true) == 100);
+	static_assert(web_timer::request_us(1, true) == 1);
+	static_assert(web_timer::request_us(10, false) == 100);
+	static_assert(web_timer::request_us(99, true) == 99);
+	static_assert(web_timer::request_us(100, true) == 100);
+	static_assert(web_timer::request_us(UINT64_MAX, true) == UINT64_MAX);
+	static_assert(web_timer::short_deadline(10, 10, true));
+	static_assert(!web_timer::short_deadline(10, 10, false));
+	static_assert(!web_timer::short_deadline(0, 1, true));
+	static_assert(!web_timer::short_deadline(10, 100, true));
+	static_assert(!web_timer::short_deadline(101, 99, true));
+	web_timer::yield_budget budget, peer;
+	for (unsigned i = 0; i < web_timer::yield_budget::limit; ++i)
+		assert(budget.try_yield(0));
+	assert(!budget.try_yield(0) && !budget.misses);
+	assert(budget.try_yield(0) && !peer.misses);
+	assert(!budget.try_yield(1) && !budget.misses);
+	assert(!budget.try_yield(UINT64_MAX));
+	// Wake only the generation field. The adjacent waiter count and all
+	// other RPCS3 atomics use the normal atomic wait engine.
+	web_wait::reservation_table table;
+	alignas(128) static std::uint32_t slots[1026][32];
+	assert(!table.contains(&slots[1][0]));
+	table.base = reinterpret_cast<std::uintptr_t>(&slots[1][0]);
+	assert(!table.contains(&slots[0][0]));
+	assert(table.contains(&slots[1][0]));
+	assert(table.contains(&slots[1024][0]));
+	assert(!table.contains(&slots[1][1]));
+	assert(!table.contains(&slots[1024][31]));
+	assert(!table.contains(&slots[1025][0]));
 	constexpr auto forever = std::numeric_limits<std::uint64_t>::max();
 	static_assert(web_wait::timeout_ns(0, false) == 0);
 	static_assert(web_wait::timeout_ns(499'999, true) == 499'999);
