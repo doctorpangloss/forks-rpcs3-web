@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { decodeMfcTrace, parsePpuLoadSample, parseSpuAtomicPcs, startAtomicTrace, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
+import { decodeMfcTrace, parsePpuLoadSample, parseSpuAtomicPcs, startAtomicTrace, summarizeQueueDrains, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
 
 test("native MFC records decode like the worker ring, with no sample padding on short DMA", () => {
   const native = Uint32Array.from([
@@ -83,6 +83,33 @@ test("matches a torn queue observation to both states of the same conditional co
   assert.equal(summarizeQueueProgress([{ ...probe, result: "0x2e" }, claim]).tornReads, 0);
   assert.equal(summarizeQueueProgress([{ ...probe, words: [...probe.words.slice(0, 2),
     "0xffff002e", "0xffffffff"] }, claim]).tornReads, 0);
+});
+
+test("the last active slot releases the queue, not the earlier cursor advance", () => {
+  const before = { seq: 1, thread: 3, pc: 12, line: "0x1000", address: "0x1070", stamp: "0x100",
+    words: [0x00080007, 0xffffffff, 0xffffffff, 0xffffffff], result: 7, stable: true };
+  const claim = { seq: 2, line: before.line, stamp: "0x100", pc: 24, thread: 9, count: 2,
+    changes: [[0x1070, 0x00080007, 0x00080008], [0x1078, 0xffffffff, 0xffff0007]] };
+  const retire = { seq: 3, line: before.line, stamp: "0x180", pc: 48, thread: 9, count: 1,
+    changes: [[0x1078, 0xffff0007, 0xffffffff]] };
+  const after = { ...before, seq: 4, stamp: "0x200", result: 8, words: [0x00080008, ...before.words.slice(1)] };
+  const run = (...events) => summarizeQueueDrains([before, ...events]);
+  const summary = run(claim, retire, after);
+  assert.equal(summary.matched, 1);
+  assert.equal(summary.writers[0].writerPc, 48);
+  assert.equal(summary.writers[0].example.commit, retire.seq);
+  // A later unrelated write on the line must not steal attribution.
+  const other = { ...retire, seq: 4, pc: 72, stamp: "0x200", changes: [[0x1000, 3, 4]] };
+  assert.equal(run(claim, retire, other, { ...after, seq: 5, stamp: "0x280" }).writers[0].writerPc, 48);
+  for (const bad of [{ count: 2 }, { line: "0x1080" }, { stamp: "0x280" },
+    { changes: [[0x1078, 0xffff0006, 0xffffffff]] }, { changes: [[0x1078, 0xffff0007, 0xffff0009]] }]) {
+    assert.equal(run(claim, { ...retire, ...bad }, after).matched, 0);
+  }
+  for (const bad of [{ seq: 5 }, { thread: 99 }, { stable: false }, { result: 9 },
+    { address: "0x1040" }, { words: [0x00090008, ...after.words.slice(1)] }]) {
+    assert.equal(run(claim, retire, { ...after, ...bad }).matched, 0);
+  }
+  assert.equal(run(claim, retire, { ...other, store: 1 }, { ...after, seq: 5 }).matched, 0);
 });
 
 test("neighboring commits reveal lost decrements but known PPU writes and version gaps break continuity", () => {

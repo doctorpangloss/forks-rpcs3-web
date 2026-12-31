@@ -32,6 +32,75 @@ function queueMinimum(words) {
   return Math.min(cursor, ...active);
 }
 
+// A cursor advance can also install an active slot, leaving the minimum
+// unchanged. Replay each version between two stable polls by one consumer.
+// This identifies the write that reaches the observed end. The caller's
+// requested threshold and elapsed CPU time are not recorded in this trace.
+function drainWriter(before, after, end, commits) {
+  const words = before.words.map(Number);
+  let stamp = BigInt(before.stamp), minimum = Number(before.result), release;
+  const last = BigInt(after.stamp);
+  if (last <= stamp || ((stamp | last) & 127n)) return;
+  while (stamp < last) {
+    const commit = commits.get(after.line + ":" + stamp);
+    if (!commit || commit.seq <= before.seq || commit.seq >= after.seq ||
+        commit.changes.length !== commit.count) return;
+    for (const [address, oldValue, newValue] of commit.changes) {
+      const index = (Number(address) - Number(after.address)) / 4;
+      if (index < 0 || index >= 4) continue;
+      if (!Number.isInteger(index) || words[index] !== Number(oldValue)) return;
+      words[index] = Number(newValue);
+    }
+    const next = queueMinimum(words);
+    if ((words[0] >>> 16) !== end || (words[0] & 65535) > end || next < minimum) return;
+    if (minimum < end && next === end) release = commit;
+    minimum = next;
+    stamp += 128n;
+  }
+  if (words.every((word, i) => word === Number(after.words[i]))) return release;
+}
+
+export function summarizeQueueDrains(events) {
+  const polls = new Map(), commits = new Map(), writers = new Map();
+  let candidates = 0, matched = 0, priorSeq;
+  for (const row of events) {
+    if (priorSeq != null && row.seq !== priorSeq + 1) polls.clear();
+    priorSeq = row.seq;
+    if (row.changes && row.stamp != null) {
+      const id = row.line + ":" + BigInt(row.stamp);
+      commits.set(id, commits.has(id) ? null : row);
+    }
+    if (row.store != null) {
+      for (const [key, poll] of polls) if (poll.line === row.line) polls.delete(key);
+    }
+    if (!row.stable || row.words?.length !== 4 || row.stamp == null ||
+        Number(row.result) !== queueMinimum(row.words)) continue;
+    const offset = Number(row.address) - Number(row.line);
+    if (!Number.isInteger(offset) || offset < 0 || offset > 112 || offset % 16) continue;
+    const key = [row.thread, row.pc, row.line, row.address].join("/");
+    const before = polls.get(key);
+    polls.set(key, row);
+    const end = Number(row.words[0]) >>> 16;
+    if (!before || Number(row.result) !== end || Number(before.result) >= end ||
+        (Number(before.words[0]) & 65535) > end ||
+        (Number(before.words[0]) >>> 16) !== end) continue;
+    ++candidates;
+    const release = drainWriter(before, row, end, commits);
+    if (!release) continue;
+    ++matched;
+    const id = [row.thread, row.pc, release.pc].join("/");
+    if (!writers.has(id)) writers.set(id, {
+      consumer: row.thread, pollPc: row.pc, writerPc: release.pc, count: 0, workers: {},
+      example: { flip: row.flip, address: row.address, end, priorPoll: before.seq,
+        commit: release.seq, nextPoll: row.seq, changes: release.changes },
+    });
+    const writer = writers.get(id);
+    ++writer.count;
+    writer.workers[release.thread] = (writer.workers[release.thread] ?? 0) + 1;
+  }
+  return { candidates, matched, writers: [...writers.values()].sort((a, b) => b.count - a.count) };
+}
+
 // A lock by itself says nothing about the value returned by a racing
 // observer. Require a matching commit of the exact line and version, a
 // snapshot mixing its old and new words, and a result that was impossible

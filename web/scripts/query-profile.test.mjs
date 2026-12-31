@@ -75,6 +75,39 @@ test("report FPS prefers the runner summary and labels both windows", async t =>
   assert.match(result.fpsSource, /gameplay-summary\.json/);
 });
 
+test("browser windows share counters, keep a partial tail and match single-window timings", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rpcs3-browser-windows-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const report = join(directory, "report.json");
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  const frames = [10, 11, 12, 13, 14, 15].map((emuFlipId, i) => ({
+    emuFlipId, hostTimeMs: [0, 50, 100, 180, 300, 400][i], directStats: { draws: i * 500 },
+    ppuAotDispatches: i * 5, spuAotTable: { dispatches: i < 3 ? i * 20 : i - 3 },
+  }));
+  const result = { frames, flipTimings: frames.map(({ emuFlipId, hostTimeMs }) => ({ emuFlipId, hostTimeMs })),
+    chromeFrames: frames.map(({ emuFlipId, hostTimeMs }) => ({ presented: emuFlipId, hostTimeMs })) };
+  const run = (start, end, ...args) => JSON.parse(execFileSync(process.execPath, [query.pathname, report,
+    "--replay-window", "--gameplay-start-flip", String(start), "--gameplay-end-flip", String(end), ...args],
+    { stdio: "pipe" }));
+  await writeFile(report, JSON.stringify({ result }));
+  const full = run(11, 15, "--window-flips", "2");
+  assert.deepEqual(full.windows.map(w => [w.openingFlip, w.closingFlip, w.flips, w.fps, w.ppuAotDispatchesPerSecond]),
+    [[10, 12, 2, 20, 100], [12, 14, 2, 10, 50], [14, 15, 1, 10, 50]]);
+  assert.equal(full.windows[1].spuAotDispatches, undefined);
+  assert.equal(full.windows.reduce((n, w) => n + w.drawCount, 0), full.drawCount);
+  const single = run(13, 14);
+  assert.deepEqual(full.windows[1].msPerFrame, single.msPerFrame);
+  assert.deepEqual(full.windows[1].notificationGapsMs, single.notificationGapsMs);
+  assert.equal(full.windows[1].notificationGapsMs.samples, 2);
+  assert.equal(full.windows[1].msPerFrame.gapsOver100Ms, 1);
+  assert.throws(() => run(11, 15, "--window-flips", "0"), /positive window size/);
+  await writeFile(report, JSON.stringify({ frames: frames.filter(f => f.emuFlipId !== 12) }));
+  assert.throws(() => run(11, 15, "--window-flips", "2"), /Missing window counter sample at flip 12/);
+  const sparse = run(11, 15, "--window-flips", "3");
+  assert.equal(sparse.windows[0].msPerFrame.unobserved, 2);
+  assert.equal(sparse.windows[1].msPerFrame.unobserved, 0);
+});
+
 test("report without a sibling summary keeps its own FPS", async t => {
   const directory = await mkdtemp(join(tmpdir(), "rpcs3-query-profile-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

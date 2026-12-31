@@ -28,6 +28,7 @@
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
 //   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --descriptor-field-offset 0x98 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
+//   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 3851 --gameplay-end-flip 9850 --window-flips 600
 //   node web/scripts/query-profile.mjs report.json --frame-gaps --gameplay-start-flip 3001 --top 5
 //   node web/scripts/query-profile.mjs native-flips.json --replay-window --gameplay-start-flip 4601 --gameplay-end-flip 10600
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
@@ -44,6 +45,7 @@
 //   node web/scripts/query-profile.mjs capture.ls --spu-call --registers 3,7,8,10
 //   node web/scripts/query-profile.mjs capture.ls --spu-call --ls-diff --top 12
 //   node web/scripts/query-profile.mjs fault.ls.atomics.json --atomic-trace --search 0x000025e8 --top 5
+//   node web/scripts/query-profile.mjs fault.ls.atomics.json --atomic-trace --queue-progress --top 1
 //   node web/scripts/query-profile.mjs active.spu.json --dma-sites --top 5
 //   node web/scripts/query-profile.mjs active.spu.json --spu-wait-samples --top 5
 //   node web/scripts/query-profile.mjs native.mfc --atomic-trace --search 0x00003160 --top 5
@@ -52,7 +54,7 @@ import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
 import { snapshotJobQueues } from "../public/rpcs3-job-queue-snapshot.mjs";
-import { decodeMfcTrace, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
+import { decodeMfcTrace, summarizeQueueDrains, summarizeQueueProgress, summarizeReservationGaps } from "../public/rpcs3-atomic-trace.mjs";
 import { summarizeDmaSites } from "./dma-sites.mjs";
 import { summarizeSpuWaitSamples } from "./spu-wait-samples.mjs";
 import { mfcOrder } from "./mfc-order.mjs";
@@ -175,6 +177,10 @@ function parseArgs(argv) {
     else if (a === "--debug-words") opts.debugWords = true;
     else if (a === "--replay-options") opts.replayOptions = true;
     else if (a === "--replay-window") opts.replayWindow = true;
+    else if (a === "--window-flips") {
+      opts.windowFlips = Number(argv[++i]);
+      if (!Number.isSafeInteger(opts.windowFlips) || opts.windowFlips < 1) throw new Error("Expected a positive window size in flips");
+    }
     else if (a === "--frame-gaps") opts.frameGaps = true;
     else if (a === "--rsx-budget") opts.rsxBudget = true;
     else if (a === "--pipeline") opts.pipeline = true;
@@ -206,6 +212,7 @@ function parseArgs(argv) {
   if (opts.descriptorFieldOffset !== undefined && opts.descriptorGetPc === undefined) {
     throw new Error("--descriptor-field-offset requires --descriptor-get-pc");
   }
+  if (opts.windowFlips && !opts.replayWindow) throw new Error("--window-flips requires --replay-window");
   // A catalog asks for source attribution across the sampled SPU stack.
   // Without a caller target the old query silently reported zero programs.
   if (opts.spuCatalog && !opts.callers) opts.callers = /./;
@@ -286,6 +293,43 @@ function summarizeNativeReplayWindow(report, opts) {
     inputEntriesApplied: report.inputEntriesApplied,
     droppedSamples: report.dropped,
   };
+}
+
+// Each closing sample is also the next opening sample. Group by flip ID,
+// not record count, so a missing notification never shifts every later window.
+function splitReplayWindows(open, close, frames, timings, callbacks, width, measure) {
+  const first = open.emuFlipId, last = close.emuFlipId;
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) throw new Error("Missing browser flip IDs");
+  const anchors = new Map(frames.map(frame => [frame.emuFlipId, frame]));
+  const windows = [];
+  for (let begin = open; begin.emuFlipId < last;) {
+    const id = Math.min(begin.emuFlipId + width, last);
+    const end = anchors.get(id);
+    if (!end) throw new Error(`Missing window counter sample at flip ${id}`);
+    if (!(end.hostTimeMs > begin.hostTimeMs)) throw new Error(`Invalid window timestamps through flip ${id}`);
+    windows.push({ begin, end, records: [], timings: [], callbacks: [] });
+    begin = end;
+  }
+  function partition(records, key) {
+    for (const sample of records) {
+      const id = sample.emuFlipId;
+      if (!Number.isSafeInteger(id) || id < first || id > last) continue;
+      const offset = id - first;
+      const index = Math.floor(offset / width);
+      windows[index]?.[key].push(sample);
+      if (index && offset % width === 0) windows[index - 1][key].push(sample);
+    }
+  }
+  partition(frames, "records");
+  partition(timings, "timings");
+  // Browser callbacks are ordered by host time and can coalesce several flips.
+  let index = 0;
+  for (const sample of callbacks) {
+    while (index + 1 < windows.length && sample.hostTimeMs > windows[index].end.hostTimeMs) ++index;
+    windows[index].callbacks.push(sample);
+    if (sample.hostTimeMs === windows[index].end.hostTimeMs) windows[index + 1]?.callbacks.push(sample);
+  }
+  return windows.map(w => measure(w.begin, w.end, w.records, w.timings, w.callbacks));
 }
 
 function summarizeReportJson(data, opts) {
@@ -404,6 +448,9 @@ function summarizeReportJson(data, opts) {
   const draws = (frame) => frame.directStats?.draws ?? frame.gpu?.stats?.draws;
   if (opts.replayWindow) {
     const native = data.flips ?? data;
+    if (opts.windowFlips && (probe || !frames.length || Number.isFinite(native.frames?.[0]?.monotonicUs))) {
+      throw new Error("--window-flips requires timed browser frame records");
+    }
     if (native.schemaVersion === 2 && native.frames?.length && Number.isFinite(native.frames[0].monotonicUs)) {
       return summarizeNativeReplayWindow(native, opts);
     }
@@ -432,19 +479,48 @@ function summarizeReportJson(data, opts) {
     if (Number.isFinite(opts.gameplayEndFlip) && flip(close) !== opts.gameplayEndFlip) {
       throw new Error(`Missing closing counter sample at flip ${opts.gameplayEndFlip}`);
     }
-    const flips = flip(close) - flip(open);
-    const drawCount = draws(close) - draws(open);
-    const counterDelta = (read) => {
-      const before = read(open);
-      const after = read(close);
-      return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : undefined;
-    };
+    const timings = result.flipTimings ?? data.flipTimings ?? [];
+    const callbacks = result.chromeFrames ?? data.chromeFrames ?? [];
+    function measure(begin, end, records, engineTimings, notifications) {
+      const flips = flip(end) - flip(begin);
+      const seconds = (time(end) - time(begin)) / 1000;
+      const counterDelta = (read) => {
+        const before = read(begin);
+        const after = read(end);
+        return Number.isFinite(before) && Number.isFinite(after) && after >= before ? after - before : undefined;
+      };
+      const drawCount = counterDelta(draws);
+      const ppuAotDispatches = counterDelta(frame => frame.ppuAotDispatches ?? frame.ppuAotTable?.dispatches);
+      const spuAotDispatches = counterDelta(frame => frame.spuAotTable?.dispatches);
+      const perFlip = count => count === undefined ? undefined : Math.round(count / flips);
+      const perSecond = count => !probe && seconds > 0 && count !== undefined ? Math.round(count / seconds) : undefined;
+      return {
+        openingFlip: flip(begin), closingFlip: flip(end), flips, drawCount,
+        drawsPerFlip: drawCount === undefined ? undefined : drawCount / flips,
+        ringUploadBytes: counterDelta(frame => frame.directStats?.ringUploadBytes),
+        streamUploadBytes: counterDelta(frame => frame.directStats?.streamUploadBytes),
+        streamReuseHits: counterDelta(frame => frame.directStats?.streamReuseHits),
+        indexUploadBytes: counterDelta(frame => frame.directStats?.indexUploadBytes),
+        ppuAotDispatches, ppuAotDispatchesPerFlip: perFlip(ppuAotDispatches),
+        ppuAotDispatchesPerSecond: perSecond(ppuAotDispatches),
+        ppuHleHooks: counterDelta(frame => frame.ppuHleHooks),
+        ppuDirectHleCalls: counterDelta(frame => frame.ppuDirectHleCalls),
+        ppuFirmwareHleCalls: counterDelta(frame => frame.ppuFirmwareHleCalls),
+        ppuUnregisteredHleCalls: counterDelta(frame => frame.ppuUnregisteredHleCalls),
+        spuAotDispatches, spuAotDispatchesPerFlip: perFlip(spuAotDispatches),
+        spuAotDispatchesPerSecond: perSecond(spuAotDispatches),
+        ...mlaaWindow(begin, end),
+        ...(!probe && replayTiming(begin, end, records, engineTimings, notifications)),
+        spuWgslDispatches: counterDelta(frame => frame.spuAotTable?.wgslDispatches),
+        spuWgslRegions: counterDelta(frame => frame.spuAotTable?.wgslRegions),
+        spuWgslInstructions: counterDelta(frame => frame.spuAotTable?.wgslInstructions),
+        fps: !probe && seconds > 0 ? flips / seconds : null,
+      };
+    }
+    const windows = opts.windowFlips && splitReplayWindows(open, close, frames, timings, callbacks, opts.windowFlips, measure);
     const summaryPath = path.join(path.dirname(targetFile), "gameplay-summary.json");
     const summary = fs.existsSync(summaryPath) ? JSON.parse(fs.readFileSync(summaryPath, "utf8")) : {};
     const start = Date.parse(summary.runId?.replace(/^gameplay-(.*T)(\d+)-(\d+)-(\d+)-(\d+)Z$/, "$1$2:$3:$4.$5Z"));
-    const ppuAotDispatches = counterDelta(frame => frame.ppuAotDispatches ?? frame.ppuAotTable?.dispatches);
-    const spuAotDispatches = counterDelta(frame => frame.spuAotTable?.dispatches);
-    const perFlip = count => count === undefined ? undefined : Math.round(count / flips);
     return {
       mode: replayMode ?? (checkpointDiagnostic ? "restore" : "full"), checkpointDiagnostic,
       firstFlip: flip(first), firstFlipMs: Math.round(first.hostTimeMs - start),
@@ -454,20 +530,7 @@ function summarizeReportJson(data, opts) {
       wgslCatalog: data.browserConsole?.filter((line) => /SPU AOT bundle: (?:(?:kept|registered) \d+ .*WGSL kernels|installed \d+ WGSL chain runners)/.test(line))
         .slice(0, 4).map((line) => line.slice(0, 180)),
       wasmRegionSelection: data.browserConsole?.find((line) => /SPU AOT bundle: selected \d+ of \d+ Wasm regions/.test(line)),
-      openingFlip: flip(open), closingFlip: flip(close), flips, drawCount, drawsPerFlip: drawCount / flips,
-      ringUploadBytes: counterDelta(frame => frame.directStats?.ringUploadBytes),
-      streamUploadBytes: counterDelta(frame => frame.directStats?.streamUploadBytes),
-      streamReuseHits: counterDelta(frame => frame.directStats?.streamReuseHits),
-      indexUploadBytes: counterDelta(frame => frame.directStats?.indexUploadBytes),
-      ppuAotDispatches, ppuAotDispatchesPerFlip: perFlip(ppuAotDispatches),
-      ppuUnregisteredHleCalls: counterDelta(frame => frame.ppuUnregisteredHleCalls),
-      spuAotDispatches, spuAotDispatchesPerFlip: perFlip(spuAotDispatches),
-      ...mlaaWindow(open, close),
-      ...(!probe && replayTiming(open, close, frames, result.flipTimings ?? data.flipTimings, result.chromeFrames ?? data.chromeFrames)),
-      spuWgslDispatches: counterDelta(frame => frame.spuAotTable?.wgslDispatches),
-      spuWgslRegions: counterDelta(frame => frame.spuAotTable?.wgslRegions),
-      spuWgslInstructions: counterDelta(frame => frame.spuAotTable?.wgslInstructions),
-      fps: probe ? null : flips * 1000 / (time(close) - time(open)),
+      ...measure(open, close, frames, timings, callbacks), windows,
       sampleReadyMs: Math.round(close.hostTimeMs - start), wallMs: summary.wallMs,
       ppuInstructions: close.ppuInstructions, spuInstructions: close.spuInstructions,
       droppedPackets: close.droppedPackets, stoppedCleanly: result.shutdown?.stoppedCleanly,
@@ -1038,7 +1101,7 @@ if (opts.atomicTrace) {
     total: events.length, discontinuities, matches: hits.length, byPc,
     ...(opts.mfcOrder !== undefined ? { order: mfcOrder(events, opts.mfcOrder) } : {}),
     reservationGaps: summarizeReservationGaps(events),
-    ...(opts.queueProgress ? { queueProgress: summarizeQueueProgress(hits) } : {}),
+    ...(opts.queueProgress ? { queueProgress: summarizeQueueProgress(hits), queueDrains: summarizeQueueDrains(hits) } : {}),
     firstFlip: hits[0]?.flip, lastFlip: hits.at(-1)?.flip,
     highHalfwordWraps: wraps.length, firstWrap: wraps[0], tail: hits.slice(-opts.top),
   }, null, 2));

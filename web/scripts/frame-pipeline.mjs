@@ -38,22 +38,28 @@ const identity = (addr, value) => addr + "/" + value;
 // For a matched dependency, account only for the producer's own lane. Nested
 // waits take precedence over the enclosing HLE or SPU job. No samples or
 // truncated scopes are inferred to be CPU execution.
+function splitProducerTime(rows, begin, end, categories) {
+  const result = { interval: end - begin };
+  const selected = new Set();
+  let total = 0;
+  for (const [category, match] of Object.entries(categories)) {
+    for (const e of rows) if (match(e)) selected.add(e);
+    const elapsed = covered(rows.filter(e => selected.has(e)), begin, end);
+    result[category] = elapsed - total;
+    total = elapsed;
+  }
+  result.unclassified = end - begin - total;
+  return result;
+}
+
 function producerTime(events, threadWindows, categories) {
   const lanes = new Map();
   const values = { interval: [], ...Object.fromEntries(Object.keys(categories).map(k => [k, []])), unclassified: [] };
   for (const { thread, begin, end } of threadWindows) {
     if (!lanes.has(thread)) lanes.set(thread, events.filter(e => e.thread === thread && e.end > e.begin));
     const rows = lanes.get(thread).filter(e => e.begin < end && e.end > begin);
-    const selected = new Set();
-    let total = 0;
-    values.interval.push(end - begin);
-    for (const [category, match] of Object.entries(categories)) {
-      for (const e of rows) if (match(e)) selected.add(e);
-      const elapsed = covered(rows.filter(e => selected.has(e)), begin, end);
-      values[category].push(elapsed - total);
-      total = elapsed;
-    }
-    values.unclassified.push(end - begin - total);
+    const split = splitProducerTime(rows, begin, end, categories);
+    for (const key of Object.keys(values)) values[key].push(split[key]);
   }
   return Object.fromEntries(Object.entries(values).map(([key, spans]) => [key, stats(spans)]));
 }
@@ -62,6 +68,31 @@ const ppuStates = {
   queueWait: e => e.name === "PPU queue wait", park: e => e.name === "PPU park",
   timer: e => e.name === "PPU usleep", hle: e => e.name === "PPU HLE", slice: e => e.name === "PPU slice",
 };
+
+// A frame may see multiple FIFO gaps, a gap crossing a flip, or no gap.
+// Use all frames as the denominator and only the producer lane until notify.
+// Keep these durations separate from full-frame PPU sleep and park totals.
+function publisherFrames(frames, events, thread, publishing) {
+  const lane = events.filter(e => e.thread === Number(thread) && e.end > e.begin);
+  const keys = ["interval", ...Object.keys(ppuStates), "unclassified"];
+  let firstGap = 0, next = 0, active = [];
+  for (const f of frames) {
+    const row = Object.fromEntries(keys.map(key => [key, 0]));
+    (f.fifoPublishers ??= {})[thread] = row;
+    active = active.filter(e => e.end > f.begin);
+    while (next < lane.length && lane[next].begin < f.end) active.push(lane[next++]);
+    while (firstGap < publishing.length && publishing[firstGap].end <= f.begin) ++firstGap;
+    let cursor = f.begin;
+    for (let i = firstGap; i < publishing.length && publishing[i].begin < f.end; ++i) {
+      const begin = Math.max(cursor, publishing[i].begin), end = Math.min(f.end, publishing[i].end);
+      if (end <= begin) continue;
+      const part = splitProducerTime(active.filter(e => e.begin < end && e.end > begin), begin, end, ppuStates);
+      for (const key of keys) row[key] += part[key];
+      cursor = end;
+    }
+  }
+  return Object.fromEntries(keys.map(k => [k, stats(frames.map(f => f.fifoPublishers[thread][k]))]));
+}
 
 // A timer returns before the scheduler lets the PPU resume guest execution.
 // Split only a park containing one unambiguous runnable transition for this
@@ -107,7 +138,21 @@ function schedulerStats(byName, thread, top, start, stop, dropped, publishing, f
     ...(inFifo != null && { beforeNotifyMsPerFrame: ms(inFifo / frameCount) }),
     ...(blocked && { matched: blocked.length, beforeRunnableMs: stats(blocked), runnableToReturnMs: stats(runnable) }),
   })).sort((a, b) => b.totalMs - a.totalMs).slice(0, top);
-  return { timers: ranked(timers), parks: ranked(parks) };
+  // A version change may be an intermediate claim or an unrelated write
+  // on the line. Count it separately from a verified queue drain.
+  const polls = new Map();
+  for (const kind of ["advanced", "changed", "unchanged"]) {
+    for (const e of byName.get("PPU poll " + kind) ?? []) {
+      if (hex(e.thread) !== thread || e.begin < start || e.begin >= stop) continue;
+      const id = identity(e.key, e.site);
+      if (!polls.has(id)) polls.set(id, { pc: hex(e.site), line: hex(e.key), count: 0, advanced: 0, changed: 0, unchanged: 0 });
+      const row = polls.get(id);
+      ++row.count;
+      ++row[kind];
+    }
+  }
+  return { timers: ranked(timers), parks: ranked(parks),
+    polls: [...polls.values()].sort((a, b) => b.count - a.count).slice(0, top) };
 }
 
 // Both ready-count banks occupy the first reservation line of CellSpurs.
@@ -363,6 +408,7 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
     thread, count: info.count, addresses: info.addresses, afterNotifyMs: stats(info.afterNotify),
     scheduler: schedulerStats(byName, thread, top, start, stop, dropped, info.publishing, frames.length),
     beforeNotifyMs: producerTime(visible, info.publishing, ppuStates),
+    beforeNotifyPerFrameMs: publisherFrames(frames, visible, thread, info.publishing),
     // The RSX can also wait on an SPU while the PPU submits work for
     // another frame. Preserve the PPU lane during that interval. This
     // measures overlap and does not infer a dispatch from a ready store.
@@ -421,7 +467,8 @@ export function pipelineTrace({ frames, events, links, wakes }) {
     : isPpu(e) || e.thread >>> 24 === 1 ? "PPU " + hex(e.thread) : e.thread ? "Worker " + hex(e.thread) : "RSX";
   const span = (tid, name, e, args) => traceEvents.push({ name, cat: "rpcs3", pid: 1, tid, ts: e.begin, args,
     ...(duration(e) ? { ph: "X", dur: duration(e) } : { ph: "i", s: "t" }) });
-  for (const frame of frames) span(track("Frames"), "Flip " + frame.flip, frame);
+  for (const frame of frames) span(track("Frames"), "Flip " + frame.flip, frame,
+    frame.fifoPublishers && { fifoBeforeNotifyUs: frame.fifoPublishers });
   for (const e of events) span(track(lane(e)), e.symbol ?? e.name, e, { key: hex(e.key), value: hex(e.value), site: hex(e.site) });
   for (const [id, { signal, wait }] of [...links, ...wakes].entries()) {
     const flow = { name: signal.name + " " + hex(wait.key), cat: wait.name, id, pid: 1 };

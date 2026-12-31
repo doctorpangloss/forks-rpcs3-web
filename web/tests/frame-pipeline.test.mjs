@@ -91,6 +91,30 @@ test("queue wakes use both the queue ID and the scheduled PPU", () => {
   assert.equal(data.wakes[0].signal.thread, 3);
 });
 
+test("per-frame FIFO attribution splits at flips, excludes overlapped sleeps and includes idle-free frames", () => {
+  const result = fixture();
+  result.flipTimings.push({ emuFlipId: 8, monotonicUs: 30000, hostTimeMs: 1230 });
+  result.pipeline.last = 8;
+  result.pipeline.events.push(
+    ["fifoEmpty", 0, 1000, 3000, 0, 0, 0], ["RSX notify", 11, 2000, 2000, 10, 0, 0],
+    ["fifoEmpty", 0, 9000, 12400, 0, 0, 0], ["RSX notify", 11, 12000, 12000, 10, 0, 0],
+    ["PPU slice", 11, 0, 30000, 0, 0, 0], ["PPU HLE", 11, 8000, 11000, 6, 0, 0],
+    ["PPU usleep", 11, 9700, 10400, 55, 10, 10], ["PPU park", 11, 10300, 10600, 55, 0, 0],
+    ["PPU usleep", 11, 12000, 20000, 56, 10, 10], ["PPU park", 12, 0, 20000, 44, 0, 0]);
+  const data = pipelineReport(result);
+  const costs = data.frames.map(f => f.fifoPublishers["0xb"]);
+  assert.deepEqual(costs.map(c => [c.interval, c.slice, c.hle, c.timer, c.park]),
+    [[2000, 1000, 700, 300, 0], [2000, 1000, 400, 300, 300], [0, 0, 0, 0, 0]]);
+  const { beforeNotifyPerFrameMs: stats } = data.summary.fifoNotifications[0];
+  assert.equal(stats.interval.count, 3);
+  assert.equal(stats.interval.mean, 1.333);
+  assert.equal(stats.timer.mean, .2);
+  assert.equal(stats.park.mean, .1);
+  const flip = pipelineTrace(data).traceEvents.find(e => e.name === "Flip 7");
+  assert.deepEqual(flip.args.fifoBeforeNotifyUs["0xb"], costs[1]);
+  assert.match(pipelineHtml(data), /FIFO before PPU/);
+});
+
 test("only the notifying thread is counted in the FIFO publisher breakdown", () => {
   const result = fixture();
   result.pipeline.events.push(["fifoEmpty", 0, 2000, 4000, 0, 0, 0],
@@ -124,12 +148,15 @@ test("PPU timer deadlines, contention and return from a unique LV2 wake stay sep
   const result = fixture();
   result.pipeline.events.push(["fifoEmpty", 0, 2000, 6000, 0, 0, 0],
     ["PPU usleep", 11, 2000, 2200, 44, 10, 100], ["PPU usleep", 12, 2000, 3200, 44, 10, 100],
+    ["PPU poll advanced", 11, 2100, 2100, 128, 0, 44], ["PPU poll changed", 11, 2120, 2120, 128, 128, 44],
+    ["PPU poll unchanged", 11, 2160, 2160, 128, 256, 44], ["PPU poll changed", 12, 2100, 2100, 128, 0, 44],
     ["PPU park", 11, 2200, 4100, 44, 32, 1], ["LV2 runnable", 8, 2300, 2300, 12, 0, 0],
     ["LV2 runnable", 3, 3800, 3800, 11, 0, 0], ["PPU park", 11, 4200, 4900, 44, 32, 1],
     ["LV2 runnable", 8, 4300, 4300, 11, 0, 0], ["LV2 runnable", 8, 4800, 4800, 11, 0, 0],
     ["RSX notify", 11, 5000, 5000, 0x1000, 0, 0]);
   const data = pipelineReport(result);
   const { scheduler, beforeNotifyMs } = data.summary.fifoNotifications[0];
+  assert.deepEqual(scheduler.polls, [{ pc: "0x2c", line: "0x80", count: 3, advanced: 1, changed: 1, unchanged: 1 }]);
   assert.deepEqual(data.events.filter(e => e.name === "PPU park").map(e => e.runnableAt), [3800, undefined]);
   assert.equal(beforeNotifyMs.timer.mean, .2);
   assert.equal(scheduler.timers[0].requestedUs, 10);
@@ -206,11 +233,13 @@ test("standalone timeline supports frame selection and zoom", { skip: !process.e
   await page.click("#prev");
   assert.match(await page.textContent("#sample"), /Frame 6 /);
   assert.match(await page.textContent("#producer"), /PPU 0xb.*Before LV2 wake 2.70 ms.*Runnable to resume 0.30 ms/);
+  assert.match(await page.textContent("#fifoCost"), /PPU 0xb.*4.50 ms.*Sleep 0.00.*Park 3.00.*Unknown 1.50 ms/);
   const focused = await page.locator("#time").evaluate(canvas => canvas.height);
   await page.click("#focus");
   assert.ok(await page.locator("#time").evaluate(canvas => canvas.height) > focused);
   await page.click("#ppu");
   assert.equal(await page.textContent("#producer"), "");
+  assert.equal(await page.textContent("#fifoCost"), "");
   await page.click("#plus");
   assert.match(await page.textContent("#sample"), /View 7.25 ms/);
   await page.click("#mean");

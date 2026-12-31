@@ -25,6 +25,7 @@ summary{cursor:pointer;color:#c8d9e9}table{border-collapse:collapse;width:100%;f
 th,td{text-align:right;padding:5px 10px;border-bottom:1px solid #33465a;white-space:nowrap}
 th:first-child,td:first-child{text-align:left}button[aria-pressed="true"]{border-color:#72e1c7;color:#72e1c7}
 #info{font:13px ui-monospace,monospace;min-height:2.8em;padding:8px 0}#sample{margin:12px 0}
+#fifoCost{color:#f1cc90;font-variant-numeric:tabular-nums;white-space:pre-line;margin-bottom:6px}
 small{color:#9db1c5}label{white-space:nowrap}#tip{position:fixed;pointer-events:none;max-width:min(480px,95vw);background:#08121e;
 border:1px solid #617186;padding:10px 12px;border-radius:5px;font:12px/1.6 ui-monospace,monospace;white-space:pre-wrap}
 </style><main>
@@ -44,6 +45,7 @@ border:1px solid #617186;padding:10px 12px;border-radius:5px;font:12px/1.6 ui-mo
 <small>Each ranking shows its leading jobs. A dash means the job was outside that list. Concurrent work may overlap a wait without causing it.</small></details>
 <div id="sample"></div>
 <div id="producer"></div>
+<div id="fifoCost" title="Only the notifying PPU during FIFO idle time before notification. Slice time excludes recorded waits and HLE. Unknown includes missing or truncated scopes."></div>
 <small><span style="color:#e8bb70">■ FIFO idle</span>　<span style="color:#ff8f8d">■ Semaphore wait</span>　<span style="color:#bb9df0">■ MLAA</span>　<span style="color:#8fa4ba">■ Worker wait</span>　<span style="color:#ffebaa">■ Signal</span>　Frame budget 33.33 ms</small>
 <div id="panel"><canvas id="time" aria-label="Parallel worker spans"></canvas></div>
 <div id="info"></div><small>Pick a frame above. Drag horizontally to pan and use the wheel to zoom. Hover or tap a span for its identity.
@@ -128,6 +130,12 @@ function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean })
       return name + "   ·   Sleep " + ms(sleep) + " ms   ·   Before LV2 wake " + ms(blocked) +
         " ms   ·   Runnable to resume " + ms(runnable) + " ms   ·   Other parks " + ms(unknown) + " ms";
     }).join("   /   ");
+    el("fifoCost").textContent = !el("ppu").checked ? "" : Object.entries(current.fifoPublishers ?? {})
+      .filter(([, cost]) => cost.interval)
+      .map(([thread, cost]) => "FIFO before PPU " + thread + " notified RSX   ·   " + ms(cost.interval) +
+        " ms   |   Sleep " + ms(cost.timer) + "   ·   Park " + ms(cost.park) + "   ·   Queue " + ms(cost.queueWait) +
+        "   ·   HLE " + ms(cost.hle) + "   ·   Other PPU slice " + ms(cost.slice) +
+        "   ·   Unknown " + ms(cost.unclassified) + " ms").join("\n");
     const [c, w] = canvas(time, height * (lanes.length + 1) + 8);
     const x = t => left + (t - lo) / span * (w - left);
     hit = [];
