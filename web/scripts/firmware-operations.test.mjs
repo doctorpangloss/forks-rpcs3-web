@@ -8,6 +8,20 @@ const modules = [{ imports: [
   { module: "vshnet", fnid, policy: "runtime-binding" },
 ] }];
 
+test("direct ABI calls retain their time and stay separate from generic calls to the same provider", () => {
+  const fnid = 359914559;
+  const provider = { module: "sysPrxForUser", fnid };
+  const call = { fnid, guest: 0, transfers: 0, provider };
+  const calls = [
+    { ...call, hle: 5, hleNs: 9000, directAbi: true },
+    { ...call, hle: 2, hleNs: 6000 },
+  ];
+  const profile = rankImportCalls([{ imports: [{ ...provider, name: "sys_lwmutex_lock", policy: "hle" }] }],
+    { dropped: 0, calls }, { top: 10, search: /lwmutex_lock/ });
+  assert.equal(profile.hle, 7);
+  assert.deepEqual(profile.calls.map(row => [row.directAbi, row.hleNs]), [[true, 9000], [undefined, 6000]]);
+});
+
 test("resolved HLE routes distinguish providers sharing a NID", () => {
   const calls = [
     { fnid, hle: 19, guest: 0, transfers: 0, provider: { module: "vshnet", fnid } },

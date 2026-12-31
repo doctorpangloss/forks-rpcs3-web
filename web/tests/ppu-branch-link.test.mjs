@@ -37,7 +37,7 @@ function runLeaf(directory) {
   exports.__wasm_apply_data_relocs?.();
   exports.__wasm_call_ctors?.();
   const data = new DataView(memory.buffer);
-  let proc, syscallProc;
+  let proc, syscallProc, syscallResume;
   for (const name of Object.keys(exports).filter(name => name.startsWith("__ppu_blocks_"))) {
     const base = 65536 + Number(exports[name].value);
     for (let i = 0; i < data.getUint32(base, true); ++i) {
@@ -45,9 +45,12 @@ function runLeaf(directory) {
         proc = table.get(BigInt(exports[name.replace("__ppu_blocks_", "__ppu_block_index_")](i)));
       if (data.getUint32(base + 4 + i * 4, true) === 0x10020)
         syscallProc = table.get(BigInt(exports[name.replace("__ppu_blocks_", "__ppu_block_index_")](i)));
+      if (data.getUint32(base + 4 + i * 4, true) === 0x10028)
+        syscallResume = table.get(BigInt(exports[name.replace("__ppu_blocks_", "__ppu_block_index_")](i)));
     }
   }
   assert.equal(typeof proc, "function");
+  assert.equal(typeof syscallResume, "function");
   const thread = 0x200000;
   const context = new BigUint64Array(memory.buffer, thread, 512);
   const args = [0x400000n, BigInt(thread), 0n, 0x300000n, 0x11111111n, 0x22222222n, 0x33333333n];
@@ -96,6 +99,13 @@ function runLeaf(directory) {
     assert.equal(calls, 1);
     assert.equal(context[gpr + 3], mode === "normal" ? 42n : 40n);
     assert.equal(data.getUint32(cia, true), mode === "redirect" ? 0x50000 : mode === "suspend" ? 0x10028 : 0);
+    if (mode === "suspend") {
+      context.fill(0n, 0, gpr);
+      syscallResume(...args);
+      assert.equal(calls, 1);
+      assert.equal(context[gpr + 3], 42n);
+      assert.equal(data.getUint32(cia, true), 0);
+    }
   }
 }
 
@@ -107,7 +117,8 @@ test("link fixed PPU branches across LLVM shards without losing resumable blocks
     const result = spawnSync(tool, args, { encoding: "utf8", input, cwd: dir,
       env: { ...process.env, RPCS3_WASM64: "1", RPCS3_PPU_STATIC_CROSS_SHARD: "0" },
       stdio: ["pipe", "ignore", "pipe"] });
-    assert.equal(result.status, status, result.stderr?.slice(-900));
+    if (result.error) throw result.error;
+    assert.equal(result.status, status, result.stderr?.slice(-900) || result.signal || tool);
     return result.stderr;
   };
   try {

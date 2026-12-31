@@ -18,6 +18,7 @@
 #include "Utilities/PPUCodegenPolicy.h"
 #include "PPUThread.h"
 #include "PPUWasmDispatch.h"
+#include "Utilities/WasmDirectHLE.h"
 #include "PPUInterpreter.h"
 #include "PPUAnalyser.h"
 #include "PPUFirmwareScope.h"
@@ -725,7 +726,8 @@ namespace
 	};
 
 	std::array<import_sample, 2048> import_samples{};
-	std::atomic<bool> profile_imports{false};
+	using wasm_direct_hle::profile_imports;
+	constexpr u32 direct_abi_route = 0xffffffffu;
 	std::atomic<u64> dropped_imports{0};
 
 	// A compiled entry can tail-call many blocks before returning to the
@@ -793,6 +795,15 @@ namespace
 	}
 }
 
+void wasm_direct_hle::record(nid id, std::uint64_t elapsed_ns)
+{
+	if (auto* slot = sample_import(id, direct_abi_route))
+	{
+		slot->hle.fetch_add(1, std::memory_order_relaxed);
+		slot->hle_ns.fetch_add(elapsed_ns, std::memory_order_relaxed);
+	}
+}
+
 void ppu_web_profile_imports_enable()
 {
 	profile_imports.store(true, std::memory_order_relaxed);
@@ -827,7 +838,11 @@ void ppu_web_append_import_profile(std::string& report)
 			const u32 route = static_cast<u32>(key >> 32);
 			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u,"hleNs":%u)",
 				first ? "" : ",", static_cast<u32>(key), slot.hle.load(), slot.guest.load(), slot.transfers.load(), slot.hle_ns.load());
-			if (route & 0x80000000u)
+			if (route == direct_abi_route)
+			{
+				fmt::append(report, R"(,"directAbi":true,"provider":{"module":"sysPrxForUser","fnid":%u})", static_cast<u32>(key));
+			}
+			else if (route & 0x80000000u)
 			{
 				const u32 index = route & 0x7fffffffu;
 				if (index < providers.size() && providers[index].module)

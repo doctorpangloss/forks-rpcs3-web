@@ -1,6 +1,7 @@
 #pragma once
 
 #include "WasmStubMap.h"
+#include "WasmDirectHLE.h"
 #include <charconv>
 #include <cstdint>
 #include <llvm/Analysis/ValueTracking.h>
@@ -637,35 +638,35 @@ namespace wasm_codegen
 
 				switch (hle_fnid_arg)
 				{
-				case 359914559u: // sys_lwmutex_lock(ppu, lwmutex, timeout)
+				case wasm_direct_hle::sys_lwmutex_lock:
 					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_lock",
 						{ptr_ty, i32_ty, i64_ty},
 						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty), load_context_gpr(7, "arg_r4")});
 					break;
-				case 465699060u: // sys_lwmutex_unlock(ppu, lwmutex)
+				case wasm_direct_hle::sys_lwmutex_unlock:
 					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_unlock",
 						{ptr_ty, i32_ty},
 						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});
 					break;
-				case 2931263269u: // sys_lwmutex_trylock(ppu, lwmutex)
+				case wasm_direct_hle::sys_lwmutex_trylock:
 					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_trylock",
 						{ptr_ty, i32_ty},
 						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});
 					break;
-				case 797294831u: // sys_lwmutex_create(ppu, lwmutex, attr)
+				case wasm_direct_hle::sys_lwmutex_create:
 					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_create",
 						{ptr_ty, i32_ty, i32_ty},
 						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty), ir_hle.CreateTrunc(load_context_gpr(7, "arg_r4"), i32_ty)});
 					break;
-				case 3276238092u: // sys_lwmutex_destroy(ppu, lwmutex)
+				case wasm_direct_hle::sys_lwmutex_destroy:
 					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_lwmutex_destroy",
 						{ptr_ty, i32_ty},
 						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});
 					break;
-				case 2221008168u: // sys_time_get_system_time()
+				case wasm_direct_hle::sys_time_get_system_time:
 					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_time_get_system_time", {}, {});
 					break;
-				case 890062158u: // sys_ppu_thread_get_id(ppu, id_ptr)
+				case wasm_direct_hle::sys_ppu_thread_get_id:
 					ret_pc = emit_direct_call("rpcs3_direct_hle_sys_ppu_thread_get_id",
 						{ptr_ty, i32_ty},
 						{function.getArg(1), ir_hle.CreateTrunc(load_context_gpr(6, "arg_r3"), i32_ty)});

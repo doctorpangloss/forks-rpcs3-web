@@ -7,7 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { aotMemory } from "../public/rpcs3-aot-workers.mjs";
 
-for (const source of ["ppu-dispatch.cpp", "ppu-store-history.cpp", "ppu-reservation-store.cpp"]) test(`${source} boundaries and concurrent publication`, () => {
+for (const source of ["ppu-dispatch.cpp", "ppu-direct-profile.cpp", "ppu-store-history.cpp", "ppu-reservation-store.cpp"]) test(`${source} boundaries and concurrent publication`, () => {
   const dir = mkdtempSync(join(tmpdir(), "rpcs3-dispatch-"));
   try {
     const binary = join(dir, "test");

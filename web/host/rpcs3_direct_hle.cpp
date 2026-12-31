@@ -2,6 +2,7 @@
 #include "Emu/Cell/PPUThread.h"
 #include "Emu/Cell/Modules/sysPrxForUser.h"
 #include "Emu/Memory/vm.h"
+#include "Utilities/WasmDirectHLE.h"
 
 #ifdef __EMSCRIPTEN__
 #include <emscripten/emscripten.h>
@@ -37,6 +38,7 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_lock(ppu_thread* ppu, u32 lwmutex, u64 timeout)
 	{
+		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_lock);
 		const u64 ret = static_cast<u32>(sys_lwmutex_lock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex), timeout));
 		finish_direct_hle(ppu);
 		return ret;
@@ -44,6 +46,7 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_unlock(ppu_thread* ppu, u32 lwmutex)
 	{
+		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_unlock);
 		const u64 ret = static_cast<u32>(sys_lwmutex_unlock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
 		finish_direct_hle(ppu);
 		return ret;
@@ -51,6 +54,7 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_trylock(ppu_thread* ppu, u32 lwmutex)
 	{
+		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_trylock);
 		const u64 ret = static_cast<u32>(sys_lwmutex_trylock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
 		finish_direct_hle(ppu);
 		return ret;
@@ -58,6 +62,7 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_create(ppu_thread* ppu, u32 lwmutex, u32 attr)
 	{
+		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_create);
 		const u64 ret = static_cast<u32>(sys_lwmutex_create(
 			*ppu,
 			vm::ptr<sys_lwmutex_t>::make(lwmutex),
@@ -68,6 +73,7 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_destroy(ppu_thread* ppu, u32 lwmutex)
 	{
+		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_destroy);
 		const u64 ret = static_cast<u32>(sys_lwmutex_destroy(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
 		finish_direct_hle(ppu);
 		return ret;
@@ -75,11 +81,13 @@ extern "C"
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_time_get_system_time()
 	{
+		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_time_get_system_time);
 		return sys_time_get_system_time();
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_ppu_thread_get_id(ppu_thread* ppu, u32 id_ptr)
 	{
+		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_ppu_thread_get_id);
 		const u64 ret = static_cast<u32>(sys_ppu_thread_get_id(*ppu, vm::ptr<u64>::make(id_ptr)));
 		finish_direct_hle(ppu);
 		return ret;
