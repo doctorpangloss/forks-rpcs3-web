@@ -38,9 +38,23 @@ const bindings = Object.freeze({
   memcmp: "rpcs3_web_libcall_memcmp",
 });
 
+// A single linked executable needs a span too. A missing span makes
+// every indirect return take the host dispatch path. WebKit can only
+// use ranges whose element entries all belong to the same instance.
+export function ppuTailCallSpans({ parts, tableBase, tableSize }, descriptors, perInstance) {
+  if (!tableSize) return [];
+  if (!perInstance) return [[tableBase, tableBase + tableSize]];
+  const spans = [];
+  for (const [index, part] of parts.entries()) {
+    if (part.tableSize && descriptors[index].localTableOnly === true)
+      spans.push([part.elemBase, part.elemBase + part.tableSize]);
+  }
+  return spans;
+}
+
 export async function loadPpuAotBundle({
   module, mainInstance, mainMemory, manifestUrl, bundle, expectedPolicy,
-  readyTimeoutMs = 60_000, log = () => {},
+  readyTimeoutMs = 60_000, log = () => {}, perPartSpans = false,
 }) {
   if (!(mainMemory instanceof WebAssembly.Memory)) throw new TypeError("mainMemory must be RPCS3's WebAssembly.Memory");
   bundle ??= openAotBundle("PPU", manifestUrl);
@@ -190,21 +204,18 @@ export async function loadPpuAotBundle({
   // before guest execution, so portable PPU branches can retain tail calls.
   // Safari 27 beta requires per-instance spans for return_call_indirect; Chrome/Firefox/Dawn
   // share one WebAssembly.Table safely across all parts of the same bundle.
+  const isSafari = typeof navigator === "object"
+    && /^((?!chrome|android|chromium|crios).)*safari/i.test(navigator.userAgent || "");
+  const perInstance = isSafari || perPartSpans || globalThis.RPCS3_PPU_PER_PART_SPANS === true;
+  const spanStats = { perInstance, registered: 0, slots: 0 };
   if (module._rpcs3_web_ppu_register_instance_span) {
-    const isSafari = typeof navigator === "object"
-      && /^((?!chrome|android|chromium|crios).)*safari/i.test(navigator.userAgent || "");
-    const anyLocal = parts.some((part, index) => part.tableSize && descriptors[index].localTableOnly === true);
-    const allLocal = parts.length > 1 && parts.every((part, index) => part.tableSize && descriptors[index].localTableOnly === true);
-    if (parts.length > 1 && !isSafari && globalThis.RPCS3_PPU_PER_PART_SPANS !== true && load.tableSize > 0) {
-      module.ccall("rpcs3_web_ppu_register_instance_span", null, ["number", "number"],
-        [load.tableBase, load.tableBase + load.tableSize]);
-      log(`PPU AOT bundle: registered contiguous cross-shard tail-call span ${load.tableBase}+${load.tableSize} (anyLocal=${anyLocal} allLocal=${allLocal})`);
-    } else {
-      for (const [index, part] of parts.entries()) if (part.tableSize && descriptors[index].localTableOnly === true) {
-        module.ccall("rpcs3_web_ppu_register_instance_span", null, ["number", "number"],
-          [part.elemBase, part.elemBase + part.tableSize]);
-      }
+    const spans = ppuTailCallSpans(load, descriptors, perInstance);
+    for (const span of spans) {
+      module.ccall("rpcs3_web_ppu_register_instance_span", null, ["number", "number"], span);
+      spanStats.registered++;
+      spanStats.slots += span[1] - span[0];
     }
+    log(`PPU AOT bundle: registered ${spans.length} tail-call spans (perInstance=${perInstance})`);
   }
   log(`PPU AOT bundle: layout ${parts.length} parts at table ${tableBase}+${load.tableSize}`);
   const populateStartedAt = performance.now();
@@ -255,7 +266,7 @@ export async function loadPpuAotBundle({
     log(`PPU AOT bundle: ${ready.workersReady} workers acknowledged, ${ready.errors.length} errors`);
     if (ready.errors.length) throw new Error(`PPU AOT worker population failed: ${ready.errors[0]}`);
     return {
-      parts: parts.length, blocks: blockCount, tableBase, tableSize: load.tableSize,
+      parts: parts.length, blocks: blockCount, tableBase, tableSize: load.tableSize, spanStats,
       sha1: typeof manifest.sha1 === "string" ? manifest.sha1 : null,
       bindings: load.bindings, compileMs, populateMs: registerMs, prebuilt: true,
       idleWorkersReady: ready.idleWorkersReady, idleWorkers: ready.idleWorkers,
@@ -305,6 +316,7 @@ export async function loadPpuAotBundle({
   if (ready.errors.length) throw new Error(`PPU AOT worker population failed: ${ready.errors[0]}`);
   const stats = {
     parts: parts.length,
+    spanStats,
     sha1: typeof manifest.sha1 === "string" ? manifest.sha1 : null,
     skippedRelocatable: manifest.parts.length - descriptors.length,
     blocks: pairs.length / 2,

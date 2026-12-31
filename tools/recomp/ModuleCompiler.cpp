@@ -13,6 +13,7 @@
 #include "llvm/IR/Verifier.h"
 #include "llvm/IRReader/IRReader.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Object/Wasm.h"
 #include "llvm/Passes/OptimizationLevel.h"
 #include "llvm/Passes/PassBuilder.h"
 #include "llvm/Support/FileSystem.h"
@@ -38,7 +39,9 @@ LLD_HAS_DRIVER(wasm)
 #include <fstream>
 #include <mutex>
 #include <sstream>
+#include <string_view>
 #include <thread>
+#include <unordered_set>
 
 #ifndef RPCS3_WEB
 #include <unistd.h>
@@ -190,7 +193,8 @@ namespace ps3recomp
 			uint32_t ordered_vm_reads = 0;
 			uint32_t simd_spills = 0;
 			uint32_t grouped_reads = 0;
-			std::vector<uint32_t> defined_entry_addrs;
+			std::vector<std::string> defined_entries;
+			std::vector<std::pair<std::string, uint32_t>> external_entries;
 		};
 
 		bool lower_llvm_module_to_object(
@@ -321,10 +325,18 @@ namespace ps3recomp
 			}
 			for (const auto& fn : mod)
 			{
-				uint32_t addr = 0;
-				if (!fn.isDeclaration() && fn.hasExternalLinkage() && wasm_codegen::parse_guest_fn_pc(fn.getName(), addr))
+				if (fn.hasExternalLinkage() && fn.getName().starts_with("__0x"))
 				{
-					out_obj.defined_entry_addrs.push_back(addr);
+					if (!fn.isDeclaration())
+						out_obj.defined_entries.push_back(fn.getName().str());
+					else if (!fn.use_empty())
+					{
+						uint32_t calls = 0;
+						for (const auto* user : fn.users())
+							if (const auto* call = llvm::dyn_cast<llvm::CallInst>(user); call && call->getCalledFunction() == &fn)
+								++calls;
+						out_obj.external_entries.emplace_back(fn.getName().str(), calls);
+					}
 				}
 			}
 
@@ -435,6 +447,36 @@ namespace ps3recomp
 			}
 
 			return lower_llvm_module_to_object(desc, *mod, shard.symbol_suffix, shard.frontend, opts, out_obj, err);
+		}
+
+		// Safari can tail-call within one instance only. Verify the final
+		// element indices after wasm-ld has assigned imports and functions.
+		// Unknown encodings keep the existing dispatcher fallback.
+		bool local_ppu_table(std::span<const uint8_t> bytes)
+		{
+			using namespace llvm;
+			const StringRef image(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+			auto wasm = object::ObjectFile::createWasmObjectFile(MemoryBufferRef(image, "PPU"));
+			if (!wasm)
+			{
+				consumeError(wasm.takeError());
+				return false;
+			}
+			const auto& file = **wasm;
+			const auto imported = file.getNumImportedFunctions();
+			bool any = false;
+			for (const auto& segment : file.elements())
+			{
+				if ((segment.Flags != 0 && segment.Flags != 2) || segment.TableNumber != 0)
+					return false;
+				for (const auto index : segment.Functions)
+				{
+					if (index < imported || index - imported >= file.functions().size())
+						return false;
+					any = true;
+				}
+			}
+			return any;
 		}
 
 		bool link_objects_to_shared_wasm(
@@ -783,14 +825,33 @@ namespace ps3recomp
 			return true;
 		}
 
-		// Coalesce up to 16 object shards into each linked shared .wasm module so V8 creates
-		// minimal WebAssembly.Instances per module while staying comfortably under V8's size limits!
-		constexpr size_t k_objs_per_wasm = 16;
+		// A guest tail call must never escape to a JS import. The regular
+		// shared-library link permits undefined symbols for runtime helpers,
+		// so check closure before delegating the single executable to wasm-ld.
+		if (lifted.linked_ppu_branches)
+		{
+			std::unordered_set<std::string_view> entries;
+			for (const auto& obj : objs)
+				entries.insert(obj.defined_entries.begin(), obj.defined_entries.end());
+			for (const auto& obj : objs)
+			{
+				for (const auto& [name, calls] : obj.external_entries)
+				{
+					if (!entries.contains(name))
+					{
+						err = "Missing linked PPU branch target " + name;
+						return false;
+					}
+					out.total_external_ppu_calls += calls;
+				}
+			}
+		}
+		const size_t objects_per_wasm = lifted.linked_ppu_branches ? n : 16;
 
 		uint32_t group_idx = 0;
-		for (size_t g = 0; g < n; g += k_objs_per_wasm, ++group_idx)
+		for (size_t g = 0; g < n; g += objects_per_wasm, ++group_idx)
 		{
-			const size_t gend = std::min(n, g + k_objs_per_wasm);
+			const size_t gend = std::min(n, g + objects_per_wasm);
 			CompiledPart part;
 			char fname[128];
 			std::snprintf(fname, sizeof(fname), "%s_%s_%02u.wasm", clean_base.c_str(), desc.sha1_hex.substr(0, 8).c_str(), group_idx);
@@ -829,6 +890,7 @@ namespace ps3recomp
 			   << "  \"codegen\": { \"semanticsVersion\": " << ppu_codegen_policy::semantics_version
 			   << ", \"returnDispatch\": " << *lifted.return_dispatch
 			   << ", \"linkPpuImports\": " << lifted.linked_ppu_imports
+			   << ", \"linkPpuBranches\": " << lifted.linked_ppu_branches
 			   << ", \"simdPpuSpills\": " << opts.simd_ppu_spills
 			   << ", \"groupPpuReads\": " << opts.group_ppu_reads
 			   << ", \"inlineReads\": " << opts.inline_reads
@@ -848,10 +910,12 @@ namespace ps3recomp
 			out.total_ordered_vm_reads += p.ordered_vm_reads;
 			out.total_jump_tables += p.jump_tables_lowered;
 			out.total_region_links += p.region_linked_calls;
+			const bool local = local_ppu_table(p.wasm_bytes);
+			out.local_table_parts += local;
 			if (i > 0) mf << ",\n";
 			mf << "    { \"url\": \"" << p.filename << "\", \"relocatable\": "
 			   << (desc.is_relocatable_wasm ? "true" : "false")
-			   << ", \"localTableOnly\": false, \"blockCount\": " << p.block_count << " }";
+			   << ", \"localTableOnly\": " << (local ? "true" : "false") << ", \"blockCount\": " << p.block_count << " }";
 		}
 		mf << "\n  ]\n}\n";
 		out.manifest_json = mf.str();

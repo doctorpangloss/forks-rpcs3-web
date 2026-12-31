@@ -46,6 +46,8 @@ namespace ps3recomp
 		uint32_t total_grouped_reads = 0;
 		uint32_t total_jump_tables = 0;
 		uint32_t total_region_links = 0;
+		uint32_t total_external_ppu_calls = 0;
+		uint32_t local_table_parts = 0;
 		// Populated when CompileOptions::static_lib is true.
 		std::vector<uint8_t> static_archive_bytes;
 		std::string static_register_cpp;

@@ -109,6 +109,9 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (latestFrame) frames[frames.length - 1] = latestFrame;
     };
     const flipTimings = [];
+    // Direct WebGPU posts these even with profiling disabled. Preserve the
+    // producer clock so a delayed observer cannot create a fictitious GPU gap.
+    const gpuCompletions = [];
     const recorder = options.frameTiming === "pipeline"
       ? createFramePipeline(options.pipelineStart, options.pipelineEnd, options.pipelineWindowStart, options.pipelineWindowEnd) : undefined;
     const pipeline = recorder?.data;
@@ -165,6 +168,9 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
     let frameRequestedAt = performance.now();
     worker.addEventListener("message", worker.__rpcs3Handler = async (event) => {
       if (event.data?.type === "runtime-gpu-done") {
+        const { frame, origin, doneMs } = event.data;
+        if (Number.isFinite(origin) && Number.isFinite(doneMs))
+          gpuCompletions.push({ frame, hostTimeMs: origin + doneMs });
         recorder?.completion(event.data);
         return;
       }
@@ -383,7 +389,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             spuWasmSelftest = (await requestWorker(worker, "spu-wasm-selftest-noop", "spu-wasm-selftest", 120_000))?.report;
           }
           if (chromeFrameRaf) cancelAnimationFrame(chromeFrameRaf);
-          const result = { flipTimings, chromeFrames, pipeline, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
+          const result = { flipTimings, chromeFrames, gpuCompletions, pipeline, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
           // The returned result retains detailed evidence. Duplicating thousands of
           // frame records and base64 pixels into a DOM text node creates a large
           // transient allocation precisely when a long device run finishes.
@@ -481,6 +487,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       ppuTimerDeadlines: options.ppuTimerDeadlines === true,
       ppuZeroYield: options.ppuZeroYield === true,
       ppuPollWakes: options.ppuPollWakes === true,
+      ppuPerPartSpans: options.ppuPerPartSpans === true,
       spuPortableCalls: options.spuPortableCalls === true,
       wasmRegions: options.strictAot === true ? options.wasmRegions : options.wasmRegions === true,
       dumpSurfaces: options.dumpSurfaces === true,

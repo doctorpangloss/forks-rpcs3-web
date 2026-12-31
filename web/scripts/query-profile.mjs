@@ -297,7 +297,7 @@ function summarizeNativeReplayWindow(report, opts) {
 
 // Each closing sample is also the next opening sample. Group by flip ID,
 // not record count, so a missing notification never shifts every later window.
-function splitReplayWindows(open, close, frames, timings, callbacks, width, measure) {
+function splitReplayWindows(open, close, frames, timings, callbacks, completions, width, measure) {
   const first = open.emuFlipId, last = close.emuFlipId;
   if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) throw new Error("Missing browser flip IDs");
   const anchors = new Map(frames.map(frame => [frame.emuFlipId, frame]));
@@ -307,7 +307,7 @@ function splitReplayWindows(open, close, frames, timings, callbacks, width, meas
     const end = anchors.get(id);
     if (!end) throw new Error(`Missing window counter sample at flip ${id}`);
     if (!(end.hostTimeMs > begin.hostTimeMs)) throw new Error(`Invalid window timestamps through flip ${id}`);
-    windows.push({ begin, end, records: [], timings: [], callbacks: [] });
+    windows.push({ begin, end, records: [], timings: [], callbacks: [], completions: [] });
     begin = end;
   }
   function partition(records, key) {
@@ -322,14 +322,16 @@ function splitReplayWindows(open, close, frames, timings, callbacks, width, meas
   }
   partition(frames, "records");
   partition(timings, "timings");
-  // Browser callbacks are ordered by host time and can coalesce several flips.
-  let index = 0;
-  for (const sample of callbacks) {
-    while (index + 1 < windows.length && sample.hostTimeMs > windows[index].end.hostTimeMs) ++index;
-    windows[index].callbacks.push(sample);
-    if (sample.hostTimeMs === windows[index].end.hostTimeMs) windows[index + 1]?.callbacks.push(sample);
+  // Each callback stream has its own ID sequence and an ordered host clock.
+  for (const [stream, key] of [[callbacks, "callbacks"], [completions, "completions"]]) {
+    let index = 0;
+    for (const sample of stream) {
+      while (index + 1 < windows.length && sample.hostTimeMs > windows[index].end.hostTimeMs) ++index;
+      windows[index][key].push(sample);
+      if (sample.hostTimeMs === windows[index].end.hostTimeMs) windows[index + 1]?.[key].push(sample);
+    }
   }
-  return windows.map(w => measure(w.begin, w.end, w.records, w.timings, w.callbacks));
+  return windows.map(w => measure(w.begin, w.end, w.records, w.timings, w.callbacks, w.completions));
 }
 
 function summarizeReportJson(data, opts) {
@@ -481,7 +483,8 @@ function summarizeReportJson(data, opts) {
     }
     const timings = result.flipTimings ?? data.flipTimings ?? [];
     const callbacks = result.chromeFrames ?? data.chromeFrames ?? [];
-    function measure(begin, end, records, engineTimings, notifications) {
+    const completions = result.gpuCompletions ?? data.gpuCompletions ?? [];
+    function measure(begin, end, records, engineTimings, notifications, fences) {
       const flips = flip(end) - flip(begin);
       const seconds = (time(end) - time(begin)) / 1000;
       const counterDelta = (read) => {
@@ -510,14 +513,14 @@ function summarizeReportJson(data, opts) {
         spuAotDispatches, spuAotDispatchesPerFlip: perFlip(spuAotDispatches),
         spuAotDispatchesPerSecond: perSecond(spuAotDispatches),
         ...mlaaWindow(begin, end),
-        ...(!probe && replayTiming(begin, end, records, engineTimings, notifications)),
+        ...(!probe && replayTiming(begin, end, records, engineTimings, notifications, fences)),
         spuWgslDispatches: counterDelta(frame => frame.spuAotTable?.wgslDispatches),
         spuWgslRegions: counterDelta(frame => frame.spuAotTable?.wgslRegions),
         spuWgslInstructions: counterDelta(frame => frame.spuAotTable?.wgslInstructions),
         fps: !probe && seconds > 0 ? flips / seconds : null,
       };
     }
-    const windows = opts.windowFlips && splitReplayWindows(open, close, frames, timings, callbacks, opts.windowFlips, measure);
+    const windows = opts.windowFlips && splitReplayWindows(open, close, frames, timings, callbacks, completions, opts.windowFlips, measure);
     const summaryPath = path.join(path.dirname(targetFile), "gameplay-summary.json");
     const summary = fs.existsSync(summaryPath) ? JSON.parse(fs.readFileSync(summaryPath, "utf8")) : {};
     const start = Date.parse(summary.runId?.replace(/^gameplay-(.*T)(\d+)-(\d+)-(\d+)-(\d+)Z$/, "$1$2:$3:$4.$5Z"));
@@ -530,7 +533,7 @@ function summarizeReportJson(data, opts) {
       wgslCatalog: data.browserConsole?.filter((line) => /SPU AOT bundle: (?:(?:kept|registered) \d+ .*WGSL kernels|installed \d+ WGSL chain runners)/.test(line))
         .slice(0, 4).map((line) => line.slice(0, 180)),
       wasmRegionSelection: data.browserConsole?.find((line) => /SPU AOT bundle: selected \d+ of \d+ Wasm regions/.test(line)),
-      ...measure(open, close, frames, timings, callbacks), windows,
+      ...measure(open, close, frames, timings, callbacks, completions), windows,
       sampleReadyMs: Math.round(close.hostTimeMs - start), wallMs: summary.wallMs,
       ppuInstructions: close.ppuInstructions, spuInstructions: close.spuInstructions,
       droppedPackets: close.droppedPackets, stoppedCleanly: result.shutdown?.stoppedCleanly,

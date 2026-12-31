@@ -1667,9 +1667,11 @@ scope.addEventListener("message", async (event) => {
         mainInstance,
         mainMemory,
         ...ppuBundle,
+        perPartSpans: event.data.ppuPerPartSpans === true,
         expectedPolicy: executablePolicy,
         log: (line) => { recordLog(line); console.log(line); },
       });
+      startup.ppuTailCalls = ppuAotTable.spanStats;
       // Declare which exec module the startup bundle placed so a later exec
       // load is not mistaken for the placed module's own blocks.
       if (ppuAotTable?.sha1 && module._rpcs3_web_ppu_aot_declare_exec_module) {

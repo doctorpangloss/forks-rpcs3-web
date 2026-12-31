@@ -774,6 +774,12 @@ namespace ps3recomp
 		out = {};
 		out.return_dispatch = opts.return_to_dispatcher;
 		out.linked_ppu_imports = opts.link_ppu_imports && !desc.is_relocatable_wasm;
+		if (opts.link_ppu_branches && (desc.is_prx || desc.is_relocatable_wasm || !opts.return_to_dispatcher || opts.frontend != LiftFrontend::LlvmIr))
+		{
+			err = "Direct PPU branches require a fixed LLVM executable with return dispatch";
+			return false;
+		}
+		out.linked_ppu_branches = opts.link_ppu_branches;
 		if (!opts.observe_pcs.empty() && (desc.is_relocatable_wasm || opts.frontend != LiftFrontend::LlvmIr))
 		{
 			err = "PPU instruction probes require a non-relocatable LLVM executable";
@@ -850,12 +856,20 @@ namespace ps3recomp
 					extra_direct_targets.push_back(stub.stub_pc);
 			}
 		}
-		if (const char* env = std::getenv("RPCS3_PPU_STATIC_CROSS_SHARD"); env && env[0] == '1')
+		// The executable can be split for LLVM compilation while still forming a
+		// single Wasm call graph at link time. Only name actual function entries.
+		// Keep import stubs under the existing ABI and live OPD policy above.
+		if (const char* env = std::getenv("RPCS3_PPU_STATIC_CROSS_SHARD"); out.linked_ppu_branches || (env && env[0] == '1'))
 		{
+			std::set<u32> stubs;
+			if (out.linked_ppu_branches)
+				for (const auto& stub : desc.stubs)
+					stubs.insert(stub.stub_pc);
 			extra_direct_targets.reserve(all_blocks.size() / 4);
 			for (const auto& b : all_blocks)
 			{
-				if (b.size && b.addr == b.function_addr)
+				if (b.size && b.addr == b.function_addr && !stubs.contains(b.addr) &&
+					(!out.linked_ppu_branches || executable_extent(desc, b.addr, b.size)))
 				{
 					extra_direct_targets.push_back(b.function_addr);
 				}

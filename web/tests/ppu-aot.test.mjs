@@ -3,7 +3,20 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { loadPpuAotBundle } from "../public/rpcs3-ppu-aot-table.mjs";
+import { loadPpuAotBundle, ppuTailCallSpans } from "../public/rpcs3-ppu-aot-table.mjs";
+
+it("registers even one shared-table executable and restricts WebKit to proven local elements", () => {
+  const first = { tableBase: 200, tableSize: 10, parts: [{ elemBase: 200, tableSize: 10 }] };
+  expect(ppuTailCallSpans(first, [{}], false)).toEqual([[200, 210]]);
+  expect(ppuTailCallSpans(first, [{}], true)).toEqual([]);
+  expect(ppuTailCallSpans(first, [{ localTableOnly: true }], true)).toEqual([[200, 210]]);
+  const load = { ...first, tableSize: 30, parts: [...first.parts,
+    { elemBase: 210, tableSize: 8 }, { elemBase: 218, tableSize: 0 }, { elemBase: 218, tableSize: 12 }] };
+  const descriptors = [true, false, true, true].map(localTableOnly => ({ localTableOnly }));
+  expect(ppuTailCallSpans(load, descriptors, true)).toEqual([[200, 210], [218, 230]]);
+  expect(ppuTailCallSpans(load, descriptors, false)).toEqual([[200, 230]]);
+  expect(ppuTailCallSpans({ ...first, tableSize: 0, parts: [] }, [], false)).toEqual([]);
+});
 
 it("identifies the manifest URL when a PPU bundle serves an HTML fallback", async () => {
   const manifestUrl = "data:text/html,<!doctype html>";

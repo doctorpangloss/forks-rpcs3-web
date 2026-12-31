@@ -42,6 +42,22 @@ it("never fills missing timings with averages or reuses a notification count as 
   expect(replayTiming(undefined, undefined, [])).toEqual({});
 });
 
+it("distinguishes a late observer from stalled GPU work without filling missing guest intervals", () => {
+  const frames = [{ emuFlipId: 22, hostTimeMs: 100 }, { emuFlipId: 26, hostTimeMs: 350 },
+    { emuFlipId: 28, hostTimeMs: 550 }];
+  const done = [[88, 80], [89, 130], [90, 190], [91, 250], [93, 310], [94, 560]]
+    .map(([frame, hostTimeMs]) => ({ frame, hostTimeMs }));
+  const result = replayTiming(frames[0], frames[2], frames, [], [], done);
+  expect(result.msPerFrame).toMatchObject({ samples: 0, unobserved: 6 });
+  expect(result.gpuCompletionGapsMs).toMatchObject({
+    records: 4, samples: 2, nonconsecutive: 1, max: 60, longestBatches: [
+      { from: 22, to: 26, elapsedMs: 250, completions: 4, longestQuietMs: 60 },
+      { from: 26, to: 28, elapsedMs: 200, completions: 0, longestQuietMs: 200 },
+    ],
+  });
+  expect(replayTiming(frames[0], frames[2], frames).gpuCompletionGapsMs).toBeUndefined();
+});
+
 it("measures framebuffer skips within the window and distinguishes missing or reset counters from zero", () => {
   const frame = (uploads, reads) => ({ spuAotTable: {
     gpuMlaaSkippedUploads: uploads, gpuMlaaSkippedReadbacks: reads, mlaaThresholdDispatches: 100 * uploads, mlaaThresholdFallbacks: 7,

@@ -40,6 +40,7 @@ import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runti
 //   RPCS3_PPU_TIMER_DEADLINES=1   Use LV2 deadlines for short positive sys_timer_usleep requests
 //   RPCS3_PPU_ZERO_YIELD=1        Try LV2 yield before falling back to a timed sleep for zero requests
 //   RPCS3_PPU_POLL_WAKES=1        Wake repeated zero sleeps when an observed reservation line changes
+//   RPCS3_PPU_PER_PART_SPANS=1    Restrict tail calls to proven same-instance entries as on Safari
 //   RPCS3_SPURS_FIRMWARE_AOT=1     Use the offline firmware provider for cellSpurs exports
 //   RPCS3_FIBER_CONTEXT_HLE=0     Execute Cell Fiber context routines through guest AOT
 //   RPCS3_SPU_SINGLE_BLOCK=1   Dispatch one compiled SPU entry at a time for fault isolation
@@ -306,6 +307,7 @@ const runOptions = {
   ppuTimerDeadlines: env.RPCS3_PPU_TIMER_DEADLINES === "1",
   ppuZeroYield: env.RPCS3_PPU_ZERO_YIELD === "1",
   ppuPollWakes: env.RPCS3_PPU_POLL_WAKES === "1",
+  ppuPerPartSpans: env.RPCS3_PPU_PER_PART_SPANS === "1",
   spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
   frameTiming: env.RPCS3_FRAME_TIMING === "1" ? "waits"
     : ["waits", "readback", "pipeline"].includes(env.RPCS3_FRAME_TIMING) ? env.RPCS3_FRAME_TIMING

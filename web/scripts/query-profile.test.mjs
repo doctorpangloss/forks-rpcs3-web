@@ -85,6 +85,7 @@ test("browser windows share counters, keep a partial tail and match single-windo
     ppuAotDispatches: i * 5, spuAotTable: { dispatches: i < 3 ? i * 20 : i - 3 },
   }));
   const result = { frames, flipTimings: frames.map(({ emuFlipId, hostTimeMs }) => ({ emuFlipId, hostTimeMs })),
+    gpuCompletions: frames.map(({ emuFlipId, hostTimeMs }) => ({ frame: emuFlipId + 32, hostTimeMs })),
     chromeFrames: frames.map(({ emuFlipId, hostTimeMs }) => ({ presented: emuFlipId, hostTimeMs })) };
   const run = (start, end, ...args) => JSON.parse(execFileSync(process.execPath, [query.pathname, report,
     "--replay-window", "--gameplay-start-flip", String(start), "--gameplay-end-flip", String(end), ...args],
@@ -98,6 +99,8 @@ test("browser windows share counters, keep a partial tail and match single-windo
   const single = run(13, 14);
   assert.deepEqual(full.windows[1].msPerFrame, single.msPerFrame);
   assert.deepEqual(full.windows[1].notificationGapsMs, single.notificationGapsMs);
+  assert.deepEqual(full.windows[1].gpuCompletionGapsMs, single.gpuCompletionGapsMs);
+  assert.equal(single.gpuCompletionGapsMs.max, 120);
   assert.equal(full.windows[1].notificationGapsMs.samples, 2);
   assert.equal(full.windows[1].msPerFrame.gapsOver100Ms, 1);
   assert.throws(() => run(11, 15, "--window-flips", "0"), /positive window size/);

@@ -32,6 +32,7 @@ const replayKeys = [
   "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES", "PPU_LINK_RESERVE",
   "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
   "SPU_SINGLE_BLOCK", "SPURS_SELECTOR", "DIRECT_RESERVATION_WAIT", "PPU_TIMER_DEADLINES", "PPU_ZERO_YIELD", "PPU_POLL_WAKES",
+  "PPU_PER_PART_SPANS",
   "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "GPU_MLAA", "SPURS_JOB_CHAIN_HLE", "SPURS_HANDLER_HLE", "SPURS_FIRMWARE_AOT", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",
   "DIRECT_BIND_CACHE", "DIRECT_SUBMIT_DRAWS", "READ_COLOR_BUFFERS", "PRESENTATION_YIELD", "CLOCK_SCALE", "RESOLUTION_SCALE",
 ].map((key) => `RPCS3_${key}`);
@@ -248,7 +249,8 @@ const lastGameplay = gameplay.at(-1);
 const gameplayFlips = lastGameplay ? lastGameplay.emuFlipId - beforeGameplay.emuFlipId : 0;
 const gameplayElapsedMs = lastGameplay ? lastGameplay.hostTimeMs - beforeGameplay.hostTimeMs : 0;
 const timing = replayTiming(beforeGameplay, lastGameplay, list,
-  report?.result?.flipTimings ?? report?.flipTimings, report?.result?.chromeFrames ?? report?.chromeFrames);
+  report?.result?.flipTimings ?? report?.flipTimings, report?.result?.chromeFrames ?? report?.chromeFrames,
+  report?.result?.gpuCompletions ?? report?.gpuCompletions);
 const mean = gameplayFlips ? gameplayElapsedMs / gameplayFlips : null;
 const fps = probe || mean === null ? null : 1000 / mean;
 const drawCoverage = gameplayFlips ? drawActiveIntervals / gameplayFlips : 0;

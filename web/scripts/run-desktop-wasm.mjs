@@ -161,6 +161,7 @@ function parseArgs(argv) {
     else if (a === "--ppu-timer-deadlines") opts.ppuTimerDeadlines = true;
     else if (a === "--ppu-zero-yield") opts.ppuZeroYield = true;
     else if (a === "--ppu-poll-wakes") opts.ppuPollWakes = true;
+    else if (a === "--ppu-per-part-spans") opts.ppuPerPartSpans = true;
     else if (a === "--ppu-link-reserve" && argv[i + 1]) opts.ppuLinkReserve = Number(argv[++i]);
     else if (a === "--spu-wgsl") opts.spuWgsl = true;
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
@@ -689,6 +690,7 @@ async function main() {
       ppuTimerDeadlines: opts.ppuTimerDeadlines,
       ppuZeroYield: opts.ppuZeroYield,
       ppuPollWakes: opts.ppuPollWakes,
+      ppuPerPartSpans: opts.ppuPerPartSpans,
       ppuInlineWrites: bundleOptions.ppuInlineWrites === true,
       spuWgsl: opts.spuWgsl,
       spuExecutionSlices: opts.spuExecutionSlices,

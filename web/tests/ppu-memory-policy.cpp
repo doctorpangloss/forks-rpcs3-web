@@ -139,9 +139,26 @@ static int memory_fixture(llvm::Module& m)
 	auto* first = read32(-4);
 	auto* third = read32(4);
 	b.CreateRet(b.CreateAdd(b.CreateSub(second, first), third));
+	// Mix widths and signed displacements like a stack frame. A second
+	// worker can revoke and republish the page between individual stores.
+	auto* scatter = function("scatter", b.getVoidTy(), {i64});
+	const auto store = [&](int displacement, unsigned width, uint64_t value)
+	{
+		auto* addr = b.CreateTrunc(b.CreateAdd(scatter->getArg(0), b.getInt64(displacement)), ea);
+		b.CreateCall(m.getFunction("rpcs3_web_vm_write" + std::to_string(width) + "_raw"),
+			{addr, b.getIntN(width, value)});
+	};
+	auto interleave = m.getOrInsertFunction("interleave", b.getVoidTy());
+	store(0, 32, 0x12345678);
+	b.CreateCall(interleave);
+	store(-4, 16, 0x3344);
+	b.CreateCall(interleave);
+	store(8, 64, 0x100000001ull);
+	store(4, 8, 0x55);
+	b.CreateRetVoid();
 	uint32_t grouped = 0;
 	if (wasm_codegen::preserve_ordered_vm_reads(m) != 4 ||
-		wasm_codegen::inline_vm_reads(m, true, &grouped) != 13 || wasm_codegen::inline_vm_writes(m, true) != 8 ||
+		wasm_codegen::inline_vm_reads(m, true, &grouped) != 13 || wasm_codegen::inline_vm_writes(m, true) != 12 ||
 		m.getGlobalVariable("__rpcs3_guest_flat_base") || wide->size() != 1)
 		return 1;
 	if (grouped != 6)

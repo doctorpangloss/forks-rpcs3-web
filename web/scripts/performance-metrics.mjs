@@ -36,7 +36,37 @@ function drawDistribution(first, last, frames) {
   return { drawDistribution: { samples, distinct: counts.size, common } };
 }
 
-export function replayTiming(first, last, frames, timings = [], callbacks = []) {
+// Queue completion callbacks use the RSX worker's own presentation sequence.
+// Neither its IDs nor the event delivery times are guest flip boundaries.
+function completionTiming(first, last, frames, completions) {
+  const times = completions.filter(c => Number.isSafeInteger(c.frame) &&
+    c.hostTimeMs >= first.hostTimeMs && c.hostTimeMs <= last.hostTimeMs);
+  if (!times.length) return {};
+  const intervals = [];
+  for (let i = 1; i < times.length; i++) {
+    const dt = times[i].hostTimeMs - times[i - 1].hostTimeMs;
+    if (times[i].frame === times[i - 1].frame + 1 && dt > 0) intervals.push(dt);
+  }
+  const sparse = [];
+  let previous = first;
+  for (const frame of frames) {
+    if (frame.emuFlipId <= previous.emuFlipId || frame.emuFlipId > last.emuFlipId) continue;
+    if (frame.emuFlipId > previous.emuFlipId + 1 && frame.hostTimeMs > previous.hostTimeMs)
+      sparse.push({ from: previous.emuFlipId, to: frame.emuFlipId, start: previous.hostTimeMs, end: frame.hostTimeMs });
+    previous = frame;
+  }
+  const longestBatches = sparse.sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, 5)
+    .map(({ from, to, start, end }) => {
+      const during = times.filter(c => c.hostTimeMs > start && c.hostTimeMs <= end);
+      const boundaries = [start, ...during.map(c => c.hostTimeMs).sort((a, b) => a - b), end];
+      return { from, to, elapsedMs: end - start, completions: during.length,
+        longestQuietMs: boundaries.slice(1).reduce((max, t, i) => Math.max(max, t - boundaries[i]), 0) };
+    });
+  return { gpuCompletionGapsMs: { ...gaps(intervals), records: times.length,
+    nonconsecutive: times.length - 1 - intervals.length, longestBatches } };
+}
+
+export function replayTiming(first, last, frames, timings = [], callbacks = [], completions = []) {
   if (!first || !last || last.emuFlipId <= first.emuFlipId) return {};
   const flips = last.emuFlipId - first.emuFlipId;
   // The opening counter sample is the start of the first measured interval.
@@ -78,6 +108,7 @@ export function replayTiming(first, last, frames, timings = [], callbacks = []) 
     previous = { hostTimeMs, presented };
   }
   return { msPerFrame, ...drawDistribution(first.emuFlipId, last.emuFlipId, frames),
+    ...completionTiming(first, last, frames, completions),
     ...(callbackGaps.length && { notificationGapsMs: { ...gaps(callbackGaps), coalesced } }) };
 }
 

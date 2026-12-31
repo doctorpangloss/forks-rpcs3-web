@@ -7,6 +7,8 @@ import { closeSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { Worker } from "node:worker_threads";
+import { once } from "node:events";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
 const haveToolchain = Number(process.versions.node.split(".")[0]) >= 24 &&
@@ -115,4 +117,67 @@ test("paged wasm64 guest uses 32-bit EAs, 64-bit host pages, and precise slow pa
     assert.equal(w.read32(0xe0040000), 123);
     assert.deepEqual(calls, [["rpcs3_web_vm_write32_raw", alias, 52], ["rpcs3_web_vm_write64_raw", ea + 3, 41n],
       ["rpcs3_web_vm_read32_raw", 0xe0040000]]);
+  });
+
+test("PPU stores respect concurrent page revocation, remapping and 32-bit wrap",
+  { skip: !haveToolchain && "requires Node 24+ and LLVM 22 with Wasm" }, async () => {
+    const dir = mkdtempSync(join(tmpdir(), "rpcs3-stores-"));
+    let mod;
+    try {
+      mod = compileFixture(dir);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+    const calls = [];
+    const env = {};
+    for (const { name } of WebAssembly.Module.imports(mod)) {
+      env[name] = (ea, ...args) => calls.push([name, ea >>> 0, ...args]);
+    }
+    const phase = new Int32Array(new SharedArrayBuffer(4));
+    let active = false;
+    env.interleave = () => {
+      if (!active) return;
+      const step = Atomics.add(phase, 0, 1) + 1;
+      Atomics.notify(phase, 0);
+      assert.notEqual(Atomics.wait(phase, 0, step, 5000), "timed-out");
+      assert.equal(Atomics.load(phase, 0), step + 1);
+    };
+    const w = new WebAssembly.Instance(mod, { env }).exports;
+    w.memory.grow(65538n - BigInt(w.memory.buffer.byteLength / 65536));
+    const data = new DataView(w.memory.buffer);
+    const page = 0xc0010000;
+    const first = 2 ** 32 + 4096, second = first + 4096;
+    const slot = new BigUint64Array(w.memory.buffer,
+      Number(w.__rpcs3_guest_write_pages.value) + (page >>> 12) * 8, 1);
+    Atomics.store(slot, 0, BigInt(first));
+    w.scatter(BigInt(page + 4080));
+    assert.deepEqual(calls, []);
+    assert.equal(data.getUint16(first + 4076, true), 0x3344);
+    assert.equal(data.getBigUint64(first + 4088, true), 0x100000001n);
+    w.scatter(BigInt(page + 4081));
+    assert.deepEqual(calls.splice(0), [["rpcs3_web_vm_write64_raw", page + 4089, 0x100000001n]]);
+    for (const addr of [0, 0xfffffff8, 0x40010004]) {
+      w.scatter(BigInt(addr));
+      assert.deepEqual(calls.splice(0), [
+        ["rpcs3_web_vm_write32_raw", addr, 0x12345678],
+        ["rpcs3_web_vm_write16_raw", (addr - 4) >>> 0, 0x3344],
+        ["rpcs3_web_vm_write64_raw", (addr + 8) >>> 0, 0x100000001n],
+        ["rpcs3_web_vm_write8_raw", (addr + 4) >>> 0, 0x55],
+      ]);
+    }
+    active = true;
+    const worker = new Worker(new URL("./ppu-store-page-worker.mjs", import.meta.url),
+      { workerData: { phase, memory: w.memory, offset: slot.byteOffset, second } });
+    try {
+      await once(worker, "message", { signal: AbortSignal.timeout(5000) });
+      w.scatter(0x100000000n + BigInt(page + 12));
+      assert.deepEqual(calls, [["rpcs3_web_vm_write16_raw", page + 8, 0x3344]]);
+      assert.equal(data.getUint32(first + 12, true), 0x12345678);
+      assert.equal(data.getUint16(first + 8, true), 0);
+      assert.equal(data.getBigUint64(first + 20, true), 0n);
+      assert.equal(data.getBigUint64(second + 20, true), 0x100000001n);
+      assert.equal(data.getUint8(second + 16), 0x55);
+    } finally {
+      await worker.terminate();
+    }
   });
