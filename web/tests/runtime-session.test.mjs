@@ -1,6 +1,14 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { createDisplayPacer, createIntroStart, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
 
+it("accepts framebuffer bypass only for the requested approximate MLAA mode", () => {
+  const stats = { gpuMlaaSkippedReadbacks: 4, gpuMlaaSkippedUploads: 4, gpuMlaaDispatches: 2 };
+  expect(mlaaVerificationError(undefined, stats)).toMatch(/Unverified/);
+  expect(mlaaVerificationError(undefined, stats, 1)).toBeUndefined();
+  expect(mlaaVerificationError(undefined, { ...stats, gpuMlaaDispatches: 0 }, 1)).toMatch(/GPU pass/);
+  expect(mlaaVerificationError(undefined, { ...stats, gpuMlaaSkippedUploads: 3 }, 1)).toMatch(/matching/);
+});
+
 it("distinguishes verified guest SPURS reservations from host dispatches", () => {
   const stats = { mode: "verify", guestStores: 32, verified: 29, retries: 3, mismatches: 0, calls: 0 };
   expect(spursSelectorError("verify", stats)).toBeUndefined();

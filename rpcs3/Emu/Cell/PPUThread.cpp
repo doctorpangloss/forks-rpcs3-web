@@ -723,7 +723,7 @@ namespace
 	struct import_sample
 	{
 		std::atomic<u64> key{0};
-		std::atomic<u64> hle{0}, guest{0}, transfers{0};
+		std::atomic<u64> hle{0}, guest{0}, transfers{0}, hle_ns{0};
 	};
 
 	std::array<import_sample, 2048> import_samples{};
@@ -777,8 +777,8 @@ void ppu_web_append_import_profile(std::string& report)
 		if (const u64 key = slot.key.load(std::memory_order_relaxed))
 		{
 			const u32 route = static_cast<u32>(key >> 32);
-			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u)",
-				first ? "" : ",", static_cast<u32>(key), slot.hle.load(), slot.guest.load(), slot.transfers.load());
+			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u,"hleNs":%u)",
+				first ? "" : ",", static_cast<u32>(key), slot.hle.load(), slot.guest.load(), slot.transfers.load(), slot.hle_ns.load());
 			if (route & 0x80000000u)
 			{
 				const u32 index = route & 0x7fffffffu;
@@ -2661,7 +2661,15 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		if (sample)
 			sample->hle.fetch_add(1, std::memory_order_relaxed);
 	}
+	// Timing belongs to the diagnostic import profile only. Keep the normal
+	// HLE boundary free of clock reads, including its frequent GCM queries.
+	const auto hle_start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 	entry.hle_hook(ppu, {entry.opcode}, entry.op, &ppu_ret);
+	if (sample)
+	{
+		const auto elapsed = std::chrono::steady_clock::now() - hle_start;
+		sample->hle_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(), std::memory_order_relaxed);
+	}
 	if (sample && transfer.continuation)
 		sample->transfers.fetch_add(1, std::memory_order_relaxed);
 	if (transfer.continuation)

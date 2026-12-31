@@ -1515,9 +1515,12 @@ scope.addEventListener("message", async (event) => {
       throw new Error(`Unsupported SPURS selector mode ${spursSelector}`);
     }
     module._rpcs3_web_set_spurs_selector?.(spursSelectorModes.get(spursSelector));
-    // A framebuffer transfer of the right size is not evidence of an MLAA
-    // job. In particular, a verifier must see the actual transferred pixels.
-    module._rpcs3_web_set_gpu_mlaa?.(0);
+    // The approximate GPU pass keeps guest synchronization while avoiding
+    // framebuffer transfers through guest memory.
+    if (event.data.gpuMlaa && !module._rpcs3_web_set_gpu_mlaa) {
+      throw new Error("This core does not support fast GPU MLAA");
+    }
+    module._rpcs3_web_set_gpu_mlaa?.(event.data.gpuMlaa === 1 ? 1 : 0);
     if (event.data.spursJobChainHle === false && !module._rpcs3_web_set_spurs_job_chain_hle) {
       throw new Error("This core does not support the SPURS job-chain AOT control");
     }

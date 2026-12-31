@@ -40,11 +40,12 @@
 //   Add --flip-report report.json to align watched writes with measured RSX flip intervals.
 //   node web/scripts/query-profile.mjs native.log --native-dma-timeline --state-reference native-flips.json --gameplay-start-flip 4601
 //   node web/scripts/query-profile.mjs capture.ls --spu-call --registers 3,7,8,10
+//   node web/scripts/query-profile.mjs capture.ls --spu-call --ls-diff --top 12
 //   node web/scripts/query-profile.mjs fault.ls.atomics.json --atomic-trace --search 0x000025e8 --top 5
 //   node web/scripts/query-profile.mjs active.spu.json --dma-sites --top 5
 //   node web/scripts/query-profile.mjs active.spu.json --spu-wait-samples --top 5
 //   node web/scripts/query-profile.mjs native.mfc --atomic-trace --search 0x00003160 --top 5
-//   node web/scripts/query-profile.mjs fault.ls --spu-snapshot --ls-range 0x200:0x240 --registers 0,1,3
+//   node web/scripts/query-profile.mjs fault.ls --spu-snapshot --ls-range 0x200:0x240 --registers 0,1,3 --vector-registers 3
 import fs from "node:fs";
 import { createHash } from "node:crypto";
 import { descriptorTimeline, pairDescriptorReads, parseDescriptorFingerprint, parseDescriptorSpan } from "./descriptor-timeline.mjs";
@@ -182,6 +183,8 @@ function parseArgs(argv) {
     else if (a === "--spu-snapshot") opts.spuSnapshot = true;
     else if (a === "--ls-range") opts.lsRange = argv[++i];
     else if (a === "--registers") opts.registers = argv[++i];
+    else if (a === "--vector-registers") opts.vectorRegisters = argv[++i];
+    else if (a === "--ls-diff") opts.lsDiff = true;
     else if (a === "--combine-workers") opts.combineWorkers = opts.allWorkers = true;
     else if (a === "--json") opts.json = true;
     else if (!a.startsWith("--")) opts.files.push(a);
@@ -189,6 +192,9 @@ function parseArgs(argv) {
   if (opts.descriptorFieldOffset !== undefined && opts.descriptorGetPc === undefined) {
     throw new Error("--descriptor-field-offset requires --descriptor-get-pc");
   }
+  // A catalog asks for source attribution across the sampled SPU stack.
+  // Without a caller target the old query silently reported zero programs.
+  if (opts.spuCatalog && !opts.callers) opts.callers = /./;
   return opts;
 }
 
@@ -1027,11 +1033,18 @@ if (opts.atomicTrace) {
 function summarizeSpuSnapshot(ls, gprs) {
   if (ls.length !== 0x40000 || gprs.length !== 128 * 16) throw new Error("Expected a single SPU local store and register file");
   const hex = value => value.toString(16).padStart(8, "0");
-  const registers = {};
-  for (const value of (opts.registers ?? "0,1,3,4,5,6").split(",")) {
+  const registerIndices = values => values.split(",").map(value => {
     const index = Number(value);
     if (!value.trim() || !Number.isInteger(index) || index < 0 || index >= 128) throw new Error("Expected SPU register indices 0 to 127");
+    return index;
+  });
+  const registers = {};
+  for (const index of registerIndices(opts.registers ?? "0,1,3,4,5,6")) {
     registers["r" + index] = hex(gprs.readUInt32LE(index * 16 + 12));
+  }
+  const vectorRegisters = {};
+  for (const index of opts.vectorRegisters ? registerIndices(opts.vectorRegisters) : []) {
+    vectorRegisters["r" + index] = Array.from({ length: 4 }, (_, lane) => hex(gprs.readUInt32LE(index * 16 + lane * 4)));
   }
   const lines = {};
   if (opts.lsRange) {
@@ -1058,7 +1071,7 @@ function summarizeSpuSnapshot(ls, gprs) {
     }
     identity = hash.digest("hex");
   }
-  return { registers, lines, identity };
+  return { registers, ...(opts.vectorRegisters ? { vectorRegisters } : {}), lines, identity };
 }
 if (opts.spuSnapshot) {
   console.log(JSON.stringify(summarizeSpuSnapshot(fs.readFileSync(targetFile), fs.readFileSync(targetFile + ".gpr")), null, 2));
@@ -1078,6 +1091,8 @@ if (opts.spuCall) {
   const changedBytesByLane = [0, 0, 0, 0];
   const changedBitsByLane = [0, 0, 0, 0];
   const changedBytesByPage = new Map();
+  const changedWords = [];
+  let changedWordCount = 0;
   for (let offset = 0; offset < lsSize; offset++) {
     const changedBits = store[offset] ^ store[lsSize + offset];
     if (!changedBits) continue;
@@ -1086,9 +1101,18 @@ if (opts.spuCall) {
     const page = offset & ~0xfff;
     changedBytesByPage.set(page, (changedBytesByPage.get(page) ?? 0) + 1);
   }
+  if (opts.lsDiff) {
+    for (let offset = 0; offset < lsSize; offset += 4) {
+      const before = store.readUInt32BE(offset);
+      const after = store.readUInt32BE(lsSize + offset);
+      if (before === after) continue;
+      changedWordCount++;
+      if (changedWords.length < opts.top) changedWords.push({ address: hex(offset), before: hex(before), after: hex(after) });
+    }
+  }
   console.log(JSON.stringify({
     type: "rpcs3-spu-call",
-    ...(opts.lsRange || opts.registers || opts.lsHashRanges ? {
+    ...(opts.lsRange || opts.registers || opts.vectorRegisters || opts.lsHashRanges ? {
       entry: summarizeSpuSnapshot(store.subarray(0, lsSize), regs.subarray(0, gprSize)),
       exit: summarizeSpuSnapshot(store.subarray(lsSize), regs.subarray(gprSize)),
     } : {}),
@@ -1096,6 +1120,7 @@ if (opts.spuCall) {
     entryArguments: Array.from({ length: 6 }, (_, index) => hex(scalar(3 + index))),
     changedBytesByLane,
     changedBitsByLane: changedBitsByLane.map(hex),
+    ...(opts.lsDiff ? { changedWordCount, changedWords } : {}),
     pages: [...changedBytesByPage].map(([base, bytes]) => ({ base: hex(base), bytes })),
   }, null, 2));
   process.exit(0);
@@ -1338,9 +1363,13 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   if (opts.allWorkers && meta) {
     const summaries = [];
     for (const t of meta.targets || []) {
-      if (!t.profilePath || !fs.existsSync(t.profilePath) || (t.activeWorkSamples || 0) === 0) continue;
-      const prof = JSON.parse(fs.readFileSync(t.profilePath, "utf8"));
-      summaries.push(analyzeCpuProfile(prof, path.basename(t.profilePath), opts, t.targetInfo));
+      if (!t.profilePath || (t.activeWorkSamples || 0) === 0) continue;
+      // Profile bundles remain queryable after the evidence directory moves.
+      const profilePath = fs.existsSync(t.profilePath) ? t.profilePath
+        : path.join(path.dirname(targetFile), path.basename(t.profilePath));
+      if (!fs.existsSync(profilePath)) continue;
+      const prof = JSON.parse(fs.readFileSync(profilePath, "utf8"));
+      summaries.push(analyzeCpuProfile(prof, path.basename(profilePath), opts, t.targetInfo));
     }
     const output = opts.spuCatalog ? attributeSpuCallers(summaries, opts)
       : opts.combineWorkers ? combineWorkerProfiles(summaries, opts) : summaries;

@@ -40,8 +40,17 @@ export const spuMlaaModes = new Map([
   ["hle-blend", 15],
 ]);
 
-export function mlaaVerificationError(requested, stats) {
-  if (stats?.gpuMlaaSkippedReadbacks || stats?.gpuMlaaSkippedUploads) {
+export function mlaaVerificationError(requested, stats, gpuMlaaMode = 0) {
+  const skippedReadbacks = stats?.gpuMlaaSkippedReadbacks ?? 0;
+  const skippedUploads = stats?.gpuMlaaSkippedUploads ?? 0;
+  if (gpuMlaaMode) {
+    if (!skippedReadbacks || skippedReadbacks !== skippedUploads) {
+      return "Approximate MLAA did not complete matching framebuffer bypasses";
+    }
+    if (!(stats?.gpuMlaaDispatches > 0)) {
+      return "Fast GPU MLAA did not run a GPU pass";
+    }
+  } else if (skippedReadbacks || skippedUploads) {
     return "Unverified GPU MLAA bypassed a guest framebuffer transfer";
   }
   if (stats?.mlaaMismatches) return `MLAA output differed on ${stats.mlaaMismatches} calls`;

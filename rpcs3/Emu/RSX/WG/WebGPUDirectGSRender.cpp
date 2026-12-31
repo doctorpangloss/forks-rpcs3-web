@@ -453,9 +453,9 @@ namespace
 	u64 g_gpu_mlaa_pending_seq = 0;
 	u32 g_gpu_mlaa_pending_host_base = 0;
 	u32 g_gpu_mlaa_pending_host_end = 0;
-	u64 g_gpu_mlaa_dispatches = 0;
-	u64 g_gpu_mlaa_skipped_readbacks = 0;
-	u64 g_gpu_mlaa_skipped_uploads = 0;
+	std::atomic<u64> g_gpu_mlaa_dispatches{0};
+	std::atomic<u64> g_gpu_mlaa_skipped_readbacks{0};
+	std::atomic<u64> g_gpu_mlaa_skipped_uploads{0};
 }
 
 EM_JS(void, rpcs3_web_direct_gpu_mlaa_prepare, (WGPUDevice device, u32 width, u32 height), {
@@ -1309,29 +1309,29 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_gpu_mlaa(u32 enabled)
 	g_gpu_mlaa_enabled.store(enabled != 0, std::memory_order_release);
 	g_gpu_mlaa_pending_surface = nullptr;
 	g_gpu_mlaa_pending_seq = 0;
-	g_gpu_mlaa_dispatches = 0;
-	g_gpu_mlaa_skipped_readbacks = 0;
-	g_gpu_mlaa_skipped_uploads = 0;
+	g_gpu_mlaa_dispatches.store(0, std::memory_order_relaxed);
+	g_gpu_mlaa_skipped_readbacks.store(0, std::memory_order_relaxed);
+	g_gpu_mlaa_skipped_uploads.store(0, std::memory_order_relaxed);
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_dispatches()
 {
-	return static_cast<u32>(g_gpu_mlaa_dispatches);
+	return static_cast<u32>(g_gpu_mlaa_dispatches.load(std::memory_order_relaxed));
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_skipped_readbacks()
 {
-	return static_cast<u32>(g_gpu_mlaa_skipped_readbacks);
+	return static_cast<u32>(g_gpu_mlaa_skipped_readbacks.load(std::memory_order_relaxed));
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_skipped_uploads()
 {
-	return static_cast<u32>(g_gpu_mlaa_skipped_uploads);
+	return static_cast<u32>(g_gpu_mlaa_skipped_uploads.load(std::memory_order_relaxed));
 }
 
 bool rpcs3_web_gpu_mlaa_active()
 {
-	return g_gpu_mlaa_enabled.load(std::memory_order_relaxed) && g_gpu_mlaa_dispatches > 0;
+	return g_gpu_mlaa_enabled.load(std::memory_order_relaxed) && g_gpu_mlaa_dispatches.load(std::memory_order_relaxed) > 0;
 }
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_mlaa_capture_arm(u32 enabled, u32 first_frame, u32 sync_spu)

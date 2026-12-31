@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import { checkpointInputs, checkpointPreview, matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
+import { checkpointInputs, checkpointPreview, matchedCheckpointInputs, matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
 test("selects all replay bundles from one build inventory", async () => {
   const publicDir = await mkdtemp(path.join(tmpdir(), "rpcs3-title-inventory-"));
@@ -89,8 +89,26 @@ test("restores a valid capture made before the draw threshold", async () => {
   await assert.rejects(replayCheckpoint({ ...restored, gameplayFlips: 0 }));
 });
 
+test("recovers a completed capture after a later failure and preserves its exact core", async () => {
+  const checkpoint = await replayCheckpoint({ ...saved, runtimeOk: false, savestateFlip: 3161,
+    report: "report.json" }, true, async report => {
+    assert.equal(report, "report.json");
+    return { target: "/opfs/games/disc.iso", coreUrl: "./core/recorded/rpcs3.mjs" };
+  });
+  assert.deepEqual(checkpoint, { game: state, flip: 3161, coreUrl: "./core/recorded/rpcs3.mjs" });
+});
+
+test("matched windows reject a checkpoint taken with different boot inputs", () => {
+  const same = [{ frame: 1, digital1: 8 }, { frame: 3160, digital1: 0 }, { frame: 3300, digital1: 8 }];
+  assert.deepEqual(matchedCheckpointInputs(same, [...same, { frame: 4500, digital1: 0 }], 3161),
+    [{ frame: 0, digital1: 0 }, { frame: 139, digital1: 8 }, { frame: 1339, digital1: 0 }]);
+  matchedCheckpointInputs(same, [{ digital1: 8, frame: 1 }, { digital1: 0, frame: 3160 }], 3161);
+  assert.throws(() => matchedCheckpointInputs(same,
+    [{ frame: 1, digital1: 8 }, { frame: 3100, digital1: 0 }], 3161), /different inputs/);
+});
+
 test("rejects missing or failed checkpoints", async () => {
-  await assert.rejects(replayCheckpoint({ ...saved, runtimeOk: false }));
+  await assert.rejects(replayCheckpoint({ ...saved, runtimeOk: false, savestateBytes: 0 }));
   await assert.rejects(replayCheckpoint({ ...restored, checkpointPath: "/opfs/games/disc.iso" }));
   await assert.rejects(replayCheckpoint({ ...restored, checkpointDiagnostic: false }));
 });

@@ -26,6 +26,9 @@ test("SPU source attribution starts at the sampled function and never bills its 
   assert.equal(result.helperProgramSamples, 1);
   assert.deepEqual(result.sources, [{ source: "inner.ls", samples: 3 }, { source: "outer.ls", samples: 1 }]);
   assert.deepEqual(result.unidentifiedPrograms, [{ symbol: absent, samples: 1 }]);
+  const automatic = run("--spu-catalog", catalog, "--depth", "5");
+  assert.equal(automatic.programSamples, result.programSamples);
+  assert.deepEqual(automatic.sources, result.sources);
   // The ordinary --callers interface still means callers, excluding the leaf.
   assert.equal(run("--callers", inner, "--depth", "1").callers[0].caller, outer);
 });
@@ -103,6 +106,27 @@ test("timing-only Safari reports retain the measured window without deriving gam
   assert.equal(result.totalFrames, 3612);
   assert.equal(result.runtimeSpuBlocks, 0);
   assert.equal(result.gameplayFps, undefined);
+});
+
+test("SPU call query reports changed big-endian words and full register lanes", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rpcs3-spu-call-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const capture = join(directory, "call.ls");
+  const lsSize = 0x40000;
+  const ls = Buffer.alloc(lsSize * 2);
+  const regs = Buffer.alloc(128 * 16 * 2);
+  ls.writeUInt32BE(0x12345678, 0x3dc00);
+  ls.writeUInt32BE(0x87654321, lsSize + 0x3dc00);
+  for (const base of [0, 128 * 16]) {
+    regs.writeUInt32LE(0x3fd50, base + 16 + 12);
+    for (let lane = 0; lane < 4; lane++) regs.writeUInt32LE(lane + 1, base + 3 * 16 + lane * 4);
+  }
+  await Promise.all([writeFile(capture, ls), writeFile(`${capture}.gpr`, regs)]);
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  const result = JSON.parse(execFileSync(process.execPath, [query.pathname, capture, "--spu-call", "--vector-registers", "3", "--ls-diff", "--top", "1"]));
+  assert.equal(result.changedWordCount, 1);
+  assert.deepEqual(result.changedWords, [{ address: "0x3dc00", before: "0x12345678", after: "0x87654321" }]);
+  assert.deepEqual(result.entry.vectorRegisters.r3, ["00000001", "00000002", "00000003", "00000004"]);
 });
 
 test("desktop summary and replay-window use the same endpoints even with a faster automatic stretch", async t => {

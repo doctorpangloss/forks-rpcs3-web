@@ -1,0 +1,76 @@
+LBP2 browser AOT architecture investigation, 2026-12-30
+
+Workload: stock LBP2 module-437, strict JSPI Memory64, restored active 3D at
+guest flip 4000, Xbox input trace, about 1,070 RSX draws per flip. Native RPCS3
+remains the behavior reference. Short restored checkpoints are diagnostic; final
+acceptance still requires cold stock ISO play and 6,000 active 3D flips.
+
+Observed operation, not an inferred job-chain descriptor:
+  SPU image spu_6_pc_03050.ls enters at 0x3050 and executes a persistent task
+  loop at 0x32b0. At 0x33cc it GETs a 64-byte command to LS 0x3fe90. Five
+  64-byte slots appeared at adjacent guest addresses in the live trace. One
+  command contains RSX semaphore address 0x20300580. The render command calls
+  0x4b58, which returns to 0x34a8 after tile work. A captured call changed 178
+  LS bytes, primarily stack/scratch, and called 0x9ab0 twice. The tile helper
+  calls 0xa160 and 0xa858 around GETLF/PUTLF processing. Those helpers use
+  GETLLAR/PUTLLC on a command-supplied 128-byte guest line. One 0xa160 call
+  changed a local descriptor word and fetched the line at 0x156aae00; one
+  0xa858 call changed the descriptor and its local line. These captures are
+  different invocations/threads and do not yet prove a paired transition.
+
+This makes a whole-tile no-op unsafe: rendering bytes may be approximate, but
+the shared line, reservation retries, taskset wakeups, and semaphore publication
+remain guest-visible. The high-level provider needs to own command submit,
+claim, render/approximate, retire, and signal as one operation, with unknown
+command variants staying on offline AOT. Binding must use verified program
+identity/ABI, never the observed guest addresses. A host-owned descriptor can
+avoid repeated LS staging, but must mirror the guest-visible fields read by
+PPU, SPU, and RSX. WGSL is useful for the parallel pixel kernel; the scheduler
+and reservation protocol belong in host code because GPU readback would be
+needed to wake SPURS consumers.
+
+Measured fast GPU MLAA experiment: same 600-flip 3D checkpoint and core family
+reported 18.75 FPS without GPU bypass and 27.65 FPS with it. The latter had
+p95/p99 44.71/50.33 ms, 640,087 draws, 600 GPU passes, and 1,200 matched
+readback/upload bypasses. A separate 6,000-flip run completed at 23.68 FPS,
+p95/p99 73.71/102.95 ms, 6,350,702 draws, zero interpreted PPU/SPU
+instructions, and 12,000 matched bypasses. These are desktop Chrome numbers,
+not proof of Mobile Safari performance or visual parity. The GPU mode is
+explicit and labels its framebuffer approximate.
+
+Measurement limit: a later 600-flip detailed phase run was 9.59 FPS and a
+wait-only run was 7.73 FPS. This disproves the claim that per-draw timing alone
+caused the difference from 27.65 FPS. Many other CPU-heavy processes were
+observed on the machine during the later runs; their quantitative effect was
+not established. Do not use those runs to infer a speedup or attribute a phase
+as the unique bottleneck. FPS acceptance now rejects CPU profiles, frame
+timing, SPU capture, and shadow verification flags. Run timing and attribution
+separately with matched input, core, and machine conditions.
+
+Rejected: GPU MLAA mode that simply omitted the GPU pass; two windows reported
+11.24 and 15.77 FPS under differing conditions, with no demonstrated gain.
+The experimental mode was removed. Also rejected: shortcutting 0x4b58 merely
+from its first LS diff, because deeper disassembly exposed reservations and
+guest-memory transfers.
+
+Compact evidence:
+  lbp2-3d-hle-control/gameplay-summary.json
+  lbp2-3d-gpu-fast-raw/gameplay-summary.json
+  lbp2-3d-gpu-fast-6000/gameplay-summary.json
+  lbp2-3d-gpu-owner-profile/spu-semaphore-sources.summary.json
+  lbp2-3d-gpu-owner-profile/spu6-code-summary.txt
+  lbp2-spu6-command-single-block/mlaa-command-loop.ls
+  lbp2-spu6-command-get/gameplay-summary.json
+  lbp2-spu6-tile-call/tile-call.summary.json
+  lbp2-spu6-reservation-call/reservation-call.ls
+  lbp2-spu6-retire-call/retire-call.ls
+  lbp2-3d-gpu-raw-phase-600/gameplay-summary.json
+  lbp2-3d-gpu-waits-600/gameplay-summary.json
+
+Reproduce live command capture:
+  RPCS3_OUT=test-results/workstream-evidence/safari-flow/lbp2-spu6-command-get \
+  RPCS3_QUICK_WARMUP=1 RPCS3_QUICK_FLIPS=5 RPCS3_CAPTURE_SPU_LIVE=1 \
+  RPCS3_CAPTURE_SPU_DMA=test-results/workstream-evidence/safari-flow/lbp2-spu6-command-get/command-get.ls \
+  RPCS3_WATCH_SPU_LS=0x3fe90 RPCS3_WATCH_SPU_DMA_SIZE=64 \
+  node web/scripts/run-gameplay-sequence.mjs --quick \
+  test-results/workstream-evidence/safari-flow/lbp2-spu6-command-single-block/gameplay-summary.json

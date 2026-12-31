@@ -487,6 +487,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       spuAotBundle: typeof options.spuAotBundle === "string" ? options.spuAotBundle : undefined,
       spuWgsl: options.spuWgsl === true,
       spuMlaaMode: options.spuMlaaMode,
+      gpuMlaa: options.gpuMlaa === 1 ? 1 : 0,
       spursSelector: options.spursSelector,
       spursJobChainHle: options.spursJobChainHle,
       spursHandlerHle: options.spursHandlerHle,

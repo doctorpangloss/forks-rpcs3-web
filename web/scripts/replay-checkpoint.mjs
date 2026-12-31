@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
+import { isDeepStrictEqual, promisify } from "node:util";
 import { checkpointInputs } from "../public/rpcs3-runtime-session.mjs";
 export { checkpointInputs };
 
@@ -40,17 +40,24 @@ export async function replayTitleBundles(publicDir, directory, spuBundle) {
 async function previousTarget(report) {
   const query = fileURLToPath(new URL("./query-profile.mjs", import.meta.url));
   const { stdout } = await promisify(execFile)(process.execPath, [query, report, "--replay-options"]);
-  return JSON.parse(stdout).target;
+  const replay = JSON.parse(stdout);
+  return { target: replay.target, coreUrl: replay.options?.coreUrl };
 }
 
 export async function replayCheckpoint(summary, explicitTrace, lookup = previousTarget) {
   const capture = summary.savestateBytes > 0 && isState(summary.savestatePath);
   const repeat = summary.checkpointDiagnostic === true;
-  if (!(summary.runtimeOk ?? summary.ok) || (!capture && (!repeat || !(summary.gameplayFlips > 0)))) {
+  // A completed savestate remains usable if the capture run fails afterwards.
+  // The restore itself will reject a damaged or incompatible state.
+  if (!capture && (!(summary.runtimeOk ?? summary.ok) || !repeat || !(summary.gameplayFlips > 0))) {
     throw new Error("Expected a successful savestate capture or gameplay replay");
   }
+  const previous = summary.report && ((!capture && !summary.checkpointPath) ||
+    !summary.replayOptions?.RPCS3_CORE_URL) ? await lookup(summary.report) : undefined;
+  const target = typeof previous === "string" ? previous : previous?.target;
+  const coreUrl = summary.replayOptions?.RPCS3_CORE_URL ?? (typeof previous === "object" ? previous?.coreUrl : undefined);
   const game = capture ? summary.savestatePath : summary.checkpointPath ??
-    (summary.report ? await lookup(summary.report) : undefined);
+    target;
   if (!isState(game)) throw new Error("Could not identify the input savestate for this replay");
 
   // A repeated restore starts at the same guest frame. Only a new save
@@ -58,9 +65,11 @@ export async function replayCheckpoint(summary, explicitTrace, lookup = previous
   const advance = capture ? summary.savestateFlip ?? summary.finalFlip ?? summary.lastGameplayFlip : 0;
   const origin = repeat ? summary.checkpointFlip : 0;
   const flip = Number.isSafeInteger(origin) && Number.isSafeInteger(advance) ? origin + advance : undefined;
-  if (explicitTrace || !summary.inputTrace || summary.traceEntries === 0) return { game, flip };
+  if (explicitTrace || !summary.inputTrace || summary.traceEntries === 0) {
+    return { game, flip, ...(coreUrl ? { coreUrl } : {}) };
+  }
   const { entries } = JSON.parse(await readFile(summary.inputTrace, "utf8"));
-  return { game, flip, entries: checkpointInputs(entries, advance) };
+  return { game, flip, entries: checkpointInputs(entries, advance), ...(coreUrl ? { coreUrl } : {}) };
 }
 
 export function matchedCheckpointWindow(cold, checkpointFlip) {
@@ -73,6 +82,18 @@ export function matchedCheckpointWindow(cold, checkpointFlip) {
     throw new Error("Expected a successful cold gameplay window after the checkpoint");
   }
   return { firstFlip, endFlip, flips: cold.gameplayFlips };
+}
+
+export function matchedCheckpointInputs(savedEntries, coldEntries, checkpointFlip) {
+  if (!Array.isArray(savedEntries) || !Array.isArray(coldEntries) ||
+    !Number.isSafeInteger(checkpointFlip) || checkpointFlip < 1) {
+    throw new Error("A matched checkpoint needs both boot input traces and its capture flip");
+  }
+  const throughCapture = entries => entries.filter(entry => entry.frame <= checkpointFlip);
+  if (!isDeepStrictEqual(throughCapture(savedEntries), throughCapture(coldEntries))) {
+    throw new Error("Checkpoint and cold run used different inputs before the savestate");
+  }
+  return checkpointInputs(coldEntries, checkpointFlip);
 }
 
 // Console delivery timestamps provide early feedback while Chrome is running.

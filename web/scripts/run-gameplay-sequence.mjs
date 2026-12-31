@@ -20,7 +20,7 @@ import { mlaaWindow, replayTiming } from "./performance-metrics.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { lbp2Inputs } from "./write-lbp2-trace.mjs";
 import { fileURLToPath } from "node:url";
-import { matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
+import { matchedCheckpointInputs, matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -28,11 +28,11 @@ const startedAt = performance.now();
 const runId = `gameplay-${new Date().toISOString().replace(/[:.]/g, "-")}`;
 const out = path.resolve(process.env.RPCS3_OUT || path.join(root, "test-results", "gameplay-sequence", runId));
 const replayKeys = [
-  "WEB_URL", "CHROME_PROFILE", "CORE", "STRICT_AOT", "PPU_AOT_BUNDLE", "PRX_AOT_INDEX", "PPU_EXEC_INVENTORY",
+  "WEB_URL", "CHROME_PROFILE", "CORE", "CORE_URL", "STRICT_AOT", "PPU_AOT_BUNDLE", "PRX_AOT_INDEX", "PPU_EXEC_INVENTORY",
   "PPU_RETURN_DISPATCH", "PPU_INLINE_WRITES", "PPU_LINK_RESERVE",
   "SPU_AOT_BUNDLE", "SPU_AOT_REGIONS", "SPU_DISPATCH_CACHE", "SPU_EXECUTION_SLICES", "SPU_WGSL", "SPU_WGSL_MIN_PREFIX",
   "SPU_SINGLE_BLOCK", "SPURS_SELECTOR",
-  "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "SPURS_JOB_CHAIN_HLE", "SPURS_HANDLER_HLE", "SPURS_FIRMWARE_AOT", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",
+  "ACCURATE_SPU_DMA", "SPU_MLAA_MODE", "GPU_MLAA", "SPURS_JOB_CHAIN_HLE", "SPURS_HANDLER_HLE", "SPURS_FIRMWARE_AOT", "FIBER_CONTEXT_HLE", "DIRECT_RENDERER",
   "DIRECT_BIND_CACHE", "DIRECT_SUBMIT_DRAWS", "READ_COLOR_BUFFERS", "PRESENTATION_YIELD", "CLOCK_SCALE", "RESOLUTION_SCALE",
 ].map((key) => `RPCS3_${key}`);
 const probe = process.argv.includes("--probe");
@@ -43,6 +43,7 @@ if (matchIndex >= 0 && (!quick || probe || !process.argv[matchIndex + 1]))
 const resumeIndex = process.argv.indexOf(probe ? "--probe" : quick ? "--quick" : "--resume");
 let checkpointFlip;
 let checkpointInput;
+let matchedColdInputs;
 if (resumeIndex >= 0) {
   const filename = process.argv[resumeIndex + 1];
   if (!filename) throw new Error("Expected a gameplay-summary.json after --resume, --quick or --probe");
@@ -51,6 +52,7 @@ if (resumeIndex >= 0) {
   for (const key of replayKeys) {
     if (typeof saved.replayOptions?.[key] === "string") process.env[key] ??= saved.replayOptions[key];
   }
+  if (typeof checkpoint.coreUrl === "string") process.env.RPCS3_CORE_URL ??= checkpoint.coreUrl;
   process.env.RPCS3_GAME = checkpoint.game;
   checkpointFlip = checkpoint.flip;
   checkpointInput = checkpoint.entries;
@@ -66,6 +68,16 @@ if (resumeIndex >= 0) {
   } else if (quick) {
     if (matchIndex >= 0) {
       const cold = JSON.parse(await readFile(process.argv[matchIndex + 1], "utf8"));
+      if (!saved.inputTrace || !cold.inputTrace) {
+        throw new Error("A matched checkpoint needs both boot input traces");
+      }
+      const [savedTrace, coldTrace] = await Promise.all([
+        readFile(saved.inputTrace, "utf8"), readFile(cold.inputTrace, "utf8"),
+      ]);
+      if (process.env.RPCS3_INPUT_TRACE && path.resolve(process.env.RPCS3_INPUT_TRACE) !== path.resolve(cold.inputTrace)) {
+        throw new Error("A matched checkpoint uses the cold run's input trace");
+      }
+      matchedColdInputs = matchedCheckpointInputs(JSON.parse(savedTrace).entries, JSON.parse(coldTrace).entries, checkpointFlip);
       const { firstFlip, endFlip, flips } = matchedCheckpointWindow(cold, checkpointFlip);
       Object.assign(process.env, {
         RPCS3_FRAMES: String(endFlip), RPCS3_GAMEPLAY_START_FLIP: String(firstFlip),
@@ -126,6 +138,13 @@ if (!Number.isFinite(minimumFps) || minimumFps < 0 ||
     !Number.isSafeInteger(minimumGameplayFlips) || minimumGameplayFlips < 1) {
   throw new Error("Expected a nonnegative minimum FPS and a positive integer minimum gameplay flip count");
 }
+const diagnosticFlags = [
+  "RPCS3_CPU_PROFILE", "RPCS3_TRACE", "RPCS3_FRAME_TIMING", "RPCS3_SPU_PROFILE_START_FLIP",
+  "RPCS3_SPU_WAIT_SAMPLES", "RPCS3_CAPTURE_SPU_DMA", "RPCS3_MLAA_VERIFY_BUNDLE",
+].filter(key => process.env[key] && process.env[key] !== "0");
+if (minimumFps > 0 && diagnosticFlags.length) {
+  throw new Error(`FPS acceptance requires a timing run without ${diagnosticFlags.join(", ")}`);
+}
 // GPU readback and PNG capture perturb the frame time measured by the FPS gate.
 const captureRgba = process.env.RPCS3_CAPTURE_RGBA ?? (minimumFps > 0 ? "0" : "1");
 const captureEvery = Number(process.env.RPCS3_CAPTURE_EVERY ?? (captureRgba === "1" ? 60 : 0));
@@ -144,8 +163,10 @@ const entries = lbp2Inputs({ activeUntil: Number(process.env.RPCS3_TRACE_ACTIVE_
 const tracePath = path.join(out, "trace.json");
 const explicitTrace = process.env.RPCS3_INPUT_TRACE;
 const trace = explicitTrace ? JSON.parse(await readFile(explicitTrace, "utf8")) : undefined;
-const replayInputs = trace ? trace.entries
-  : restoring ? (checkpointInput ?? []) : entries;
+// A matched window replays the cold run's entire input schedule after the
+// checkpoint, including the held pad state at frame zero.
+const replayInputs = matchedColdInputs ?? (trace ? trace.entries
+  : restoring ? (checkpointInput ?? []) : entries);
 if (!Array.isArray(replayInputs)) throw new Error("Expected an input trace with an entries array");
 await mkdir(out, { recursive: true });
 await writeFile(tracePath, JSON.stringify({ schema: 1, target: trace?.target ?? game, entries: replayInputs }) + "\n");
@@ -333,6 +354,8 @@ const summary = {
   gameplayElapsedMs,
   hostCpuPressure: report.acceptance?.hostCpuPressure,
   hostCpuAffinity: report.acceptance?.hostCpuAffinity,
+  gpuMlaaMode: report.acceptance?.gpuMlaaMode ?? 0,
+  approximateFramebuffer: report.acceptance?.approximateFramebuffer === true,
   stretchFrames: intervals.length,
   anchorFlip: gameplay[0]?.emuFlipId ?? null,
   lastGameplayFlip: lastGameplay?.emuFlipId ?? null,

@@ -402,6 +402,7 @@ async function start() {
   startRafMeter();
   await prepareStorage();
   const localAotDisabled = search.get("localAot") === "0";
+  const gpuMlaa = search.get("gpuMlaa") === "1" ? 1 : 0;
   // With a suspending core the RSX thread yields between flips, so it can render into the displayed
   // canvas itself and the frame never crosses back to this page. Without one it renders into a
   // canvas of its own and hands each frame over as an ImageBitmap, which this page displays.
@@ -418,7 +419,8 @@ async function start() {
     ppuExecInventory: localAotDisabled ? null : search.get("ppuExecInventory") ?? undefined,
     ppuBatchedDiagnostics: search.get("ppuBatchedDiagnostics") !== "0",
     spuAotBundle: localAotDisabled ? null : search.get("spuAot") ?? undefined,
-    spuMlaaMode: search.get("spuMlaaMode") ?? undefined,
+    spuMlaaMode: search.get("spuMlaaMode") ?? (gpuMlaa ? "hle" : undefined),
+    gpuMlaa,
     spursSelector: search.get("spursSelector") ?? undefined,
     directSubmitDraws: search.has("directSubmitDraws") ? Number(search.get("directSubmitDraws")) : undefined,
     clockScale: Number(search.get("clockScale")) || (introSkip ? introSkipScale : 100),
@@ -555,6 +557,7 @@ async function start() {
     spuAotRegions: search.get("spuAotRegions") !== "0",
     spuWgsl: search.get("spuWgsl") === "1",
     spuMlaaMode: options.spuMlaaMode,
+    gpuMlaa: options.gpuMlaa,
     spursSelector: options.spursSelector,
     captureSpuFault: search.has("captureSpuFault"),
     watchSpuFaultEas: search.get("watchSpuFaultEas")?.split(",").map(Number),

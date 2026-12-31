@@ -24,7 +24,8 @@ import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runti
 //   RPCS3_PRESENTATION_HASH_FRAME=N   Hash raw BGRA output at presented frame N
 //   RPCS3_CPU_PROFILE=/path/run.cpuprofile   RPCS3_CPU_INTERVAL_US=10000   RPCS3_TRACE=/path/trace.json
 //   RPCS3_CPU_PROFILE_START_FLIP=4800   Begin CPU sampling after the first progress report at or beyond this flip
-//   RPCS3_FRAME_TIMING=1   Collect per-flip RSX phase timings (waits skips per-draw and per-retry timers)
+//   RPCS3_FRAME_TIMING=1|waits   Collect per-flip RSX timings without per-draw timestamps
+//   RPCS3_FRAME_TIMING=detailed  Collect per-draw timings in a separate diagnostic run
 //   RPCS3_FRAME_TIMING=readback   Also observe queue-prefix completion before framebuffer copies
 //   RPCS3_DIRECT_SUBMIT_DRAWS=256   Submit pending direct-renderer commands after this many draws
 //   RPCS3_PACKET_TIMEOUT_MS=60000   Maximum time to wait for an individual frame
@@ -239,6 +240,7 @@ const expectedVerdict = env.RPCS3_EXPECTED_VERDICT || (target.endsWith("web_disp
 const isDispatch = completion === "dispatch";
 const stallMs = isDispatch ? 0 : Math.max(0, Number(env.RPCS3_STALL_TIMEOUT_MS) || 0);
 const startupMs = Math.max(1, Number(env.RPCS3_STARTUP_TIMEOUT_MS) || 90_000);
+const gpuMlaaMode = env.RPCS3_GPU_MLAA === "1" ? 1 : 0;
 const runOptions = {
   presentationHashFrame,
   completion,
@@ -278,6 +280,7 @@ const runOptions = {
   spuAotBundle: process.env.RPCS3_SPU_AOT_BUNDLE || undefined,
   spuWgsl: env.RPCS3_SPU_WGSL === "1",
   spuMlaaMode: env.RPCS3_SPU_MLAA_MODE || undefined,
+  gpuMlaa: gpuMlaaMode,
   spursSelector: env.RPCS3_SPURS_SELECTOR || undefined,
   spursJobChainHle: env.RPCS3_SPURS_JOB_CHAIN_HLE === "0" ? false : undefined,
   // Opt-in until its job-completion signalling is fixed: with it on, cold
@@ -295,8 +298,9 @@ const runOptions = {
   spuDispatchCache: env.RPCS3_SPU_DISPATCH_CACHE !== "0",
   spuExecutionSlices: env.RPCS3_SPU_EXECUTION_SLICES === "1",
   spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
-  frameTiming: ["waits", "readback"].includes(env.RPCS3_FRAME_TIMING)
-    ? env.RPCS3_FRAME_TIMING : env.RPCS3_FRAME_TIMING === "1",
+  frameTiming: env.RPCS3_FRAME_TIMING === "1" ? "waits"
+    : ["waits", "readback"].includes(env.RPCS3_FRAME_TIMING) ? env.RPCS3_FRAME_TIMING
+      : env.RPCS3_FRAME_TIMING === "detailed",
   spuProfileStartFlip: env.RPCS3_SPU_PROFILE_START_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_START_FLIP),
   spuProfileEndFlip: env.RPCS3_SPU_PROFILE_END_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_END_FLIP),
   spuWaitSamples: env.RPCS3_SPU_WAIT_SAMPLES === "1",
@@ -778,7 +782,7 @@ try {
   }
   if (mlaaVerifyBundle && !mlaaVerification) captureErrors.push("No live WebGPU MLAA comparison completed");
   if (mlaaVerification?.rgbMismatches) captureErrors.push("WebGPU MLAA output differs from the guest framebuffer");
-  const mlaaError = mlaaVerificationError(env.RPCS3_SPU_MLAA_MODE, (result.frames?.at(-1) ?? result).spuAotTable);
+  const mlaaError = mlaaVerificationError(env.RPCS3_SPU_MLAA_MODE, (result.frames?.at(-1) ?? result).spuAotTable, gpuMlaaMode);
   if (mlaaError) captureErrors.push(mlaaError);
   const selectorError = spursSelectorError(env.RPCS3_SPURS_SELECTOR, (result.frames?.at(-1) ?? result).spuAotTable?.spursSelector);
   if (selectorError) captureErrors.push(selectorError);
@@ -843,6 +847,8 @@ try {
       },
       ...(cpuProfilePath ? { cpuProfileStartFlip, cpuProfileActualStartFlip } : {}),
       hostCpuPressure,
+      gpuMlaaMode,
+      approximateFramebuffer: gpuMlaaMode !== 0,
     },
     summary: {
       ...(captureErrors.length ? { captureErrors } : {}),
