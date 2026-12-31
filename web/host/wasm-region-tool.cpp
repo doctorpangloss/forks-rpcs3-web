@@ -266,11 +266,12 @@ int main(int argc, char** argv)
 		else if (arg == "--no-optimize") opts.optimize_ir = false;
 		else if (arg == "--emit-obj") opts.emit_obj = true;
 		else if (arg == "--pic") opts.pic = true;
-		else if (arg == "--stub")
+		else if (arg == "--stub" || arg == "--sys-prx-stub")
 		{
 			if (++i >= argc) return 2;
 			wasm_codegen::sce_stub_entry stub;
 			if (!parse_stub_spec(argv[i], stub)) return 2;
+			if (arg == "--sys-prx-stub") stub.module_name = "sysPrxForUser";
 			opts.stubs.push_back(stub);
 		}
 		else return 2;

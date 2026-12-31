@@ -629,8 +629,14 @@ namespace wasm_codegen
 					ir_hle.CreateAlignedStore(res, r3_gep, llvm::Align(8));
 					llvm::Value* cont_pc = const_lr ? static_cast<llvm::Value*>(ir_hle.getInt32(const_lr))
 						: ir_hle.CreateTrunc(load_context_gpr(163, "direct_hle_lr"), i32_ty);
-					auto* cia_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(166)});
-					ir_hle.CreateAlignedStore(cont_pc, cia_gep, llvm::Align(4));
+					// Helpers receiving the PPU commit either LR or the pending
+					// stub's retry address. Never overwrite that choice on unwind.
+					// The clock import has no PPU argument and cannot do this.
+					if (arg_tys.empty())
+					{
+						auto* cia_gep = ir_hle.CreateStructGEP(context_ty, function.getArg(1), 166);
+						ir_hle.CreateAlignedStore(cont_pc, cia_gep, llvm::Align(4));
+					}
 					auto* state_gep = ir_hle.CreateInBoundsGEP(context_ty, function.getArg(1), {ir_hle.getInt32(0), ir_hle.getInt32(1)});
 					auto* st = ir_hle.CreateAlignedLoad(i32_ty, state_gep, llvm::Align(4), true, "direct_hle_state");
 					return ir_hle.CreateSelect(ir_hle.CreateICmpEQ(st, ir_hle.getInt32(0)), cont_pc, ir_hle.getInt32(0), "hle_ret_pc");
@@ -2722,135 +2728,6 @@ namespace wasm_codegen
 					++count;
 				}
 		return count;
-	}
-
-	// Lower recovered bctr jump tables (from libghidra JumpTable recovery) into direct LLVM switch
-	// instructions targeting same-shard @__0x<case_pc> blocks, keeping WasmCallThroughTable as default.
-	inline unsigned lower_jump_table_switches(llvm::Module& module, std::span<const jump_table_entry> jump_tables = active_jump_tables())
-	{
-		if (jump_tables.empty()) return 0;
-		auto& ctx = module.getContext();
-		const auto nocap = llvm::Attribute::getWithCaptureInfo(ctx, llvm::CaptureInfo::none());
-
-		std::vector<std::pair<uint32_t, llvm::Function*>> sorted_funcs;
-		sorted_funcs.reserve(module.size());
-		for (auto& fn : module)
-		{
-			if (fn.isDeclaration() || !fn.getName().starts_with("__0x") || fn.arg_size() != 7) continue;
-			uint32_t pc = 0;
-			if (parse_guest_fn_pc(fn.getName(), pc))
-			{
-				sorted_funcs.emplace_back(pc, &fn);
-			}
-		}
-		if (sorted_funcs.empty()) return 0;
-		std::sort(sorted_funcs.begin(), sorted_funcs.end(),
-			[](const auto& a, const auto& b) { return a.first < b.first; });
-
-		unsigned lowered = 0;
-		for (const auto& jt : jump_tables)
-		{
-			if (jt.targets.empty() || !jt.branch_pc) continue;
-			const auto it = std::upper_bound(sorted_funcs.begin(), sorted_funcs.end(), jt.branch_pc,
-				[](uint32_t pc, const auto& item) { return pc < item.first; });
-			if (it == sorted_funcs.begin()) continue;
-			const auto& [block_pc, fn] = *std::prev(it);
-			if (jt.branch_pc - block_pc > 0x4000u) continue;
-			if (std::next(std::prev(it)) != sorted_funcs.end() && jt.branch_pc >= std::next(std::prev(it))->first) continue;
-
-			llvm::CallInst* indirect_call = nullptr;
-			llvm::BasicBlock* bailout_bb = nullptr;
-			llvm::Value* target_pc_val = nullptr;
-			llvm::Type* context_ty = nullptr;
-
-			for (auto& bb : *fn)
-			{
-				for (auto& inst : bb)
-				{
-					if (auto* call = llvm::dyn_cast<llvm::CallInst>(&inst);
-						call && call->isMustTailCall() && call->arg_size() == 7 && !call->getCalledFunction())
-					{
-						indirect_call = call;
-					}
-					auto* store = llvm::dyn_cast<llvm::StoreInst>(&inst);
-					if (!store) continue;
-					auto* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(store->getPointerOperand());
-					if (!gep || gep->getPointerOperand() != fn->getArg(1) || gep->getNumIndices() != 2) continue;
-					auto* idx0 = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(1));
-					auto* idx1 = llvm::dyn_cast<llvm::ConstantInt>(gep->getOperand(2));
-					if (idx0 && idx1 && idx0->isZero() && idx1->getZExtValue() == 166
-						&& store->getValueOperand()->getType()->isIntegerTy(32)
-						&& llvm::isa<llvm::ReturnInst>(bb.getTerminator()) && bb.size() <= 4)
-					{
-						bailout_bb = &bb;
-						target_pc_val = store->getValueOperand();
-						context_ty = gep->getSourceElementType();
-					}
-				}
-			}
-			if (!indirect_call || !bailout_bb || !target_pc_val || !context_ty) continue;
-
-			auto* call_bb = indirect_call->getParent();
-			auto* slot_bb = call_bb->getSinglePredecessor();
-			auto* pred_bb = slot_bb ? slot_bb->getSinglePredecessor() : nullptr;
-			if (!pred_bb) continue;
-
-			std::vector<std::pair<uint32_t, llvm::Function*>> local_cases;
-			std::vector<uint32_t> unique_targets = jt.targets;
-			std::sort(unique_targets.begin(), unique_targets.end());
-			unique_targets.erase(std::unique(unique_targets.begin(), unique_targets.end()), unique_targets.end());
-			std::unordered_set<std::string> local_bb_names;
-			for (const auto& bb : *fn)
-			{
-				if (bb.getName().starts_with("__bb_0x"))
-					local_bb_names.emplace(bb.getName().str());
-			}
-			for (uint32_t case_pc : unique_targets)
-			{
-				auto* case_fn = module.getFunction(llvm::formatv("__0x{0:x}", case_pc).str());
-				if ((!case_fn || case_fn->isDeclaration()) && local_bb_names.contains(llvm::formatv("__bb_0x{0:x}", case_pc).str()))
-				{
-					case_fn = fn;
-				}
-				if (case_fn && !case_fn->isDeclaration() && case_fn->arg_size() == 7)
-				{
-					local_cases.emplace_back(case_pc, case_fn);
-				}
-			}
-			if (local_cases.empty()) continue;
-
-			auto* fallback_dispatch_bb = pred_bb->splitBasicBlock(pred_bb->getFirstInsertionPt(), "jt_fallback");
-			pred_bb->getTerminator()->eraseFromParent();
-			llvm::IRBuilder<> ir_sw(pred_bb);
-			auto* sw = ir_sw.CreateSwitch(target_pc_val, fallback_dispatch_bb, static_cast<unsigned>(local_cases.size()));
-			for (const auto& [case_pc, case_fn] : local_cases)
-			{
-				auto* case_bb = llvm::BasicBlock::Create(ctx, llvm::formatv("jt_0x{0:x}", case_pc).str(), fn);
-				sw->addCase(ir_sw.getInt32(case_pc), case_bb);
-				llvm::IRBuilder<> irc(case_bb);
-				auto* gep_cia = irc.CreateInBoundsGEP(context_ty, fn->getArg(1), {irc.getInt32(0), irc.getInt32(166)});
-				irc.CreateAlignedStore(irc.getInt32(case_pc), gep_cia, llvm::Align(4));
-				// The indirect call's operands live in a later block than the switch. Load the
-				// flushed guest registers in each case block so every musttail argument dominates
-				// its call after the CFG is rewritten.
-				auto* gep_r0 = irc.CreateInBoundsGEP(context_ty, fn->getArg(1), {irc.getInt32(0), irc.getInt32(3)});
-				auto* r0_val = irc.CreateAlignedLoad(irc.getInt64Ty(), gep_r0, llvm::Align(8), "jt_r0");
-				auto* gep_r1 = irc.CreateInBoundsGEP(context_ty, fn->getArg(1), {irc.getInt32(0), irc.getInt32(4)});
-				auto* r1_val = irc.CreateAlignedLoad(irc.getInt64Ty(), gep_r1, llvm::Align(8), "jt_r1");
-				auto* gep_r2 = irc.CreateInBoundsGEP(context_ty, fn->getArg(1), {irc.getInt32(0), irc.getInt32(5)});
-				auto* r2_val = irc.CreateAlignedLoad(irc.getInt64Ty(), gep_r2, llvm::Align(8), "jt_r2");
-				auto* c = irc.CreateCall(case_fn, {
-					fn->getArg(0), fn->getArg(1), fn->getArg(2), fn->getArg(3),
-					r0_val, r1_val, r2_val
-				});
-				c->setTailCallKind(llvm::CallInst::TCK_MustTail);
-				c->addParamAttr(0, nocap);
-				c->addParamAttr(1, nocap);
-				irc.CreateRetVoid();
-			}
-			++lowered;
-		}
-		return lowered;
 	}
 
 	// Imported helpers cross Wasm instances. Some engines support local tail calls

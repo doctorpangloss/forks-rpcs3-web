@@ -3215,6 +3215,30 @@ void PPUTranslator::BCCTR(ppu_opcode_t op)
 
 	UseCondition(CheckBranchProbability(op.bo | 0x4), CheckBranchCondition(op.bo | 0x4, op.bi));
 
+	// Here the exact guest branch and the function's local blocks are still
+	// known. A recovered table is only a hint. Compare the live CTR and keep
+	// the complete indirect path for any other destination.
+	if (m_wasm_aot && !m_reloc && !op.lk && !m_wasm_jump_tables.empty())
+	{
+		const u32 pc = static_cast<u32>(m_addr);
+		const auto cases = wasm_codegen::local_jump_targets(m_wasm_jump_tables, pc, [&](u32 dest)
+		{
+			return m_wasm_local_blocks.contains(dest) && !m_wasm_hle_exports.contains(dest);
+		});
+		if (!cases.empty())
+		{
+			FlushRegisters();
+			ResetLocalRegisters();
+			const auto fallback = BasicBlock::Create(m_context, "bctr_dispatch", m_function);
+			const auto sw = m_ir->CreateSwitch(Trunc(target, GetType<u32>()), fallback, ::size32(cases));
+			for (u32 dest : cases)
+				sw->addCase(m_ir->getInt32(dest), m_wasm_local_blocks.at(dest));
+			m_module->getOrInsertNamedMetadata("rpcs3.ppu.bctr")->addOperand(
+				MDNode::get(m_context, {ConstantAsMetadata::get(m_ir->getInt32(pc))}));
+			m_ir->SetInsertPoint(fallback);
+		}
+	}
+
 	CallFunction(0, target);
 }
 

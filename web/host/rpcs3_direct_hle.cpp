@@ -27,56 +27,60 @@ extern "C"
 	// direct C-ABI HLE calls bypass BIND_FUNC, we must clear cpu_flag::wait
 	// before returning or emit_direct_call() will unwind to exec_task_slice()
 	// on every single lwmutex call.
-	static inline void finish_direct_hle(ppu_thread* ppu)
+	static inline u64 finish_direct_hle(ppu_thread* ppu, const wasm_direct_hle::call_context& call, const error_code& result)
 	{
 		if (ppu->state) [[unlikely]]
 		{
 			static_cast<void>(ppu->test_stopped());
+			if (ppu->state & cpu_flag::again)
+				return call.retry(*ppu);
 		}
-		ppu->cia = static_cast<u32>(ppu->lr);
+		ppu->cia = static_cast<u32>(ppu->lr) & ~3u;
+		// Match BIND_FUNC, including the signed upper half of an error in r3.
+		return ppu_gpr_cast(result);
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_lock(ppu_thread* ppu, u32 lwmutex, u64 timeout)
 	{
 		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_lock);
-		const u64 ret = static_cast<u32>(sys_lwmutex_lock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex), timeout));
-		finish_direct_hle(ppu);
-		return ret;
+		const wasm_direct_hle::call_context call(*ppu);
+		const auto ret = sys_lwmutex_lock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex), timeout);
+		return finish_direct_hle(ppu, call, ret);
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_unlock(ppu_thread* ppu, u32 lwmutex)
 	{
 		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_unlock);
-		const u64 ret = static_cast<u32>(sys_lwmutex_unlock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
-		finish_direct_hle(ppu);
-		return ret;
+		const wasm_direct_hle::call_context call(*ppu);
+		const auto ret = sys_lwmutex_unlock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex));
+		return finish_direct_hle(ppu, call, ret);
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_trylock(ppu_thread* ppu, u32 lwmutex)
 	{
 		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_trylock);
-		const u64 ret = static_cast<u32>(sys_lwmutex_trylock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
-		finish_direct_hle(ppu);
-		return ret;
+		const wasm_direct_hle::call_context call(*ppu);
+		const auto ret = sys_lwmutex_trylock(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex));
+		return finish_direct_hle(ppu, call, ret);
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_create(ppu_thread* ppu, u32 lwmutex, u32 attr)
 	{
 		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_create);
-		const u64 ret = static_cast<u32>(sys_lwmutex_create(
+		const wasm_direct_hle::call_context call(*ppu);
+		const auto ret = sys_lwmutex_create(
 			*ppu,
 			vm::ptr<sys_lwmutex_t>::make(lwmutex),
-			vm::ptr<sys_lwmutex_attribute_t>::make(attr)));
-		finish_direct_hle(ppu);
-		return ret;
+			vm::ptr<sys_lwmutex_attribute_t>::make(attr));
+		return finish_direct_hle(ppu, call, ret);
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_lwmutex_destroy(ppu_thread* ppu, u32 lwmutex)
 	{
 		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_lwmutex_destroy);
-		const u64 ret = static_cast<u32>(sys_lwmutex_destroy(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex)));
-		finish_direct_hle(ppu);
-		return ret;
+		const wasm_direct_hle::call_context call(*ppu);
+		const auto ret = sys_lwmutex_destroy(*ppu, vm::ptr<sys_lwmutex_t>::make(lwmutex));
+		return finish_direct_hle(ppu, call, ret);
 	}
 
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_time_get_system_time()
@@ -88,9 +92,9 @@ extern "C"
 	RPCS3_DIRECT_EXPORT u64 rpcs3_direct_hle_sys_ppu_thread_get_id(ppu_thread* ppu, u32 id_ptr)
 	{
 		wasm_direct_hle::sample<> sample(wasm_direct_hle::sys_ppu_thread_get_id);
-		const u64 ret = static_cast<u32>(sys_ppu_thread_get_id(*ppu, vm::ptr<u64>::make(id_ptr)));
-		finish_direct_hle(ppu);
-		return ret;
+		const wasm_direct_hle::call_context call(*ppu);
+		const auto ret = sys_ppu_thread_get_id(*ppu, vm::ptr<u64>::make(id_ptr));
+		return finish_direct_hle(ppu, call, ret);
 	}
 
 #ifdef RPCS3_STATIC_TITLE_LINK

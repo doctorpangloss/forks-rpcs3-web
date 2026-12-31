@@ -657,6 +657,10 @@ namespace ps3recomp
 #endif
 		translator.set_wasm_hle_exports(hle_exports);
 		translator.add_wasm_observers(observe_pcs);
+		if (!desc.is_prx && !desc.is_relocatable_wasm)
+		{
+			translator.set_wasm_jump_tables(desc.jump_tables);
+		}
 		if (!extra_direct_targets.empty())
 		{
 			translator.add_wasm_direct_targets(extra_direct_targets);

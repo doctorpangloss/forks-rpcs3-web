@@ -1,4 +1,5 @@
 #include "../../rpcs3/Emu/Cell/PPUWasmDispatch.h"
+#include "../../Utilities/WasmStubMap.h"
 #include <atomic>
 #include <cassert>
 #include <thread>
@@ -6,6 +7,19 @@
 int main()
 {
 	using namespace ppu_wasm_slot;
+	// Two bctr sites in one function must never inherit each other's cases.
+	// The dispatch fallback owns back edges, other functions and HLE entries.
+	const wasm_codegen::jump_table_entry tables[] = {
+		{0x1010, {0x1090, 0x1000, 0x1010, 0x1020, 0x1020, 0x1021, 0x1080, 0x2000}},
+		{0x1050, {0x10a0}},
+	};
+	const auto local = [](std::uint32_t dest) { return dest < 0x2000 && dest != 0x1080; };
+	using wasm_codegen::local_jump_targets;
+	assert(local_jump_targets({}, 0x1010, local).empty());
+	assert(local_jump_targets(tables, 0x1014, local).empty());
+	assert((local_jump_targets(tables, 0x1010, local) == std::vector<std::uint32_t>{0x1020, 0x1090}));
+	assert((local_jump_targets(tables, 0x1050, local) == std::vector<std::uint32_t>{0x10a0}));
+	assert(local_jump_targets(tables, 0x1010, [](auto) { return false; }).empty());
 	static_assert(resolve(0) == 0 && resolve(queued) == queued);
 	static_assert(resolve(counter | payload) == queued - 1);
 	static_assert(publish(0, 0) == 0 && publish(15, 16) == 15);

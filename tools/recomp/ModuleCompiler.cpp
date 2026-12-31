@@ -236,9 +236,9 @@ namespace ps3recomp
 					llvm_opt::optimize_module(mod, tm.get(), codegen_policy.optimization);
 					wasm_codegen::forward_ppu_vm_writes_to_reads(mod);
 				}
-				if (!desc.is_relocatable_wasm)
+				if (const auto* sites = mod.getNamedMetadata("rpcs3.ppu.bctr"))
 				{
-					out_obj.jump_tables = wasm_codegen::lower_jump_table_switches(mod, desc.jump_tables);
+					out_obj.jump_tables = sites->getNumOperands();
 				}
 				wasm_codegen::lower_syscall_continuations(mod);
 				if (opts.form_regions)

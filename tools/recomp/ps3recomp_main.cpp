@@ -1820,6 +1820,7 @@ int main(int argc, char** argv)
 	          << " linked_ppu_branches=" << compiled.total_external_ppu_calls
 	          << " local_table_parts=" << compiled.local_table_parts
 	          << " jump_tables=" << desc.jump_tables.size()
+	          << " lowered_jump_tables=" << compiled.total_jump_tables
 		          << " (extract=" << t_ext << "ms, lift=" << (t_lift - t_ext) << "ms, compile=" << (elapsed_ms() - t_lift) << "ms)\n";
 		clean_exit(0);
 	}

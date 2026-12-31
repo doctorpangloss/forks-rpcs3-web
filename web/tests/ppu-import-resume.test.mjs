@@ -78,6 +78,34 @@ function exercise(code) {
   return results;
 }
 
+function exerciseLock(code) {
+  const ctx = 4096, field = n => ctx + 8 * n;
+  const addr = 0x12345678, timeout = 1234567890123n;
+  const results = [];
+  for (const state of [0, 32, 128, 160]) {
+    let data, imports = 0;
+    const w = new WebAssembly.Instance(new WebAssembly.Module(new Uint8Array(code)), { env: {
+      rpcs3_web_vm_write64_raw() {},
+      rpcs3_direct_hle_sys_lwmutex_lock(thread, mutex, us) {
+        if (thread !== BigInt(ctx) || mutex !== addr || us !== timeout || data.getUint32(field(166), true) !== 0x4000)
+          throw new Error("Invalid lock arguments or stub PC");
+        ++imports;
+        data.setUint32(field(1), state, true);
+        // fast_call rewinds one instruction when serializing a retry.
+        data.setUint32(field(166), state & 128 ? 0x4004 : 0x109c, true);
+        return state & 128 ? BigInt(addr) : 0xffffffff8001000bn;
+      },
+    } }).exports;
+    data = new DataView(w.memory.buffer);
+    data.setBigUint64(field(6), BigInt(addr), true);
+    data.setBigUint64(field(7), timeout, true);
+    w.__0x1000(0n, BigInt(ctx), 0n, 0n, 0n, 0x8000n, 0n);
+    results.push([state, imports, data.getUint32(field(166), true), Number(data.getBigUint64(field(4), true)),
+      data.getBigUint64(field(6), true), data.getBigUint64(field(7), true)]);
+  }
+  return results;
+}
+
 test("Wasm64 import returns preserve stack frames across interruption and alternate destinations",
   { skip: !process.env.RPCS3_TEST_CHROME && Number(process.versions.node.split(".")[0]) < 24 }, async () => {
     const dir = mkdtempSync(join(tmpdir(), "rpcs3-ppu-return-"));
@@ -102,6 +130,17 @@ test("Wasm64 import returns preserve stack frames across interruption and altern
         const expected = mode === "transfer" ? [0x2010, 0x7f70] : mode === "other" ? [0x3000, 0x7f70] : [0x10a0, 0x8000];
         assert.deepEqual(exit, expected);
       }
+      execFileSync(ensureWasmRegionTool(), ["caller.ll", "lock.o", "--stubs-only", "--sys-prx-stub", "4000:6010:1573dc3f"], opts);
+      execFileSync("wasm-ld-22", ["-mwasm64", "--no-entry", "--export-all", "--allow-undefined",
+        "lock.o", "-o", "lock.wasm"], opts);
+      const lockCode = [...readFileSync(join(dir, "lock.wasm"))];
+      const locks = browser ? await (await browser.newPage()).evaluate(exerciseLock, lockCode) : exerciseLock(lockCode);
+      assert.deepEqual(locks, [
+        [0, 1, 0x10a0, 0x8000, 0xffffffff8001000bn, 1234567890123n],
+        [32, 1, 0x109c, 0x7f70, 0xffffffff8001000bn, 1234567890123n],
+        [128, 1, 0x4004, 0x7f70, 0x12345678n, 1234567890123n],
+        [160, 1, 0x4004, 0x7f70, 0x12345678n, 1234567890123n],
+      ]);
     } finally {
       await browser?.close();
       rmSync(dir, { recursive: true, force: true });

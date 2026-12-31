@@ -9,11 +9,13 @@ import { fileURLToPath } from "node:url";
 const repoRoot = fileURLToPath(new URL("../..", import.meta.url));
 const read = (rel) => readFileSync(join(repoRoot, rel), "utf8");
 
-test("finish_direct_hle clears cpu_flag::wait via test_stopped() and advances cia to lr", () => {
+test("direct PPU wrappers capture arguments and distinguish retries from completed calls", () => {
   const src = read("web/host/rpcs3_direct_hle.cpp");
-  const fnMatch = /static inline void finish_direct_hle\(ppu_thread\* ppu\)\s*\{([^}]*\{[^}]*\}[^}]*)\}/.exec(src);
+  const fnMatch = /static inline u64 finish_direct_hle\([^)]+\)\s*\{([\s\S]*?)\n\t\}/.exec(src);
   assert.ok(fnMatch, "finish_direct_hle helper must exist");
   assert.match(fnMatch[1], /ppu->test_stopped\(\)/, "must call ppu->test_stopped() to clear cpu_flag::wait");
+  assert.match(fnMatch[1], /cpu_flag::again\)\s*return call\.retry\(\*ppu\)/);
+  assert.match(fnMatch[1], /return ppu_gpr_cast\(result\)/, "keep RPCS3's signed error return ABI");
   assert.match(fnMatch[1], /ppu->cia\s*=\s*static_cast<u32>\(ppu->lr\)/, "must commit ppu->cia = ppu->lr");
   for (const name of [
     "sys_lwmutex_lock",
@@ -26,32 +28,27 @@ test("finish_direct_hle clears cpu_flag::wait via test_stopped() and advances ci
     const bodyRe = new RegExp(`rpcs3_direct_hle_${name}\\([^)]*\\)\\s*\\{[\\s\\S]*?\\n\\t\\}`);
     const m = bodyRe.exec(src);
     assert.ok(m, `missing rpcs3_direct_hle_${name}`);
-    assert.match(m[0], /finish_direct_hle\(ppu\)/, `rpcs3_direct_hle_${name} must call finish_direct_hle(ppu)`);
+    assert.doesNotMatch(m[0], /static_cast<u32>/, "do not zero-extend a signed error_code");
+    assert.match(m[0], /call_context call\(\*ppu\);[\s\S]*return finish_direct_hle\(ppu, call, ret\);/);
   }
 });
 
-test("WasmCallPolicy commits cont_pc to cia and preserves direct cross-shard musttail", () => {
+test("WasmCallPolicy commits the clock continuation and preserves direct cross-shard musttail", () => {
   const src = read("Utilities/WasmCallPolicy.h");
   assert.match(
     src,
-    /CreateAlignedStore\(cont_pc,\s*cia_gep,\s*llvm::Align\(4\)\)/,
-    "emit_direct_call must commit cont_pc to ppu->cia before unwinding on non-zero state",
+    /if \(arg_tys\.empty\(\)\)\s*\{[^}]*CreateAlignedStore\(cont_pc,\s*cia_gep,\s*llvm::Align\(4\)\)/,
+    "the clock helper has no PPU argument to commit CIA",
   );
   assert.match(
     src,
     /!callee->getName\(\)\.starts_with\("__0x"\)/,
     "preserve_import_call_frames must preserve TCK_MustTail on guest __0x* declarations",
   );
-  assert.match(
-    src,
-    /local_bb_names\.contains\(llvm::formatv\("__bb_0x\{0:x\}",\s*case_pc\)/,
-    "lower_jump_table_switches must resolve local interior __bb_0x case blocks",
-  );
-  assert.equal(
-    (src.match(/__bb_0x\{0:x\}/g) || []).length >= 3,
-    true,
-    "import stub, syscall continuation, and jump table passes must all resolve __bb_0x interior blocks",
-  );
+  for (const pc of ["const_lr", "next_pc"]) {
+    assert.ok(src.includes(`llvm::formatv("__bb_{0:x}", ${pc})`),
+      "LLVM hex formatting already includes 0x for local continuation blocks");
+  }
 });
 
 test("SPU static chain span avoids split-runner SPU_CHAIN_OTHER_MODULE exits", () => {

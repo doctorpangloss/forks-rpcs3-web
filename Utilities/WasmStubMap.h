@@ -39,22 +39,6 @@ namespace wasm_codegen
 		return active_sce_stubs_ref();
 	}
 
-	inline std::span<const jump_table_entry>& active_jump_tables_ref() noexcept
-	{
-		thread_local std::span<const jump_table_entry> s_active{};
-		return s_active;
-	}
-
-	inline void set_active_jump_tables(std::span<const jump_table_entry> tables) noexcept
-	{
-		active_jump_tables_ref() = tables;
-	}
-
-	inline std::span<const jump_table_entry> active_jump_tables() noexcept
-	{
-		return active_jump_tables_ref();
-	}
-
 	inline const sce_stub_entry* lookup_sce_stub_in(std::span<const sce_stub_entry> stubs, uint32_t stub_pc) noexcept
 	{
 		if (stubs.empty() || !stub_pc) return nullptr;
@@ -82,5 +66,22 @@ namespace wasm_codegen
 			return &(*it);
 		}
 		return nullptr;
+	}
+
+	// Local back edges would bypass the scheduler check at function entry.
+	// Leave them, along with any unrecognized target, to normal CTR dispatch.
+	template <typename IsLocal>
+	inline std::vector<uint32_t> local_jump_targets(std::span<const jump_table_entry> tables, uint32_t pc, IsLocal is_local)
+	{
+		std::vector<uint32_t> result;
+		if (const auto* table = lookup_jump_table_in(tables, pc))
+		{
+			for (uint32_t dest : table->targets)
+				if (dest > pc && !(dest & 3) && is_local(dest))
+					result.push_back(dest);
+			std::sort(result.begin(), result.end());
+			result.erase(std::unique(result.begin(), result.end()), result.end());
+		}
+		return result;
 	}
 }
