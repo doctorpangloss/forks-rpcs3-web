@@ -1,5 +1,6 @@
 #include "stdafx.h"
 #include "sys_event.h"
+#include "Utilities/FrameTiming.h"
 
 #include "Emu/IdManager.h"
 #include "Emu/IPC.h"
@@ -181,6 +182,11 @@ CellError lv2_event_queue::send(lv2_event event, bool* notified_thread, lv2_even
 
 		std::tie(ppu.gpr[4], ppu.gpr[5], ppu.gpr[6], ppu.gpr[7]) = event;
 
+		if (utils::frame_timing::pipeline::enabled()) [[unlikely]]
+		{
+			const auto* sender = get_current_cpu_thread();
+			utils::frame_timing::pipeline::mark("LV2 wake", sender ? sender->id : 0, id, ppu.id);
+		}
 		awake(&ppu);
 
 		if (port && ppu.prio.load().prio < ensure(cpu_thread::get_current<ppu_thread>())->prio.load().prio)
@@ -519,6 +525,7 @@ error_code sys_event_queue_receive(ppu_thread& ppu, u32 equeue_id, vm::ptr<sys_e
 	}
 
 	// If cancelled, gpr[3] will be non-zero. Other registers must contain event data.
+	utils::frame_timing::pipeline::scope waiting("PPU queue wait", ppu.id, equeue_id, ppu.id, ppu.cia);
 	while (auto state = +ppu.state)
 	{
 		if (state & cpu_flag::signal && ppu.state.test_and_reset(cpu_flag::signal))

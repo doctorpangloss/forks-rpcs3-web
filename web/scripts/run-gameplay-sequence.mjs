@@ -378,6 +378,7 @@ const summary = {
   spuWgsl: report.result?.spuLlvm?.spuWgsl ?? null,
   spuWgslDispatches: list.at(-1)?.spuAotTable?.wgslDispatches ?? null,
   spuMlaaMode: list.at(-1)?.spuAotTable?.mlaaMode ?? null,
+  spuMlaaService: list.at(-1)?.spuAotTable?.mlaaService,
   spursSelector: list.at(-1)?.spuAotTable?.spursSelector ?? null,
   spuMlaaVerified: list.at(-1)?.spuAotTable?.mlaaVerified ?? null,
   spuMlaaVerifiedByStage: list.at(-1)?.spuAotTable?.mlaaVerifiedByStage ?? null,

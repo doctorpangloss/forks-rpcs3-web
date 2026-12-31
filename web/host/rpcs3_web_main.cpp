@@ -3165,6 +3165,28 @@ extern "C"
 		utils::frame_timing::start();
 	}
 
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_pipeline_start(u32 first, u32 last)
+	{
+		utils::frame_timing::pipeline::configure(first, last);
+	}
+
+	// Sample the last guest location published by each runnable PPU. Never
+	// walk a live guest stack or retain a pointer beyond the ID manager lock.
+	// AOT can keep the PC in a local, so these are observations, not cycles.
+	EMSCRIPTEN_KEEPALIVE void rpcs3_web_pipeline_sample_ppu()
+	{
+		using namespace utils::frame_timing;
+		if (!pipeline::enabled()) return;
+		idm::select<named_thread<ppu_thread>>([](u32, ppu_thread& ppu)
+		{
+			const auto state = ppu.state.load();
+			if (state & (cpu_flag::wait + cpu_flag::stop + cpu_flag::exit + cpu_flag::suspend + cpu_flag::pause)) return;
+			const u32 pc = EM_ASM_INT({ return Atomics.load(HEAPU32, Number($0) / 4); }, &ppu.cia);
+			const u32 lr = EM_ASM_INT({ return Atomics.load(HEAPU32, Number($0) / 4); }, &ppu.lr);
+			pipeline::mark("PPU sample", ppu.id, pc, static_cast<u32>(+state), lr);
+		});
+	}
+
 	EMSCRIPTEN_KEEPALIVE const char* rpcs3_web_frame_timing_drain()
 	{
 		const auto batch = utils::frame_timing::drain();
@@ -3202,6 +3224,17 @@ extern "C"
 				fmt::append(result, "],\"omittedSemaphores\":%u", sample.semaphores.omitted);
 			}
 			result += '}';
+		}
+		if (utils::frame_timing::pipeline::first)
+		{
+			fmt::append(result, "],\"pipelineDrops\":%u,\"pipeline\":[", utils::frame_timing::pipeline::dropped.load());
+			bool separate = false;
+			for (const auto& event : utils::frame_timing::pipeline::drain())
+			{
+				fmt::append(result, R"(%s["%s",%u,%.3f,%.3f,%u,%u,%u])", separate ? "," : "",
+					event.name, event.thread, event.begin, event.end, event.key, event.value, event.site);
+				separate = true;
+			}
 		}
 		result += fmt::format("],\"dropped\":%u,\"nowUs\":%.3f}", batch.dropped, utils::frame_timing::now_us());
 		return result.c_str();

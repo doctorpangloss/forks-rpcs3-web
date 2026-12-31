@@ -15,6 +15,7 @@
 //   Add --min-flip-ms or --max-flip-ms to select frames by RSX flip interval.
 //   node web/scripts/query-profile.mjs report.json --reservation-waits replay.log --semaphore-address 0x20300580
 //   node web/scripts/query-profile.mjs report.json --rsx-budget --gameplay-start-flip 3851 --gameplay-end-flip 4450
+//   node web/scripts/query-profile.mjs report.json --pipeline --pipeline-html timeline.html --pipeline-trace timeline.json
 //   node web/scripts/query-profile.mjs run.cpuprofile --category spu --window-sec 15
 //   node web/scripts/query-profile.mjs run.cpuprofile --search "cellGcm|sys_lwmutex|spu_"
 //   node web/scripts/query-profile.mjs run.cpuprofile --callers "rpcs3_hle_call" --depth 3
@@ -57,6 +58,8 @@ import { mfcOrder } from "./mfc-order.mjs";
 import { firmwareOperation, rankImportCalls, summarizeSpuPolicies } from "./firmware-operations.mjs";
 import { mlaaWindow, percentile, presentationGaps, replayTiming } from "./performance-metrics.mjs";
 import { semaphoreStalls, summarizeRsxTimings } from "./rsx-frame-budget.mjs";
+import { pipelineReport, pipelineSymbols, pipelineTrace } from "./frame-pipeline.mjs";
+import { pipelineHtml } from "./frame-pipeline-viewer.mjs";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import {
@@ -168,6 +171,11 @@ function parseArgs(argv) {
     else if (a === "--replay-window") opts.replayWindow = true;
     else if (a === "--frame-gaps") opts.frameGaps = true;
     else if (a === "--rsx-budget") opts.rsxBudget = true;
+    else if (a === "--pipeline") opts.pipeline = true;
+    else if (a === "--pipeline-symbols") { opts.pipeline = true; opts.pipelineSymbols = argv[++i]; }
+    else if (a === "--pipeline-html") { opts.pipeline = true; opts.pipelineHtml = argv[++i]; }
+    else if (a === "--pipeline-image") { opts.pipeline = true; opts.pipelineImage = argv[++i]; }
+    else if (a === "--pipeline-trace") { opts.pipeline = true; opts.pipelineTrace = argv[++i]; }
     else if (a === "--watch-writers") opts.watchWriters = true;
     else if (a === "--native-dma-timeline") opts.nativeDmaTimeline = true;
     else if (a === "--spu-call") opts.spuCall = true;
@@ -1451,6 +1459,30 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   console.log(JSON.stringify(summarizeLinkReport(raw, opts), null, 2));
 } else if (Array.isArray(raw?.timings) && raw.firstFlip != null && raw.lastFlip != null) {
   console.log(JSON.stringify(summarizeRsxTimings(raw, opts.top), null, 2));
+} else if (opts.pipeline) {
+  const symbols = opts.pipelineSymbols ? pipelineSymbols(JSON.parse(fs.readFileSync(opts.pipelineSymbols, "utf8"))) : undefined;
+  const data = pipelineReport(raw.result ?? raw, opts, symbols);
+  if (opts.pipelineHtml || opts.pipelineImage) {
+    const html = pipelineHtml(data);
+    if (opts.pipelineHtml) fs.writeFileSync(opts.pipelineHtml, html);
+    if (opts.pipelineImage) {
+      const { chromium } = await import("playwright");
+      const browser = await chromium.launch({ channel: process.env.RPCS3_CHROME_CHANNEL || "chrome" });
+      try {
+        const page = await browser.newPage({ viewport: { width: 1440, height: 1120 } });
+        const errors = [];
+        page.on("pageerror", error => errors.push(error.message));
+        await page.setContent(html);
+        if (errors.length) throw new Error(errors.join("\n"));
+        await page.addStyleTag({ content: "#panel { max-height: none }" });
+        await page.locator("main").screenshot({ path: opts.pipelineImage });
+      } finally {
+        await browser.close();
+      }
+    }
+  }
+  if (opts.pipelineTrace) fs.writeFileSync(opts.pipelineTrace, JSON.stringify(pipelineTrace(data)));
+  console.log(JSON.stringify(data.summary, null, 2));
 } else if (opts.rsxBudget) {
   const { flipTimings = [], timingDrops } = raw.result ?? raw;
   // As for CPU intervals, the requested first flip closes the first interval.

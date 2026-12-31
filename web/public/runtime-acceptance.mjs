@@ -1,4 +1,4 @@
-import { runtimeOptions, presentationCanvas, frameCount } from "./rpcs3-runtime-session.mjs";
+import { runtimeOptions, presentationCanvas, frameCount, createFramePipeline } from "./rpcs3-runtime-session.mjs";
 import { decodeDrawPacket, PacketKind, SectionKind } from "./rpcs3-webgpu-packet.mjs";
 import { prepareWebGPU, releaseWebGPU, renderPacketsToWebGPU, stopWebGPUPresentation } from "./rpcs3-webgpu-renderer.mjs";
 import { encodePacketFixture } from "./rpcs3-webgpu-fixture.mjs";
@@ -109,6 +109,9 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (latestFrame) frames[frames.length - 1] = latestFrame;
     };
     const flipTimings = [];
+    const recorder = options.frameTiming === "pipeline"
+      ? createFramePipeline(options.pipelineStart, options.pipelineEnd, options.pipelineWindowStart, options.pipelineWindowEnd) : undefined;
+    const pipeline = recorder?.data;
     // A callback observes worker notifications, not distinct images.
     // Use the worker's epoch time base to line up with the flip window.
     const chromeFrames = [];
@@ -161,6 +164,10 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       ? options.packetTimeoutMs : 0;
     let frameRequestedAt = performance.now();
     worker.addEventListener("message", worker.__rpcs3Handler = async (event) => {
+      if (event.data?.type === "runtime-gpu-done") {
+        recorder?.completion(event.data);
+        return;
+      }
       if (event.data?.type === "worker-error") {
         if (workerErrors.length < 100) workerErrors.push(event.data.error);
         return;
@@ -182,6 +189,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       }
       if (failing) return;
       if (event.data?.frameTimings && event.data.type !== "runtime-shutdown") {
+        recorder?.batch(event.data.frameTimings);
         flipTimings.push(...event.data.frameTimings.frames);
         timingDrops = event.data.frameTimings.dropped;
       }
@@ -374,7 +382,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             spuWasmSelftest = (await requestWorker(worker, "spu-wasm-selftest-noop", "spu-wasm-selftest", 120_000))?.report;
           }
           if (chromeFrameRaf) cancelAnimationFrame(chromeFrameRaf);
-          const result = { flipTimings, chromeFrames, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
+          const result = { flipTimings, chromeFrames, pipeline, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
           // The returned result retains detailed evidence. Duplicating thousands of
           // frame records and base64 pixels into a DOM text node creates a large
           // transient allocation precisely when a long device run finishes.
@@ -403,6 +411,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             // after RPCS3's threads have exited.
             const { type: _type, frameTimings: finalTimings, ...shutdown } = shutdownEvent.data;
             if (finalTimings) {
+              recorder?.batch(finalTimings);
               flipTimings.push(...finalTimings.frames);
               result.timingDrops = finalTimings.dropped;
             }
@@ -463,6 +472,8 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       diagnostics: options.diagnostics === true,
       benchmark: options.benchmark === true,
       frameTiming: options.frameTiming,
+      pipelineStart: options.pipelineStart,
+      pipelineEnd: options.pipelineEnd,
       spuDispatchCache: options.spuDispatchCache !== false,
       spuExecutionSlices: options.spuExecutionSlices !== false,
       spuPortableCalls: options.spuPortableCalls === true,

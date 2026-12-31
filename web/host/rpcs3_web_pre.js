@@ -983,7 +983,7 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       const bindGroupCache = data.rpcs3PrepareGpu.bindGroupCache !== false;
       self.__rpcs3BindGroupCache = bindGroupCache;
       const presentationYield = data.rpcs3PrepareGpu.presentationYield ?? "message";
-      if (!["timer", "message", "queue", "raf", "adaptive"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
+      if (!["timer", "message", "queue", "pipeline", "raf", "adaptive"].includes(presentationYield)) throw new Error(`Invalid presentation yield: ${presentationYield}`);
       const displayClock = data.rpcs3PrepareGpu.displayClock;
       if (["raf", "adaptive"].includes(presentationYield) &&
           (!(displayClock instanceof Int32Array) || !(displayClock.buffer instanceof SharedArrayBuffer) ||
@@ -994,6 +994,7 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
       self.__rpcs3DisplayClock = presentationYield === "raf" ? displayClock : undefined;
       self.__rpcs3DisplayWait = 0;
       self.__rpcs3PresentationYield = presentationYield;
+      self.__rpcs3PreviousCompletion = undefined;
       if (presentationYield !== "timer") {
         // A task boundary lets the transferred canvas publish. A resolved Promise
         // would only drain microtasks and would not release the worker event loop.

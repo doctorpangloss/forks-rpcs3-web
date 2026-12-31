@@ -8,6 +8,7 @@
 #include <emscripten/emscripten.h>
 #endif
 #include "Emu/Cell/SPUThread.h"
+#include "Utilities/FrameTiming.h"
 #include "Emu/Cell/lv2/sys_lwmutex.h"
 #include "Emu/Cell/lv2/sys_lwcond.h"
 #include "Emu/Cell/lv2/sys_spu.h"
@@ -3097,7 +3098,7 @@ s32 cellSpursGetWorkloadFlag(vm::ptr<CellSpurs> spurs, vm::pptr<CellSpursWorkloa
 }
 
 /// Set ready count
-s32 cellSpursReadyCountStore(ppu_thread& /*ppu*/, vm::ptr<CellSpurs> spurs, u32 wid, u32 value)
+s32 cellSpursReadyCountStore(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 wid, u32 value)
 {
 	cellSpurs.trace("cellSpursReadyCountStore(spurs=*0x%x, wid=%d, value=0x%x)", spurs, wid, value);
 
@@ -3130,6 +3131,7 @@ s32 cellSpursReadyCountStore(ppu_thread& /*ppu*/, vm::ptr<CellSpurs> spurs, u32 
 	{
 		v.release(static_cast<u8>(value));
 	});
+	utils::frame_timing::pipeline::mark("PPU ready count", ppu.id, spurs.addr(), value, wid);
 
 	return CELL_OK;
 }
@@ -3843,6 +3845,7 @@ s32 _spurs::event_flag_wait(ppu_thread& ppu, vm::ptr<CellSpursEventFlag> eventFl
 
 	if (result.slot < CELL_SPURS_EVENT_FLAG_MAX_WAIT_SLOTS)
 	{
+		utils::frame_timing::pipeline::scope waiting("PPU SPURS flag", ppu.id, eventFlag.addr(), eventFlag->eventQueueId, result.slot);
 		const u64 argument = ppu.gpr[3];
 		ensure(sys_event_queue_receive(ppu, eventFlag->eventQueueId, vm::null, 0) == 0);
 		if (ppu.state & cpu_flag::again)

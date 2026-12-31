@@ -55,7 +55,7 @@ let atomicNotifyReentry = 0;
 let sparseVmProbe = 0;
 let packetTimeoutMs = 10_000;
 let progressIntervalMs = 250;
-let progressTimer;
+let progressTimer, pipelineSampleTimer;
 let dispatchLines = [];
 let ppuDispatcher;
 let ppuAotTable = null;
@@ -152,6 +152,9 @@ function spuAotStats() {
     mlaaBlendFallbacks: module._rpcs3_web_spu_mlaa_blend_calls ? module._rpcs3_web_spu_mlaa_blend_calls(1) >>> 0 : undefined,
     mlaaMismatches: module._rpcs3_web_spu_mlaa_mismatches?.() >>> 0,
     mlaaDispatches: module._rpcs3_web_spu_mlaa_dispatches?.() >>> 0,
+    mlaaService: spuMlaaMode === "service" && module._rpcs3_web_spu_mlaa_service_count
+      ? Object.fromEntries(["rows", "tiles", "image", "busy", "descriptor", "ownership", "abi"]
+        .map((key, index) => [key, module._rpcs3_web_spu_mlaa_service_count(index) >>> 0])) : undefined,
     gpuMlaaDispatches: module._rpcs3_web_gpu_mlaa_dispatches?.() >>> 0,
     gpuMlaaSkippedReadbacks: module._rpcs3_web_gpu_mlaa_skipped_readbacks?.() >>> 0,
     gpuMlaaSkippedUploads: module._rpcs3_web_gpu_mlaa_skipped_uploads?.() >>> 0,
@@ -164,7 +167,8 @@ function frameTimings() {
   if (!collectFrameTiming) return undefined;
   const batch = JSON.parse(module.ccall("rpcs3_web_frame_timing_drain", "string", [], []));
   const hostTimeMs = workerEpochMs + performance.now();
-  return { dropped: batch.dropped, frames: batch.frames.map(({ timeUs, ...frame }) => ({
+  return { dropped: batch.dropped, pipeline: batch.pipeline, pipelineDrops: batch.pipelineDrops,
+    frames: batch.frames.map(({ timeUs, ...frame }) => ({
     ...frame, monotonicUs: timeUs, hostTimeMs: hostTimeMs + (timeUs - batch.nowUs) / 1000,
   })) };
 }
@@ -979,6 +983,7 @@ scope.addEventListener("message", async (event) => {
       clearInterval(spuWaitTimer);
       if (event.data.reportProgress && module) module.rpcs3ShutdownStage = stopping;
       clearInterval(progressTimer);
+      clearInterval(pipelineSampleTimer);
       if (hostTaskPromise) {
         try { await hostTaskPromise; } catch {}
       }
@@ -1506,6 +1511,9 @@ scope.addEventListener("message", async (event) => {
       spuFallbackHistogram = true;
     }
     ppuProfile = event.data.ppuProfile === true;
+    if (event.data.frameTiming === "pipeline") {
+      module._rpcs3_web_pipeline_start(event.data.pipelineStart, event.data.pipelineEnd);
+    }
     spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && spuMlaaModes.has(event.data.spuMlaaMode)
       ? event.data.spuMlaaMode : "off";
     module._rpcs3_web_set_spu_mlaa_mode?.(spuMlaaModes.get(spuMlaaMode));
@@ -1517,6 +1525,9 @@ scope.addEventListener("message", async (event) => {
     module._rpcs3_web_set_spurs_selector?.(spursSelectorModes.get(spursSelector));
     // The approximate GPU pass keeps guest synchronization while avoiding
     // framebuffer transfers through guest memory.
+    if (spuMlaaMode === "service" && (event.data.gpuMlaa !== 1 || !module._rpcs3_web_spu_mlaa_service_count)) {
+      throw new Error("MLAA service requires gpuMlaa=1 and a service-capable core");
+    }
     if (event.data.gpuMlaa && !module._rpcs3_web_set_gpu_mlaa) {
       throw new Error("This core does not support fast GPU MLAA");
     }
@@ -1631,7 +1642,7 @@ scope.addEventListener("message", async (event) => {
         ...spuBundle,
         regions: event.data.spuAotRegions !== false,
         wgsl: suspendingCore && event.data.spuWgsl === true,
-        hleBoundaries: spuMlaaMode !== "off" || spursSelector !== "off",
+        hleBoundaries: spuMlaaMode !== "off" || spursSelector !== "off" || event.data.frameTiming === "pipeline",
         wgslMinPrefix: event.data.spuWgslMinPrefix,
         log: (line) => { recordLog(line); console.log(line); },
       });
@@ -1805,7 +1816,7 @@ scope.addEventListener("message", async (event) => {
       if (!enableSlices) startup.spuExecutionSlices = false;
     }
     const readbackProbe = event.data.frameTiming === "readback";
-    const waitsOnly = event.data.frameTiming === "waits" || readbackProbe;
+    const waitsOnly = event.data.frameTiming === "waits" || event.data.frameTiming === "pipeline" || readbackProbe;
     const probeFrame = event.data.capture?.hashFrame;
     stateProbeEnabled = Boolean(probeFrame && debugAddresses.length);
     collectFrameTiming = benchmark || event.data.frameTiming === true || waitsOnly || stateProbeEnabled;
@@ -1881,6 +1892,9 @@ scope.addEventListener("message", async (event) => {
     }
     progress();
     progressTimer = setInterval(() => progress(diagnostics && Boolean(initialized)), progressIntervalMs);
+    if (event.data.frameTiming === "pipeline" && module._rpcs3_web_pipeline_sample_ppu) {
+      pipelineSampleTimer = setInterval(() => module._rpcs3_web_pipeline_sample_ppu(), 4);
+    }
     if (event.data.completion === "dispatch") {
       await captureDispatch(String(event.data.expectedVerdict ?? ""), Number(event.data.dispatchTimeoutMs) || 30_000);
     } else {

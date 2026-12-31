@@ -8,6 +8,7 @@
 #include <mutex>
 #include <utility>
 #include <vector>
+#include "FramePipeline.h"
 
 namespace utils::frame_timing
 {
@@ -116,6 +117,7 @@ namespace utils::frame_timing
 			const auto reason = fifo_idle == fifo_idle_reason::empty ? phase::fifo_empty :
 				fifo_idle == fifo_idle_reason::spin ? phase::fifo_spin : phase::fifo_nop;
 			pending_phases[static_cast<unsigned>(reason)] += elapsed;
+			if (pipeline::enabled()) pipeline::record({phase_names[static_cast<unsigned>(reason)], 0, fifo_since, time, 0, 0, 0});
 		}
 		fifo_since = time;
 	}
@@ -149,17 +151,25 @@ namespace utils::frame_timing
 			}
 			kind = value;
 		}
-		~phase_scope() { if (active) add_phase_us(kind, now_us() - started); }
+		~phase_scope()
+		{
+			if (!active) return;
+			const auto end = now_us();
+			add_phase_us(kind, end - started);
+			if (pipeline::enabled())
+				pipeline::record({phase_names[static_cast<unsigned>(kind)], 0, started, end, 0, 0, 0});
+		}
 	};
 
 	class semaphore_scope
 	{
 		const std::uint32_t address;
+		const std::uint32_t expected;
 		const bool active;
 		const double started;
 	public:
-		explicit semaphore_scope(std::uint32_t addr)
-			: address(addr), active(enabled.load(std::memory_order_relaxed)), started(active ? now_us() : 0) {}
+		explicit semaphore_scope(std::uint32_t addr, std::uint32_t value)
+			: address(addr), expected(value), active(enabled.load(std::memory_order_relaxed)), started(active ? now_us() : 0) {}
 		semaphore_scope(const semaphore_scope&) = delete;
 		semaphore_scope& operator=(const semaphore_scope&) = delete;
 		~semaphore_scope()
@@ -168,6 +178,7 @@ namespace utils::frame_timing
 			const double elapsed = now_us() - started;
 			add_phase_us(phase::semaphore_wait, elapsed);
 			pending_semaphores.record({address, elapsed, started});
+			if (pipeline::enabled()) pipeline::record({"semaphore", 0, started, started + elapsed, address, expected, 0});
 		}
 	};
 
@@ -206,6 +217,8 @@ namespace utils::frame_timing
 			std::lock_guard lock(mutex);
 			account_fifo_idle(time);
 			++frame;
+			if (pipeline::first)
+				pipeline::active.store(frame >= pipeline::first - 1 && frame < pipeline::last, std::memory_order_release);
 			if (samples.size() < 60'000) samples.push_back({frame, time, pending_phases, pending_semaphores, vblank_count});
 			else ++dropped;
 			pending_phases = {};

@@ -27,6 +27,7 @@ import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runti
 //   RPCS3_FRAME_TIMING=1|waits   Collect per-flip RSX timings without per-draw timestamps
 //   RPCS3_FRAME_TIMING=detailed  Collect per-draw timings in a separate diagnostic run
 //   RPCS3_FRAME_TIMING=readback   Also observe queue-prefix completion before framebuffer copies
+//   RPCS3_FRAME_TIMING=pipeline  Collect cross-worker spans during the gameplay window
 //   RPCS3_DIRECT_SUBMIT_DRAWS=256   Submit pending direct-renderer commands after this many draws
 //   RPCS3_PACKET_TIMEOUT_MS=60000   Maximum time to wait for an individual frame
 //   RPCS3_SPU_PROFILE_START_FLIP=3340   Collect SPU dispatch counters from this flip onward
@@ -299,8 +300,12 @@ const runOptions = {
   spuExecutionSlices: env.RPCS3_SPU_EXECUTION_SLICES === "1",
   spuWgslMinPrefix: env.RPCS3_SPU_WGSL_MIN_PREFIX === undefined ? undefined : Number(env.RPCS3_SPU_WGSL_MIN_PREFIX),
   frameTiming: env.RPCS3_FRAME_TIMING === "1" ? "waits"
-    : ["waits", "readback"].includes(env.RPCS3_FRAME_TIMING) ? env.RPCS3_FRAME_TIMING
+    : ["waits", "readback", "pipeline"].includes(env.RPCS3_FRAME_TIMING) ? env.RPCS3_FRAME_TIMING
       : env.RPCS3_FRAME_TIMING === "detailed",
+  pipelineStart: Math.max(1, Number(env.RPCS3_GAMEPLAY_START_FLIP || 1) - 1),
+  pipelineEnd: Math.min(frames, Number(env.RPCS3_GAMEPLAY_END_FLIP || frames) + 1),
+  pipelineWindowStart: Number(env.RPCS3_GAMEPLAY_START_FLIP || 0) || undefined,
+  pipelineWindowEnd: Number(env.RPCS3_GAMEPLAY_END_FLIP || frames),
   spuProfileStartFlip: env.RPCS3_SPU_PROFILE_START_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_START_FLIP),
   spuProfileEndFlip: env.RPCS3_SPU_PROFILE_END_FLIP === undefined ? undefined : Number(env.RPCS3_SPU_PROFILE_END_FLIP),
   spuWaitSamples: env.RPCS3_SPU_WAIT_SAMPLES === "1",
@@ -371,7 +376,8 @@ const runOptions = {
   debugAddresses: env.RPCS3_DEBUG_ADDRESSES ? env.RPCS3_DEBUG_ADDRESSES.split(",").map((value) => Number(value)) : [],
   readColorBuffers: env.RPCS3_READ_COLOR_BUFFERS === "1",
   tracePadDelivery: env.RPCS3_TRACE_PAD_DELIVERY === "1",
-  progressIntervalMs: 1_000,
+  // A busy SPURS worker can fill its 1024-entry queue in under a second.
+  progressIntervalMs: env.RPCS3_FRAME_TIMING === "pipeline" ? 100 : 1_000,
 };
 // Same flags and rejection rule as playwright.gpu.config.ts / the GPU specs.
 const chromeArgs = hardwareChromeArgs();

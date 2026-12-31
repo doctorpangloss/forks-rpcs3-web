@@ -44,6 +44,7 @@ function parseArgs(argv) {
     ppuAot: "",
     spuAot: "",
     spuMlaaMode: "",
+    gpuMlaa: "",
     spursSelector: "",
     ppuInlineWrites: "",
     ppuLinkReserve: "",
@@ -136,7 +137,9 @@ function parseArgs(argv) {
     if (!["", "0", "1"].includes(opts[key])) throw new Error(`Expected --${key} 0 or 1`);
   }
   if (opts.spursHandlerHle === "1" && opts.spursFirmwareAot === "1") throw new Error("The SPURS host handler needs host initialization");
-  if (!["", "timer", "message", "queue", "raf", "adaptive"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+  if (!["", "timer", "message", "queue", "pipeline", "raf", "adaptive"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+  if (!["", "0", "1"].includes(opts.gpuMlaa)) throw new Error("Invalid --gpuMlaa");
+  if (opts.spuMlaaMode === "service" && opts.gpuMlaa !== "1") throw new Error("MLAA service requires --gpuMlaa 1");
   if (opts.spuMlaaMode && !spuMlaaModes.has(opts.spuMlaaMode)) throw new Error("Invalid --spuMlaaMode");
   if (opts.spursSelector && !spursSelectorModes.has(opts.spursSelector)) throw new Error("Invalid --spursSelector");
   opts.watchSpuFaultEas = parseSpuFaultAddresses(opts.watchSpuFaultEas || undefined, opts.spuFaultOut);
@@ -149,7 +152,10 @@ function parseArgs(argv) {
   if (["raf", "adaptive"].includes(opts.presentationYield) && opts.captureEvery) throw new Error("Frame alignment requires a displayed canvas");
   if (opts.spuProfileOut && opts.telemetry !== "timing") throw new Error("Use timing telemetry with --spuProfileOut");
   if (opts.spuWaitSamples && !opts.spuProfileOut) throw new Error("Use --spuWaitSamples with --spuProfileOut");
-  if (!["", "1", "waits", "readback"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
+  if (!["", "1", "waits", "readback", "pipeline"].includes(opts.frameTiming)) throw new Error("Invalid frame timing mode");
+  if (opts.frameTiming === "pipeline" && (!opts.timingOut || !Number.isFinite(opts.toFlip))) {
+    throw new Error("Use --toFlip and --timingOut for a bounded device pipeline capture");
+  }
   if (opts.timingOut && !opts.attach && !opts.frameTiming && opts.telemetry !== "profile") {
     throw new Error("Use --frameTiming 1 or --frameTiming waits to capture RSX timings");
   }
@@ -482,6 +488,7 @@ async function main() {
     opts.frameTiming = params.get("frameTiming") ?? "";
     opts.presentationYield = params.get("presentationYield") ?? "";
     opts.spuMlaaMode = params.get("spuMlaaMode") ?? "";
+    opts.gpuMlaa = params.get("gpuMlaa") ?? "";
     opts.spursSelector = params.get("spursSelector") ?? "";
     opts.ppuExecInventory = params.get("ppuExecInventory") ?? "";
     opts.captureEvery = params.has("capture") ? Number(params.get("captureEvery") ?? 1) : 0;
@@ -509,11 +516,16 @@ async function main() {
     surface: opts.surface,
   });
   if (opts.frameTiming) query.set("frameTiming", opts.frameTiming);
+  if (opts.frameTiming === "pipeline") {
+    query.set("pipelineStart", Math.max(1, opts.fromFlip));
+    query.set("pipelineEnd", opts.toFlip + 1);
+  }
   for (const key of ["ppuAot", "spuAot", "ppuInlineWrites", "ppuLinkReserve", "pthreadPoolSize", "spursJobChainHle", "spursHandlerHle", "spursFirmwareAot"]) {
     if (opts[key]) query.set(key, opts[key]);
   }
   if (opts.presentationYield) query.set("presentationYield", opts.presentationYield);
   if (opts.spuMlaaMode) query.set("spuMlaaMode", opts.spuMlaaMode);
+  if (opts.gpuMlaa) query.set("gpuMlaa", opts.gpuMlaa);
   if (opts.spursSelector) query.set("spursSelector", opts.spursSelector);
   if (opts.ppuExecInventory) query.set("ppuExecInventory", opts.ppuExecInventory);
   if (opts.spuFaultOut) query.set("captureSpuFault", "1");
@@ -534,7 +546,8 @@ async function main() {
     query.set("captureEvery", String(opts.captureEvery));
   }
   if (opts.trace) {
-    query.set("trace", opts.trace.startsWith("http") ? opts.trace : `${opts.origin}/${opts.trace.replace(/^\//, "")}`);
+    query.set("trace", opts.trace.startsWith("http") || opts.trace.startsWith("data:application/json")
+      ? opts.trace : `${opts.origin}/${opts.trace.replace(/^\//, "")}`);
     if (opts.traceOffset) query.set("traceOffset", String(opts.traceOffset));
     if (opts.traceUntil) query.set("traceUntil", String(opts.traceUntil));
   }
@@ -899,6 +912,8 @@ async function main() {
     }
   }
   let timings;
+  let timingSaved = false;
+  let pipelineDrops;
   let profileWindow;
   if (!cdp.closed && !sessionInterrupted) {
     try {
@@ -958,7 +973,24 @@ async function main() {
         if (timings.length !== emulation.flips + 1 || timings.some((t, i) => t.emuFlipId !== firstFlip + i)) {
           throw new Error(`Incomplete RSX timing samples in ${firstFlip}..${lastFlip} (${timings.length} received)`);
         }
-        await writeFile(opts.timingOut, JSON.stringify({ firstFlip, lastFlip, timings, drops: cadence?.timingDrops }) + "\n");
+        let report = { firstFlip, lastFlip, timings, drops: cadence?.timingDrops };
+        if (opts.frameTiming === "pipeline") {
+          const { count, dropped } = await cdp.evalJson("window.__rpcs3Playable.pipeline()", false);
+          const pipeline = { first: firstFlip + 1, last: lastFlip, events: [], dropped };
+          for (let i = 0; i < count; i += 512) {
+            const chunk = await cdp.evalJson(`window.__rpcs3Playable.pipeline(${i}, ${Math.min(512, count - i)}).events`, false);
+            pipeline.events.push(...chunk);
+          }
+          if (!count || pipeline.events.length !== count) throw new Error("Incomplete pipeline transfer");
+          const chromeFrames = await cdp.evalJson(`window.__rpcs3Playable.benchmark().notificationSamples
+            .filter(f => f.flipId >= ${firstFlip} && f.flipId <= ${lastFlip + 1})
+            .map(f => ({presented:f.presented,hostTimeMs:performance.timeOrigin + f.t}))`, false);
+          report = { pipeline, flipTimings: timings, timingDrops: cadence?.timingDrops, chromeFrames };
+          pipelineDrops = dropped;
+          if (dropped) diagnostics.push(`Dropped ${dropped} pipeline events`);
+        }
+        await writeFile(opts.timingOut, JSON.stringify(report) + "\n");
+        timingSaved = true;
       }
       if (opts.traceOut) {
         const trace = await cdp.evalJson("window.__rpcs3Playable.exportInputTrace()");
@@ -972,13 +1004,15 @@ async function main() {
   const zeroFallback = lastStatus?.ppuInstructions === 0 && lastStatus?.spuInstructions === 0 && lastStatus?.spuHot?.compiled === 0;
   const mlaaError = mlaaVerificationError(opts.spuMlaaMode, {
     mlaaMode: lastStatus?.spuMlaaMode, mlaaVerified: lastStatus?.spuMlaaVerified,
+    mlaaService: lastStatus?.spuMlaaService,
+    gpuMlaaDispatches: lastStatus?.gpuMlaaDispatches,
     mlaaVerifiedByStage: lastStatus?.spuMlaaVerifiedByStage, mlaaMismatches: lastStatus?.spuMlaaMismatches,
     mlaaPairDispatches: lastStatus?.spuMlaaPairDispatches,
     mlaaThresholdDispatches: lastStatus?.spuMlaaThresholdDispatches,
     mlaaBlendDispatches: lastStatus?.spuMlaaBlendDispatches,
     gpuMlaaSkippedReadbacks: lastStatus?.gpuMlaaSkippedReadbacks,
     gpuMlaaSkippedUploads: lastStatus?.gpuMlaaSkippedUploads,
-  });
+  }, Number(opts.gpuMlaa));
   if (mlaaError) diagnostics.push(mlaaError);
   const selectorError = spursSelectorError(opts.spursSelector, lastStatus?.spursSelector);
   if (selectorError) diagnostics.push(selectorError);
@@ -986,7 +1020,8 @@ async function main() {
   if (!verifiedHandler) diagnostics.push("SPURS host handler was requested but never entered");
   const completed = !sessionInterrupted && !stall && !mlaaError && !selectorError && verifiedHandler && lastStatus?.state === "running" && emulation?.flips > 0 &&
     (!opts.recordOut || recordingDone) && (opts.toFlip === Infinity || emulation.reachedEnd) &&
-    !lastStatus.workerErrorCount && (!staticOnly || zeroFallback) && (!opts.timingOut || timings?.length === emulation.flips + 1) &&
+    !lastStatus.workerErrorCount && (!staticOnly || zeroFallback) && (!opts.timingOut || (timingSaved && timings?.length === emulation.flips + 1)) &&
+    (opts.frameTiming !== "pipeline" || (pipelineDrops === 0 && !cadence?.timingDrops)) &&
     (!opts.spuProfileOut || Boolean(profileWindow)) && (!opts.presentationYield || opts.presentationYield === lastStatus.presentationYield);
 
   const summary = {
@@ -1003,6 +1038,7 @@ async function main() {
     spuAot: opts.spuAot,
     pthreadPoolSize: opts.pthreadPoolSize,
     spuMlaaMode: opts.spuMlaaMode || "off",
+    gpuMlaa: Number(opts.gpuMlaa),
     spursSelector: opts.spursSelector || "off",
     spuFault,
     trace: opts.trace,
@@ -1012,7 +1048,7 @@ async function main() {
     completed, emulation, cadence, staticOnly, zeroFallback,
     surface: { mode: opts.surface, width: lastStatus?.surfaceWidth, height: lastStatus?.surfaceHeight },
     telemetry: opts.telemetry,
-    frameTiming: opts.frameTiming, profileWindow, presentationYield: lastStatus?.presentationYield,
+    frameTiming: opts.frameTiming, pipelineDrops, profileWindow, presentationYield: lastStatus?.presentationYield,
     diagnostic: Boolean(opts.frameTiming || opts.spuProfileOut || opts.spuFaultOut || opts.spursSelector === "verify" || opts.spuMlaaMode.startsWith("verify") ||
       opts.snapshotDir || opts.recordOut || opts.captureEvery || opts.livePad || opts.autoDrive || opts.telemetry === "profile"),
     videoPath: recordingDone ? opts.recordOut : null,
@@ -1036,6 +1072,7 @@ async function main() {
       spursHandlerHleEntries: lastStatus.spursHandlerHleEntries,
       spuAotDispatches: lastStatus.spuAotDispatches,
       spuMlaaMode: lastStatus.spuMlaaMode,
+      spuMlaaService: lastStatus.spuMlaaService,
       spursSelector: lastStatus.spursSelector,
       spuMlaaVerified: lastStatus.spuMlaaVerified,
       spuMlaaVerifiedByStage: lastStatus.spuMlaaVerifiedByStage,

@@ -9,6 +9,7 @@
 #include "Utilities/Thread.h"
 #include "Utilities/address_range.h"
 #include "Emu/CPU/CPUThread.h"
+#include "Utilities/FrameTiming.h"
 #include "Emu/RSX/RSXThread.h"
 #include "Emu/Cell/SPURecompiler.h"
 #include "Emu/perf_meter.hpp"
@@ -223,6 +224,11 @@ namespace vm
 #if defined(__wasm__) || defined(RPCS3_WEB)
 		if (s32* rsx_wait_ptr = g_web_rsx_wait_ptr.load(std::memory_order_acquire))
 		{
+			if (utils::frame_timing::pipeline::enabled()) [[unlikely]]
+			{
+				const auto* cpu = cpu_thread::get_current();
+				utils::frame_timing::pipeline::mark("RSX notify", cpu ? cpu->id : 0, g_web_rsx_wait_raddr.load(std::memory_order_relaxed));
+			}
 			__builtin_wasm_memory_atomic_notify(rsx_wait_ptr, 1);
 		}
 #endif

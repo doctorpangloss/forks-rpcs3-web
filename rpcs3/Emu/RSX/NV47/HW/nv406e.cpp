@@ -47,7 +47,7 @@ namespace rsx
 				RSX(ctx)->flush_fifo();
 			}
 
-			utils::frame_timing::semaphore_scope wait_timing(addr);
+			utils::frame_timing::semaphore_scope wait_timing(addr, arg);
 			utils::frame_timing::phase_scope flip_wait_timing(utils::frame_timing::phase::flip_semaphore_wait,
 				addr == RSX(ctx)->label_addr + 0x10 || addr == RSX(ctx)->device_addr + 0x30);
 			u64 start = get_system_time();

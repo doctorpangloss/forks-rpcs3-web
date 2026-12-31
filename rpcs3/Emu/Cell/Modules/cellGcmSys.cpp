@@ -6,6 +6,7 @@
 #include "Emu/Cell/lv2/sys_ppu_thread.h"
 #include "Emu/Cell/lv2/sys_rsx.h"
 #include "Emu/RSX/RSXThread.h"
+#include "Utilities/FrameTiming.h"
 
 #include "cellGcmSys.h"
 #include "sysPrxForUser.h"
@@ -636,6 +637,7 @@ ret_type gcmSetPrepareFlip(ppu_thread& ppu, vm::ptr<CellGcmContextData> ctxt, u3
 	}
 
 	const u32 cmd_size = rsx::make_command(ctxt->current, GCM_FLIP_COMMAND, { id });
+	utils::frame_timing::pipeline::mark("PPU flip", ppu.id, id, ctxt->current.addr(), ppu.cia);
 
 	if (!old_api && ctxt.addr() == gcm_cfg.gcm_info.context_addr)
 	{

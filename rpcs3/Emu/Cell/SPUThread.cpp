@@ -183,6 +183,7 @@ extern void spu_web_set_escape_context(std::jmp_buf* context) noexcept;
 #include "SPUWasmChain.h"
 #ifdef RPCS3_WEB_JSPI
 #include "SPUMLAAImage.h"
+#include "SPUMLAAService.h"
 #include "SPUMLAAPairs.h"
 #include "SPUMLAAThreshold.h"
 #include "SPUMLAABlend.h"
@@ -194,10 +195,11 @@ atomic_t<u32> g_spu_web_last_pc[6]{};
 
 #ifdef RPCS3_WEB_JSPI
 bool rpcs3_web_gpu_mlaa_active();
+bool rpcs3_web_gpu_mlaa_owns(u32 base, u32 pitch);
 enum class spu_web_mlaa_mode : u32
 {
 	disabled, verify, hle, hle_edges, hle_runs, hle_compact, verify_compact, verify_transpose, hle_transpose, hle_without_transpose,
-	verify_pairs, hle_pairs, verify_threshold, hle_threshold, verify_blend, hle_blend
+	verify_pairs, hle_pairs, verify_threshold, hle_threshold, verify_blend, hle_blend, service
 };
 static atomic_t<spu_web_mlaa_mode> g_spu_web_mlaa_mode{spu_web_mlaa_mode::disabled};
 static bool spu_web_mlaa_use_threshold(spu_web_mlaa_mode mode)
@@ -212,6 +214,9 @@ static bool spu_web_mlaa_use_pairs(spu_web_mlaa_mode mode)
 }
 static spu_web_mlaa_mode spu_web_mlaa_base_mode(spu_web_mlaa_mode mode)
 {
+	// The service falls back to the original AOT program. In particular a
+	// previous GPU dispatch must never authorize leaf shortcuts on a new job.
+	if (mode == spu_web_mlaa_mode::service) return spu_web_mlaa_mode::disabled;
 	return spu_web_mlaa_use_pairs(mode) ? spu_web_mlaa_mode::hle : mode;
 }
 enum class spu_web_mlaa_stage : u32 { edges, runs, compact, transpose, pairs, threshold, blend, count };
@@ -240,8 +245,16 @@ static void spu_web_note_mlaa_verified(spu_web_mlaa_stage stage)
 	g_spu_web_mlaa_verified[static_cast<u32>(stage)]++;
 }
 
+static std::array<std::atomic<u32>, 7> g_mlaa_service{};
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_spu_mlaa_service_count(u32 index)
+{
+	return index < g_mlaa_service.size() ? g_mlaa_service[index].load(std::memory_order_relaxed) : 0;
+}
+
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_mlaa_mode(u32 mode)
 {
+	for (auto& count : g_mlaa_service)
+		count.store(0, std::memory_order_relaxed);
 	for (auto& count : g_spu_web_mlaa_verified)
 		count = 0;
 	g_spu_web_mlaa_mismatches = 0;
@@ -255,7 +268,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_spu_mlaa_mode(u32 mode)
 		slot.blend_fallbacks.store(0, std::memory_order_relaxed);
 	}
 	g_spu_web_mlaa_pair_fallbacks = 0;
-	g_spu_web_mlaa_mode = mode <= static_cast<u32>(spu_web_mlaa_mode::hle_blend)
+	g_spu_web_mlaa_mode = mode <= static_cast<u32>(spu_web_mlaa_mode::service)
 		? static_cast<spu_web_mlaa_mode>(mode) : spu_web_mlaa_mode::disabled;
 	spu_web_refresh_dispatch_boundaries();
 }
@@ -342,6 +355,120 @@ static bool spu_web_matches_code(const spu_thread& spu, const std::array<u8, 20>
 		return false;
 	verified = candidate;
 	valid = true;
+	return true;
+}
+
+static constexpr u32 mlaa_rows = 0x63c8, mlaa_tiles = 0x9c48;
+static constexpr u32 mlaa_boundaries[] = {0x3404, 0x4b58, mlaa_rows, 0xabe0, 0xaed8,
+	0x34a8, 0x35ec, 0x39e4, 0x3a18, 0x34f8, 0x350c, 0x3568, 0x357c,
+	0x3620, 0x3634, 0x3690, 0x36a4, 0x38e8, 0x38fc};
+
+// The job manager calls a relocated image through r5. Record the image
+// header separately from its LS address and join with the actual return.
+// These signatures are observation points only, never HLE bindings.
+static void spu_web_job_timing(const spu_thread& spu)
+{
+	using namespace utils::frame_timing;
+	static thread_local pipeline::event job{};
+	static thread_local u32 job_stack = 0;
+	const auto word = [&](u32 a) { return +spu._ref<be_t<u32>>(a); };
+	const u32 sp = spu.gpr[1]._u32[3];
+	if (spu.pc == 0x32a0 && word(0x32ac) == 0x35240280 && word(0x3238) == 0x42099803)
+	{
+		const u32 entry = spu.gpr[5]._u32[3];
+		if (entry < 48 || entry >= 0x40000 || (entry & 3)) return;
+		const u32 base = entry - 48;
+		const bool header = word(base + 16) == 48;
+		const u32 image = header ? word(base) ^ std::rotl(word(base + 4), 8) ^
+			std::rotl(word(base + 8), 16) ^ std::rotl(word(base + 12), 24) : word(entry);
+		job_stack = sp;
+		job = {header ? "SPU job" : "SPU entry", spu.id, now_us(), 0, image, word(0x1340), entry};
+		return;
+	}
+	if (spu.pc == 0x32b0 && job.name && job.thread == spu.id && job_stack == sp && word(0x32b0) == 0x420b184a)
+	{
+		job.end = now_us();
+		pipeline::record(job);
+		job.name = nullptr;
+		return;
+	}
+	static thread_local pipeline::event call{};
+	static thread_local u32 ret = 0, stack = 0;
+	if (call.name && call.thread == spu.id && spu.pc == ret && stack == sp)
+	{
+		call.end = now_us();
+		pipeline::record(call);
+		call.name = nullptr;
+	}
+	const auto pc = spu.pc;
+	if (pc != 0x3404 && pc != 0x4b58 && pc != mlaa_rows && pc != 0xabe0 && pc != 0xaed8) return;
+	if (+spu._ref<be_t<u32>>(0x33cc) != 0x21a00a90 || +spu._ref<be_t<u32>>(0x32b0) != 0x40fec004) return;
+	// The MFC fast path may complete a GET entirely inside an AOT region.
+	// Sample the descriptor after the guest tag drain, before the first job.
+	if (pc == 0x3404)
+	{
+		if (sp <= 0x3fe80)
+			pipeline::mark("SPU command", spu.id, spu.gpr[90]._u32[3], word(sp + 0x144), word(sp + 0x140));
+		return;
+	}
+	const auto name = pc == mlaa_rows ? "MLAA rows" : pc == 0x4b58 ? "MLAA transpose" :
+		pc == 0xabe0 ? "MLAA sync 1" : "MLAA sync 2";
+	ret = spu.gpr[0]._u32[3];
+	stack = sp;
+	call = {name, spu.id, now_us(), 0, spu.gpr[90]._u32[3], sp <= 0x3fe80 ? word(sp + 0x160) : 0u, pc};
+}
+
+// The renderer has already issued the full image filter on the GPU. Replace
+// only its private scratch work. The caller still owns the job, both barriers,
+// the participant counter, the completion PUT and the SPURS return path.
+static bool spu_web_mlaa_service(spu_thread& spu)
+{
+	const auto reject = [](u32 reason)
+	{
+		g_mlaa_service[reason].fetch_add(1, std::memory_order_relaxed);
+		return false;
+	};
+	static constexpr std::array<u8, 20> image{0xe7,0x89,0xbf,0x7e,0x06,0xfb,0x27,0x7e,0xd9,0x58,
+		0xf5,0x84,0x48,0x86,0xb8,0xab,0x59,0xde,0x4a,0xfa};
+	const auto reg = [&](u32 i) { return spu.gpr[i]._u32[3]; };
+	const auto word = [&](u32 a) { return +spu._ref<be_t<u32>>(a); };
+	const bool rows = spu.pc == mlaa_rows;
+	if (!spu_web_matches_code<0x32b0, 0xa978, 0xb400, 0xba90>(spu, image)) return reject(2);
+	if (spu.mfc_size || spu.mfc_barrier || spu.mfc_fence || spu.interrupts_enabled) return reject(3);
+	const u32 offset = rows ? 0x140 : 0x380;
+	if ((reg(1) & 15) || reg(1) > 0x40000 - offset - 64) return reject(4);
+	const u32 cmd = reg(1) + offset;
+	const spu_mlaa::service_job job{word(cmd + 12), word(cmd + 16), word(cmd + 20), word(cmd + 24), word(cmd + 28), word(cmd + 32)};
+	if (!job.supported()) return reject(4);
+	if (!rpcs3_web_gpu_mlaa_owns(job.input, job.control >> 16)) return reject(5);
+	if (rows)
+	{
+		if ((reg(0) != 0x39e4 && reg(0) != 0x3a18) || reg(3) != 0xc000 || reg(4) != cmd ||
+			reg(5) != (reg(0) == 0x3a18) || reg(6) != reg(5) || reg(7)) return reject(6);
+		// Preserve the image context set up by the prologue. Scratch pixels
+		// and the volatile registers are dead at both return sites.
+		spu._ref<v128>(0x3dc10) = spu.gpr[3];
+		// rotqby by 15 followed by shlqbyi by 3.
+		std::memcpy(spu._ptr<u8>(0x3dc00), spu._ptr<u8>(cmd + 0x22), 13);
+		std::memset(spu._ptr<u8>(0x3dc0d), 0, 3);
+		spu._ref<be_t<u32>>(0x372f0) = 128;
+		spu.pc = reg(0);
+	}
+	else
+	{
+		if (reg(0) != mlaa_tiles || reg(82) != 0xc000 || reg(87) != job.input || reg(88) != job.output ||
+			(reg(90) && reg(90) != 0x3bd0) || reg(93) != 0x3d880 || word(0x3d880) ||
+			word(0x3d884) != job.lock || word(0x3d888) != 0xffffffff || word(0x3d88c) != 0x3d800 ||
+			word(0x3d890) != 128) return reject(6);
+		// Entered with the guest read lock. Coalesce the tiles into one
+		// image operation, keeping the actual guest switch-to-write,
+		// release and tag drain. Never manufacture a reservation result.
+		spu.gpr[3] = spu.gpr[93];
+		spu.gpr[4] = v128::from32p(1);
+		spu.gpr[0]._u32[3] = 0x9f6c;
+		spu.pc = 0xa4e8;
+	}
+	g_mlaa_service[rows ? 0 : 1].fetch_add(1, std::memory_order_relaxed);
 	return true;
 }
 
@@ -1341,6 +1468,17 @@ static void spu_web_refresh_dispatch_boundaries()
 		mark(spu_web_kernel2::entry);
 
 	const auto selection = g_spu_web_mlaa_mode.load();
+	if (selection == spu_web_mlaa_mode::service)
+	{
+		mark(mlaa_rows);
+		mark(mlaa_tiles);
+	}
+	if (utils::frame_timing::pipeline::first)
+	{
+		for (const auto pc : mlaa_boundaries) mark(pc);
+		mark(0x32a0);
+		mark(0x32b0);
+	}
 	const auto mode = spu_web_mlaa_base_mode(selection);
 	const bool combined_hle = mode == spu_web_mlaa_mode::hle || mode == spu_web_mlaa_mode::hle_without_transpose;
 	if (spu_web_mlaa_use_pairs(selection))
@@ -2960,6 +3098,12 @@ static u64 spu_web_record_descriptor_dma(const spu_thread& spu, u32 ea, u32 lsa,
 static inline void spu_web_trace_dma_watch(const spu_thread* spu, u32 ea, u32 lsa, u32 size, const u8* local_store, bool is_get,
 	bool record_history = true, bool descriptors_recorded = false)
 {
+	if (spu && utils::frame_timing::pipeline::enabled()) [[unlikely]]
+	{
+		const auto* data = reinterpret_cast<const be_t<u32>*>(local_store);
+		if (!is_get && size == 4 && (spu->pc == 0x3b10 || (ea & -128u) == vm::g_web_rsx_wait_raddr.load(std::memory_order_relaxed)))
+			utils::frame_timing::pipeline::mark("SPU signal", spu->id, ea, +data[0], spu->pc);
+	}
 	const auto capture_mode = g_spu_web_capture_mode.load();
 	const u64 watch = spu_web_dma_watch_address();
 	if (capture_mode != spu_web_capture_mode::disabled || watch ||
@@ -5495,6 +5639,13 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 		// Only a block start can be the entry of a compiled program, and a pc is one exactly when the
 		// previous instruction branched to it
 #ifdef RPCS3_WEB_JSPI
+		if (pending_wgsl == umax && at_branch_target)
+		{
+			if (utils::frame_timing::pipeline::enabled() && spu_web_is_dispatch_boundary(spu.pc)) [[unlikely]]
+				spu_web_job_timing(spu);
+			if (mlaa_selection == spu_web_mlaa_mode::service && (spu.pc == mlaa_rows || spu.pc == mlaa_tiles) &&
+				spu_web_mlaa_service(spu)) continue;
+		}
 		if (selector != spu_web_kernel2::mode::off && pending_wgsl == umax && at_branch_target)
 		{
 			if (spu.pc == spu_web_kernel2::entry && spu_web_kernel2::step(spu, selector))
@@ -5681,6 +5832,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						u32 chain_runner = span.runner;
 #ifdef RPCS3_WEB_JSPI
 						const bool mlaa_needs_wgsl_breakout =
+							mlaa_selection == spu_web_mlaa_mode::service || utils::frame_timing::pipeline::first ||
 #ifdef RPCS3_STATIC_SPU_LINK
 							(mlaa_selection == spu_web_mlaa_mode::verify_threshold || mlaa_selection == spu_web_mlaa_mode::verify_blend ||
 								mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact ||
@@ -10197,6 +10349,7 @@ bool spu_thread::process_mfc_cmd()
 
 #ifdef RPCS3_WEB
 						const spu_web_reservation_waiter web_waiter{addr};
+						utils::frame_timing::pipeline::scope reservation("SPU reservation", id, addr, 0, pc, 50);
 #endif
 						if (auto [wait_var, flag_val] = vm::reservation_notifier_begin_wait(addr, rtime); wait_var)
 						{
@@ -11381,6 +11534,7 @@ s64 spu_thread::get_ch_value_impl(u32 ch)
 		}
 
 #ifdef RPCS3_WEB
+		utils::frame_timing::pipeline::scope waiting("SPU event wait", id, raddr, mask1, pc, 50);
 		if (g_spu_web_capture_mode.load() == spu_web_capture_mode::event_wait &&
 			pc == g_spu_web_watch_ls_address.load()) [[unlikely]]
 		{

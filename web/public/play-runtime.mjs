@@ -1,6 +1,6 @@
 import { readGamepad, samePadState } from "./rpcs3-gamepad.mjs";
 import { createFpsMeter, formatHudStatus } from "./rpcs3-fps-meter.mjs";
-import { checkpointInputs, createDisplayPacer, runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
+import { checkpointInputs, createDisplayPacer, createFramePipeline, runtimeOptions, playbackFailure, playbackPlan, playbackSize, preferGpuCompletion, presentationCanvas, requestRuntime, frameCount as guestFrames } from "./rpcs3-runtime-session.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "./rpcs3-atomic-trace.mjs";
 import { existsInOPFS, importFromLibrary, listOPFS } from "./rpcs3-storage.mjs";
 
@@ -60,6 +60,7 @@ let presentationMode, lastSurfaceFrame = 0;
 let lastNotificationRafTs = null;
 let lastNotificationCount = 0;
 const flipTimings = [];
+let pipeline;
 const workerErrors = [];
 let timingDrops = 0;
 let observationDrops = 0;
@@ -297,6 +298,7 @@ function updateStatus(frame) {
     spuAotDispatches: frame.spuAotTable?.dispatches,
     spuAotPrograms: frame.spuAotTable?.programs,
     spuMlaaMode: frame.spuAotTable?.mlaaMode,
+    spuMlaaService: frame.spuAotTable?.mlaaService,
     spursSelector: frame.spuAotTable?.spursSelector,
     spuMlaaVerified: frame.spuAotTable?.mlaaVerified,
     spuMlaaVerifiedByStage: frame.spuAotTable?.mlaaVerifiedByStage,
@@ -435,6 +437,8 @@ async function start() {
   // Keep diagnostic bitmap capture explicit. Transferring the surface to the
   // renderer is what makes every frame eligible for display during timing.
   const plan = playbackPlan(search, suspending);
+  pipeline = plan.frameTiming === "pipeline" ? createFramePipeline(
+    Number(search.get("pipelineStart") ?? 1), Number(search.get("pipelineEnd") ?? 120), undefined, undefined, 160_000) : undefined;
   const preferCompletion = preferGpuCompletion(navigator, plan.transfer);
   // Older worker cores accept the RAF clock but don't understand adaptive
   // pacing. Leave the mode unset for automatic selection by the loaded core.
@@ -462,6 +466,7 @@ async function start() {
       return;
     }
     if (event.data?.frameTimings) {
+      pipeline?.batch(event.data.frameTimings);
       const batch = event.data.frameTimings.frames;
       const available = Math.max(0, benchmarkLimit - flipTimings.length);
       flipTimings.push(...batch.slice(0, available));
@@ -494,6 +499,7 @@ async function start() {
       return;
     }
     if (event.data?.type === "runtime-gpu-done") {
+      pipeline?.completion(event.data);
       if (search.has("surfaceTiming") && Number.isFinite(event.data.origin) && surfaceSamples.length < benchmarkLimit) {
         const { frame, submitMs, doneMs, origin, waitMs } = event.data;
         surfaceSamples.push({ flipId: frame + 1, submit: origin - pageEpochMs + submitMs,
@@ -546,6 +552,9 @@ async function start() {
     recordInputs: true,
     benchmark: plan.profile,
     frameTiming: plan.frameTiming,
+    progressIntervalMs: pipeline ? 100 : undefined,
+    pipelineStart: pipeline?.data.first,
+    pipelineEnd: pipeline?.data.last,
     spuProfileStartFlip: plan.spuProfileStartFlip,
     spuProfileEndFlip: plan.spuProfileEndFlip,
     spuWaitSamples: plan.spuWaitSamples,
@@ -726,6 +735,10 @@ window.__rpcs3Playable = {
   start,
   stop,
   status: () => ({ ...currentStatus, workerErrorCount: workerErrors.length }),
+  pipeline: (offset = 0, count = 0) => pipeline && ({
+    count: pipeline.data.events.length, dropped: pipeline.data.dropped,
+    events: pipeline.data.events.slice(offset, offset + Math.min(512, count)),
+  }),
   benchmark: () => ({ schemaVersion: 5, frames: benchmarkFrames.slice(), flipSamples: flipSamples.slice(), notificationSamples: notificationSamples.slice(), flipTimings: flipTimings.slice(), workerErrors: workerErrors.slice(0, 100), timingDrops: timingDrops + retainedTimingDrops, observationDrops, status: { ...currentStatus } }),
   benchmarkLatest: () => ({ lastFrame: latestFrame, workerErrorCount: workerErrors.length, status: { ...currentStatus } }),
   surfaceSamples: () => surfaceSamples.slice(),

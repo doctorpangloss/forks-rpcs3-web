@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
-import { mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { createFramePipeline, mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { GuestThreadSamples, threadSampleRange } from "./guest-thread-samples.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
@@ -122,7 +122,7 @@ function parseArgs(argv) {
     else if (a === "--frames" && argv[i + 1]) opts.frames = Math.max(1, Number(argv[++i]));
     else if (a === "--presentation-yield" && argv[i + 1]) {
       opts.presentationYield = argv[++i];
-      if (!["timer", "message", "queue"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
+      if (!["timer", "message", "queue", "pipeline"].includes(opts.presentationYield)) throw new Error("Invalid presentation yield");
     }
     else if (a === "--presentation-hash-frame" && argv[i + 1]) opts.presentationHashFrame = Number(argv[++i]);
     else if (a === "--presentation-image" && argv[i + 1]) opts.presentationImage = path.resolve(argv[++i]);
@@ -134,8 +134,8 @@ function parseArgs(argv) {
     else if (a === "--direct-webgpu") opts.directRenderer = true;
     else if (a === "--frame-timing" && argv[i + 1] !== undefined) {
       const mode = argv[++i];
-      if (!["waits", "readback", "detailed"].includes(mode)) {
-        throw new Error("--frame-timing requires waits, readback, or detailed");
+      if (!["waits", "readback", "detailed", "pipeline"].includes(mode)) {
+        throw new Error("--frame-timing requires waits, readback, detailed or pipeline");
       }
       opts.frameTiming = mode;
     }
@@ -161,6 +161,7 @@ function parseArgs(argv) {
     else if (a === "--spu-wgsl") opts.spuWgsl = true;
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
     else if (a === "--spu-mlaa-mode" && argv[i + 1]) opts.spuMlaaMode = argv[++i];
+    else if (a === "--gpu-mlaa") opts.gpuMlaa = 1;
     else if (a === "--spurs-selector" && argv[i + 1]) opts.spursSelector = argv[++i];
     else if (a === "--verify-mlaa-bundle" && argv[i + 1]) opts.mlaaVerifyBundle = path.resolve(argv[++i]);
     else if (a === "--capture-mlaa-framebuffer" && argv[i + 1]) opts.mlaaFramebufferCapture = path.resolve(argv[++i]);
@@ -307,6 +308,9 @@ function parseArgs(argv) {
     throw new Error("SPU GET or PUT capture requires --capture-spu-dma and --watch-spu-dma-ea or --watch-spu-dma-ls without another capture selector");
   }
   if (opts.gameplayWindow && opts.completion !== "frame") throw new Error("--gameplay-window requires frame completion");
+  if (opts.frameTiming === "pipeline" && (!opts.jsonPath || !opts.gameplayWindow || opts.gameplayWindow.start < 2)) {
+    throw new Error("Pipeline capture needs --json and --gameplay-window START:END starting after the opening flip");
+  }
   if (opts.threadSamples && (opts.completion !== "frame" || opts.threadSamples.last > opts.frames)) {
     throw new Error("--thread-samples needs frame completion and a range within --frames");
   }
@@ -562,11 +566,17 @@ async function main() {
   let lastLogAt = 0;
   let presentationHash;
   const frameTiming = { mode: opts.frameTiming, frames: 0, dropped: 0, phasesUs: {} };
+  const recorder = opts.frameTiming === "pipeline" ? createFramePipeline(
+    opts.gameplayWindow.start - 1, opts.gameplayWindow.end + 1, opts.gameplayWindow.start, opts.gameplayWindow.end) : undefined;
+  const flipTimings = [];
   worker.on("message", (msg) => {
     if (!msg) return;
+    if (msg.type === "runtime-gpu-done") recorder?.completion(msg);
     if (msg.frameTimings) {
+      recorder?.batch(msg.frameTimings);
       frameTiming.dropped = msg.frameTimings.dropped;
       for (const frame of msg.frameTimings.frames) {
+        if (recorder && frame.emuFlipId >= recorder.data.first && frame.emuFlipId <= recorder.data.end) flipTimings.push(frame);
         if (opts.gameplayWindow && (frame.emuFlipId < opts.gameplayWindow.start || frame.emuFlipId > opts.gameplayWindow.end)) continue;
         frameTiming.frames++;
         for (const [phase, elapsedUs] of Object.entries(frame.phasesUs ?? {})) {
@@ -675,6 +685,7 @@ async function main() {
       spuWgsl: opts.spuWgsl,
       spuExecutionSlices: opts.spuExecutionSlices,
       spuMlaaMode: bundleOptions.spuMlaaMode,
+      gpuMlaa: opts.gpuMlaa,
       spursSelector: bundleOptions.spursSelector,
       mlaaVerifyBundle: mlaaBundleUrl ? new URL(mlaaBundleUrl, originUrl).href : undefined,
       mlaaCaptureStart: opts.mlaaCaptureStart,
@@ -702,6 +713,8 @@ async function main() {
       directRenderer: opts.directRenderer,
       directSubmitDraws: bundleOptions.directSubmitDraws,
       frameTiming: opts.frameTiming === "detailed" ? true : opts.frameTiming,
+      pipelineStart: recorder?.data.first,
+      pipelineEnd: recorder?.data.last,
       capture: opts.presentationHashFrame ? { hashFrame: opts.presentationHashFrame, image: !!opts.presentationImage } : undefined,
       gpuCanvas: opts.directRenderer ? { width: opts.width, height: opts.height, headless: true } : undefined,
       readColorBuffers: opts.readColorBuffers,
@@ -757,7 +770,7 @@ async function main() {
       // from boot and serializes its report every flip. Desktop uses the
       // explicit frameTiming and spuProfileStartFlip controls above.
       benchmark: false,
-      progressIntervalMs: 1_000,
+      progressIntervalMs: recorder ? 100 : 1_000,
     });
 
     let lastFrameResult = await firstResultPromise;
@@ -1033,6 +1046,7 @@ async function main() {
       spuMlaaBlendFallbacks: lastFrameResult.spuAotTable?.mlaaBlendFallbacks,
       spuMlaaMismatches: lastFrameResult.spuAotTable?.mlaaMismatches,
       spuMlaaDispatches: lastFrameResult.spuAotTable?.mlaaDispatches,
+      spuMlaaService: lastFrameResult.spuAotTable?.mlaaService,
       gpuMlaaDispatches: lastFrameResult.spuAotTable?.gpuMlaaDispatches,
       gpuMlaaSkippedReadbacks: lastFrameResult.spuAotTable?.gpuMlaaSkippedReadbacks,
       gpuMlaaSkippedUploads: lastFrameResult.spuAotTable?.gpuMlaaSkippedUploads,
@@ -1101,6 +1115,16 @@ async function main() {
     const spuCapture = shutdown?.spuDmaCapture;
     writeSpuDmaCapture(spuCapture);
     let captureError;
+    if (recorder) {
+      report.pipeline = recorder.data;
+      report.flipTimings = flipTimings;
+      report.timingDrops = frameTiming.dropped;
+      if (!recorder.data.events.length || recorder.data.dropped || frameTiming.dropped ||
+          flipTimings.length !== recorder.data.end - recorder.data.first + 1 ||
+          flipTimings.some((f, i) => f.emuFlipId !== recorder.data.first + i)) {
+        captureError = "Incomplete desktop pipeline capture";
+      }
+    }
     if (opts.captureSpuEventWait && (spuCapture?.watchedPc !== opts.watchSpuLs || spuCapture?.bytes?.byteLength !== 0x40000)) {
       captureError = "No SPU event wait was captured";
     }
@@ -1154,7 +1178,7 @@ async function main() {
       if (gpuError) report.ok = false;
     }
     const mlaaCapture = shutdown?.mlaaFramebufferCapture;
-    let mlaaError = mlaaVerificationError(opts.spuMlaaMode, lastFrameResult.spuAotTable);
+    let mlaaError = mlaaVerificationError(opts.spuMlaaMode, lastFrameResult.spuAotTable, opts.gpuMlaa);
     const selectorError = spursSelectorError(opts.spursSelector, lastFrameResult.spuAotTable?.spursSelector);
     if (selectorError) {
       report.spursSelectorError = selectorError;
@@ -1183,6 +1207,10 @@ async function main() {
     }
 
     writeReport(report);
+    if (recorder) {
+      delete report.flipTimings;
+      report.pipeline = { ...recorder.data, events: recorder.data.events.length };
+    }
     console.log(JSON.stringify(report, null, 2));
 
     if (gpuError) throw new Error(gpuError);

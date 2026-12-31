@@ -67,9 +67,7 @@
 #include <charconv>
 #include <unordered_map>
 #include <thread>
-#ifndef RPCS3_WEB
 #include "Utilities/FrameTiming.h"
-#endif
 #ifdef RPCS3_WEB
 #include <emscripten/emscripten.h>
 #endif
@@ -2664,7 +2662,10 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	// Timing belongs to the diagnostic import profile only. Keep the normal
 	// HLE boundary free of clock reads, including its frequent GCM queries.
 	const auto hle_start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-	entry.hle_hook(ppu, {entry.opcode}, entry.op, &ppu_ret);
+	{
+		utils::frame_timing::pipeline::scope call("PPU HLE", ppu.id, fnid, target_pc, expected_ret, 100);
+		entry.hle_hook(ppu, {entry.opcode}, entry.op, &ppu_ret);
+	}
 	if (sample)
 	{
 		const auto elapsed = std::chrono::steady_clock::now() - hle_start;
@@ -4457,6 +4458,7 @@ void ppu_thread::cpu_wait(bs_t<cpu_flag> old)
 	}
 #endif
 
+	utils::frame_timing::pipeline::scope waiting("PPU park", id, cia, 0, 0, 50);
 	state.wait(old);
 }
 
@@ -4596,6 +4598,7 @@ void ppu_thread::exec_task()
 {
 #ifdef RPCS3_WEB
 	static thread_local u32 tl_ppu_web_hot_count = 0;
+	utils::frame_timing::pipeline::scope slice("PPU slice", id, cia, 0, 0, 50);
 	if (const u32 hot_count = rpcs3_web_ppu_hot_count(); hot_count != tl_ppu_web_hot_count) [[unlikely]]
 	{
 		rpcs3_web_ppu_hot_sync();

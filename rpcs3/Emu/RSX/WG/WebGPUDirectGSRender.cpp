@@ -449,6 +449,8 @@ namespace
 	std::string mlaa_verify_bundle;
 	std::array<char, 256> mlaa_comparison_json{};
 	std::atomic<bool> g_gpu_mlaa_enabled{false};
+	// Publish the exact guest surface only between the matching blits.
+	std::atomic<u64> g_gpu_mlaa_surface{0};
 	WGPUTexture g_gpu_mlaa_pending_surface = nullptr;
 	u64 g_gpu_mlaa_pending_seq = 0;
 	u32 g_gpu_mlaa_pending_host_base = 0;
@@ -668,8 +670,9 @@ EM_JS(void, rpcs3_web_wait_display_clock, (), {
 // Let the transferred canvas publish by returning to the worker event loop.
 // In queue mode use the actual GPU callback as this boundary. This also keeps
 // outstanding completion promises from accumulating while the RSX is busy.
-EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUTexture target), {
+EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUTexture target, double clockUs), {
 	if (!self.__rpcs3GpuCanvas) return;
+	const entryMs = clockUs ? performance.now() : 0;
 	const capture = self.__rpcs3GpuCapture;
 	if (capture?.hashFrame === frame + 1) {
 		const gpu = WebGPU.getJsObject(device);
@@ -717,17 +720,26 @@ EM_ASYNC_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUT
 	let completion;
 	if (gpuForDone?.queue?.onSubmittedWorkDone) {
 		completion = gpuForDone.queue.onSubmittedWorkDone().then(() => {
-			self.postMessage({ rpcs3GpuDone: { frame, submitMs, doneMs: performance.now(), origin: performance.timeOrigin, waitMs } });
+			const submitUs = clockUs ? clockUs + (submitMs - entryMs) * 1000 : undefined;
+			self.postMessage({ rpcs3GpuDone: { frame, submitMs, submitUs, doneMs: performance.now(), origin: performance.timeOrigin, waitMs } });
 		}, () => {});
 	}
 	self.postMessage({ rpcs3Presented: frame });
+	if (completion && self.__rpcs3PresentationYield === "pipeline") {
+		// Publish through a task boundary. Let the CPU start the next frame
+		// while this one is in flight, with at most two outstanding fences.
+		const previous = self.__rpcs3PreviousCompletion;
+		self.__rpcs3PreviousCompletion = completion;
+		await Promise.all([self.__rpcs3YieldPresentation(), previous]);
+		return;
+	}
 	await (completion && (self.__rpcs3PresentationYield === "queue" || self.__rpcs3DisplayClock) ? completion : self.__rpcs3YieldPresentation());
 });
 #else
 // Without a suspending stack this thread never returns to its event loop, so the canvas would never
 // present. transferToImageBitmap is synchronous and resets the canvas, which releases the frame and
 // starts the next one in place; the page displays it through a bitmaprenderer context.
-EM_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUTexture target), {
+EM_JS(void, rpcs3_web_direct_present, (u32 frame, WGPUDevice device, WGPUTexture target, double clockUs), {
 	const canvas = self.__rpcs3GpuCanvas;
 	if (!canvas) return;
 	const bitmap = canvas.transferToImageBitmap();
@@ -937,6 +949,7 @@ void WebGPUDirectGSRender::on_exit()
 		save_color_surfaces();
 	rpcs3_web_direct_mlaa_release();
 	rpcs3_web_direct_gpu_mlaa_release();
+	g_gpu_mlaa_surface.store(0, std::memory_order_release);
 	g_gpu_mlaa_pending_surface = nullptr;
 	g_gpu_mlaa_pending_seq = 0;
 	release_surface_readback();
@@ -1306,6 +1319,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_mlaa_set_verify_bundle(const char
 
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_gpu_mlaa(u32 enabled)
 {
+	g_gpu_mlaa_surface.store(0, std::memory_order_release);
 	g_gpu_mlaa_enabled.store(enabled != 0, std::memory_order_release);
 	g_gpu_mlaa_pending_surface = nullptr;
 	g_gpu_mlaa_pending_seq = 0;
@@ -1327,6 +1341,11 @@ extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_skipped_readbacks()
 extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_gpu_mlaa_skipped_uploads()
 {
 	return static_cast<u32>(g_gpu_mlaa_skipped_uploads.load(std::memory_order_relaxed));
+}
+
+bool rpcs3_web_gpu_mlaa_owns(u32 base, u32 pitch)
+{
+	return base && g_gpu_mlaa_surface.load(std::memory_order_acquire) == (u64{base} << 32 | pitch);
 }
 
 bool rpcs3_web_gpu_mlaa_active()
@@ -1781,7 +1800,10 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 			{
 				g_gpu_mlaa_skipped_uploads++;
 				if (x + dst.clip_width >= match->width && y + dst.clip_height >= match->height)
+				{
+					g_gpu_mlaa_surface.store(0, std::memory_order_release);
 					g_gpu_mlaa_pending_surface = nullptr;
+				}
 				match->write_seq = ++m_surface_write_seq;
 				vm::note_write(dst_address, dst_size);
 				write_barrier(dst_address, dst_size);
@@ -1858,6 +1880,7 @@ bool WebGPUDirectGSRender::scaled_image_from_memory(const rsx::blit_src_info& sr
 				match->write_seq = g_gpu_mlaa_pending_seq;
 				g_gpu_mlaa_pending_host_base = dst_address;
 				g_gpu_mlaa_pending_host_end = dst_address + dst.pitch * match->height;
+				g_gpu_mlaa_surface.store(u64{dst_address} << 32 | dst.pitch, std::memory_order_release);
 				return true;
 			}
 		}
@@ -4670,7 +4693,8 @@ void WebGPUDirectGSRender::flip(const rsx::display_flip_info_t& info)
 			submit();
 			{
 				utils::frame_timing::phase_scope timing(utils::frame_timing::phase::present);
-				rpcs3_web_direct_present(static_cast<u32>(m_presented), m_device, target);
+				rpcs3_web_direct_present(static_cast<u32>(m_presented), m_device, target,
+					utils::frame_timing::pipeline::enabled() ? utils::frame_timing::now_us() : 0.);
 			}
 			if (surface_texture.texture)
 			{

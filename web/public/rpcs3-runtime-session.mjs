@@ -38,9 +38,40 @@ export const spuMlaaModes = new Map([
   ["hle-threshold", 13],
   ["verify-blend", 14],
   ["hle-blend", 15],
+  ["service", 16],
 ]);
 
+// Keep diagnostic windows bounded on a live device. The worker owns native
+// timestamps. Only the callback duration is measured in the GPU realm.
+export function createFramePipeline(first, last, start, end, limit = 500_000) {
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last) || first < 1 || last < first || last > 0xffffffff) {
+    throw new Error("Invalid pipeline window");
+  }
+  const data = { events: [], dropped: 0, first, last, start, end };
+  let overflow = 0, nativeDrops = 0;
+  const add = event => {
+    if (data.events.length < limit) data.events.push(event);
+    else data.dropped = nativeDrops + ++overflow;
+  };
+  return {
+    data,
+    batch(batch) {
+      if (!batch.pipeline) return;
+      nativeDrops = batch.pipelineDrops ?? 0;
+      for (const event of batch.pipeline) add(event);
+      data.dropped = overflow + nativeDrops;
+      delete batch.pipeline;
+    },
+    completion({ frame, submitUs, submitMs, doneMs }) {
+      if (submitUs > 0) add(["WebGPU queue", 0, submitUs, submitUs + (doneMs - submitMs) * 1000, frame + 1, 0, 0]);
+    },
+  };
+}
+
 export function mlaaVerificationError(requested, stats, gpuMlaaMode = 0) {
+  if (requested === "service" && (!gpuMlaaMode || !stats?.mlaaService?.rows || !stats?.mlaaService?.tiles)) {
+    return "MLAA service requires GPU ownership and observed row and tile dispatches";
+  }
   const skippedReadbacks = stats?.gpuMlaaSkippedReadbacks ?? 0;
   const skippedUploads = stats?.gpuMlaaSkippedUploads ?? 0;
   if (gpuMlaaMode) {
@@ -284,7 +315,7 @@ export function playbackPlan(search, suspending) {
     capture: capture ? { frame: 0, every } : undefined,
     profile,
     ...window,
-    frameTiming: ["waits", "readback"].includes(timing) ? timing : timing === "1",
+    frameTiming: ["waits", "readback", "pipeline"].includes(timing) ? timing : timing === "1",
   };
 }
 

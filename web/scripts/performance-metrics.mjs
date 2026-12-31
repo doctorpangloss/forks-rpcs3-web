@@ -61,7 +61,11 @@ export function mlaaWindow(first, last) {
     const before = first?.spuAotTable?.[key], after = last?.spuAotTable?.[key];
     return Number.isSafeInteger(before) && Number.isSafeInteger(after) && after >= before ? after - before : null;
   };
+  const service = last?.spuAotTable?.mlaaService;
+  const initial = first?.spuAotTable?.mlaaService;
   return {
+    ...(service && initial && { spuMlaaService: Object.fromEntries(Object.entries(service).map(([key, count]) =>
+      [key, Number.isSafeInteger(initial[key]) && count >= initial[key] ? count - initial[key] : null])) }),
     spuMlaaDispatches: delta("mlaaDispatches"), gpuMlaaDispatches: delta("gpuMlaaDispatches"),
     spuMlaaPairDispatches: delta("mlaaPairDispatches"), spuMlaaPairFallbacks: delta("mlaaPairFallbacks"),
     spuMlaaThresholdDispatches: delta("mlaaThresholdDispatches"), spuMlaaThresholdFallbacks: delta("mlaaThresholdFallbacks"),
