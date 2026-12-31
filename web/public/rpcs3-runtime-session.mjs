@@ -288,6 +288,31 @@ export function createIntroStart(profile, scheduled = false, confirmSetup = fals
   };
 }
 
+// Hold back the scripted Start until the same movie transition used by live
+// playback. Keep the original timing on ready profiles and move all later
+// inputs together when loading ran long. Ordinary input replays stay exact.
+export function createLbp2IntroReplay(entries) {
+  const starts = entries.filter(entry => entry.digital1 & 8);
+  if (starts.length !== 1 || !Number.isSafeInteger(starts[0].frame)) {
+    throw new Error("Expected a single scheduled Start for LBP2 intro playback");
+  }
+  const at = entries.indexOf(starts[0]);
+  const initial = entries.slice(0, at);
+  const gate = createIntroStart("lbp2");
+  const remaining = start => entries.slice(at).map(entry => ({
+    ...entry, frame: entry.frame + (start - starts[0].frame),
+  }));
+  return {
+    initial, remaining,
+    update(flip, draws) {
+      if (!gate.update(flip, draws)) return;
+      // Queue the press on the RSX thread before its target flip.
+      const frame = Math.max(starts[0].frame, flip + 4);
+      return remaining(frame);
+    },
+  };
+}
+
 // A standalone canvas publishes only the explicitly copied ImageBitmaps.
 // Benchmarking must keep JSPI on the same transferred surface as normal play.
 export function playbackPlan(search, suspending) {

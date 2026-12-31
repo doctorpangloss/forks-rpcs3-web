@@ -20,10 +20,11 @@ function runLeaf(directory) {
   const memory = new WebAssembly.Memory({ address: "i64", initial: 256n, maximum: 32768n, shared: true });
   const table = new WebAssembly.Table({ address: "i64", initial: 4096n, element: "anyfunc" });
   const checks = [];
-  let reads = 0, interrupt;
+  let reads = 0, interrupt, syscall;
   const { exports } = new WebAssembly.Instance(wasm, { env: {
     memory, __indirect_function_table: table, __memory_base: 65536n, __table_base: 1n,
     __check: (_thread, pc) => checks.push(Number(pc)),
+    __syscall: (...args) => syscall(...args),
     rpcs3_web_vm_read32_raw: address => {
       assert.equal(address, 0);
       ++reads;
@@ -36,12 +37,14 @@ function runLeaf(directory) {
   exports.__wasm_apply_data_relocs?.();
   exports.__wasm_call_ctors?.();
   const data = new DataView(memory.buffer);
-  let proc;
+  let proc, syscallProc;
   for (const name of Object.keys(exports).filter(name => name.startsWith("__ppu_blocks_"))) {
     const base = 65536 + Number(exports[name].value);
     for (let i = 0; i < data.getUint32(base, true); ++i) {
       if (data.getUint32(base + 4 + i * 4, true) === 0x10010)
         proc = table.get(BigInt(exports[name.replace("__ppu_blocks_", "__ppu_block_index_")](i)));
+      if (data.getUint32(base + 4 + i * 4, true) === 0x10020)
+        syscallProc = table.get(BigInt(exports[name.replace("__ppu_blocks_", "__ppu_block_index_")](i)));
     }
   }
   assert.equal(typeof proc, "function");
@@ -75,6 +78,25 @@ function runLeaf(directory) {
   assert.equal(context[gpr + 3], 1n);
   assert.equal(reads, 2);
   assert.deepEqual([...context], output);
+  // An ordinary syscall must use the newly committed result without
+  // going through the empty host table. A stop or redirect must unwind.
+  for (const mode of ["normal", "suspend", "redirect"]) {
+    context.fill(0n);
+    let calls = 0;
+    syscall = (pointer, code) => {
+      ++calls;
+      assert.equal(pointer, BigInt(thread));
+      assert.equal(code, 141n);
+      assert.equal(data.getUint32(cia, true), 0x10024);
+      context[gpr + 3] = 40n;
+      data.setUint32(cia, mode === "redirect" ? 0x50000 : 0x10028, true);
+      if (mode === "suspend") interrupt();
+    };
+    syscallProc(...args);
+    assert.equal(calls, 1);
+    assert.equal(context[gpr + 3], mode === "normal" ? 42n : 40n);
+    assert.equal(data.getUint32(cia, true), mode === "redirect" ? 0x50000 : mode === "suspend" ? 0x10028 : 0);
+  }
 }
 
 test("link fixed PPU branches across LLVM shards without losing resumable blocks", {
@@ -92,7 +114,12 @@ test("link fixed PPU branches across LLVM shards without losing resumable blocks
     // Exceed sixteen 64-block object files. Each function's bl must
     // return through LR to its own interior continuation.
     const n = 600;
-    const functions = Array.from({ length: n }, (_, i) => `
+    const functions = Array.from({ length: n }, (_, i) => i === 1 ? `
+    proc1:
+      li 11,141
+      sc
+      addi 3,3,2
+      blr` : `
     proc${i}:
       mflr 30
       bl leaf

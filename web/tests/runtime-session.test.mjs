@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createDisplayPacer, createIntroStart, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { createDisplayPacer, createIntroStart, createLbp2IntroReplay, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
 
 it("accepts framebuffer bypass only for the requested approximate MLAA mode", () => {
   const stats = { gpuMlaaSkippedReadbacks: 4, gpuMlaaSkippedUploads: 4, gpuMlaaDispatches: 2 };
@@ -213,6 +213,25 @@ it("uses the LBP2 defaults for its strict JSPI bundle and honors overrides", asy
   expect(await runtimeOptions(target, { spuMlaaMode: "off", directSubmitDraws: 0, clockScale: 50 }))
     .toMatchObject({ spuMlaaMode: "off", directSubmitDraws: 0, clockScale: 50 });
   expect((await runtimeOptions(target, { suspending: false })).spuMlaaMode).toBeUndefined();
+});
+
+it.each([[1200, 1320], [2190, 2284]])("queues one Start and keeps gameplay offsets after %d loading flips", (loading, start) => {
+  const entries = [{frame:20,digital2:64}, {frame:1320,digital1:8}, {frame:1360},
+    {frame:1500,digital2:64}, {frame:1770,leftX:255}];
+  const replay = createLbp2IntroReplay(entries);
+  expect(replay.initial).toEqual(entries.slice(0, 1));
+  const queued = [];
+  let draws = 0;
+  for (let flip = 3; flip <= loading + 300; flip += 3) {
+    const next = replay.update(flip, draws += flip <= loading ? 51 : 3);
+    if (next) queued.push(...next);
+  }
+  expect(queued.map(entry => entry.frame)).toEqual([start, start + 40, start + 180, start + 450]);
+  expect(queued.filter(entry => entry.digital1 & 8)).toHaveLength(1);
+  expect(queued[3].leftX).toBe(255);
+  expect(entries[1].frame).toBe(1320);
+  expect(() => createLbp2IntroReplay([])).toThrow(/single scheduled Start/);
+  expect(() => createLbp2IntroReplay([...entries, entries[1]])).toThrow(/single scheduled Start/);
 });
 
 it.each([900, 3900])("sends Start once at the movie after %d loading flips", loading => {

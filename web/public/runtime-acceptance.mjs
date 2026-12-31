@@ -97,6 +97,21 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
     let presentedHash = 0;
     const frameImages = [];
     const captureEvery = Number.isInteger(options.captureEvery) && options.captureEvery > 0 ? options.captureEvery : 0;
+    let sequenceWrite = Promise.resolve();
+    let sequenceError;
+    // The RSX owns frame numbering. A runtime-frame message can cover several
+    // presentations and may arrive after the next image has already been drawn.
+    function saveCapture(frame) {
+      if (!directScratch || !captureEvery || frame % captureEvery) return;
+      if (!options.captureSequenceFrom) {
+        frameImages.push({ frame, presented: frame, png: directScratch.toDataURL("image/png") });
+        return;
+      }
+      if (frame < options.captureSequenceFrom || frame > requestedFrames || sequenceError) return;
+      const jpeg = directScratch.toDataURL("image/jpeg", 0.86);
+      sequenceWrite = sequenceWrite.then(() => window.__rpcs3SavePresentation(frame, jpeg))
+        .catch(error => { sequenceError ??= error; });
+    }
     if (directScratch) { directScratch.width = canvas.width; directScratch.height = canvas.height; }
     const worker = reuse ? persistentWorker : new Worker("./runtime-smoke-worker.mjs", { type: "module" });
     persistentWorker = undefined;
@@ -169,9 +184,10 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
     let frameRequestedAt = performance.now();
     worker.addEventListener("message", worker.__rpcs3Handler = async (event) => {
       if (event.data?.type === "runtime-gpu-done") {
-        const { frame, origin, doneMs } = event.data;
+        const { frame, origin, submitMs, doneMs } = event.data;
         if (Number.isFinite(origin) && Number.isFinite(doneMs))
-          gpuCompletions.push({ frame, hostTimeMs: origin + doneMs });
+          gpuCompletions.push({ frame, hostTimeMs: origin + doneMs,
+            fenceStartMs: Number.isFinite(submitMs) ? origin + submitMs : undefined });
         recorder?.completion(event.data);
         return;
       }
@@ -208,6 +224,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       }
       if (event.data?.type === "runtime-capture") {
         directScratch?.getContext("2d", { willReadFrequently: false }).drawImage(event.data.bitmap, 0, 0);
+        saveCapture(event.data.frame + 1);
         if (directView) directView.transferFromImageBitmap(event.data.bitmap);
         else event.data.bitmap.close();
         if (event.data.frame + 1 >= requestedFrames || untilDraw) captureReady?.();
@@ -218,6 +235,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         presentedFrames += 1;
         if (directScratch && (presentedFrames >= requestedFrames || options.readback === true || (captureEvery && presentedFrames % captureEvery === 0) || untilDraw)) {
           directScratch.getContext("2d", { willReadFrequently: false }).drawImage(bitmap, 0, 0);
+          saveCapture(event.data.frame + 1);
           if (presentedFrames >= requestedFrames || untilDraw) captureReady?.();
         }
         directView?.transferFromImageBitmap(bitmap);
@@ -334,15 +352,16 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
             gpu = { direct: true, presented: presentedFrames, frameHash: presentedHash, device: event.data.directGpu, stats: event.data.directStats, width: canvas.width, height: canvas.height };
             const finalFrameExpected = dispatchCompletion || frameCount(event.data) >= requestedFrames || Boolean(renderError)
               || (untilDraw && (event.data.drawPacketCount ?? 0) > 0 && packetBuffers.length > 0);
-            if (directScratch && captureEvery && presentedFrames > 0 && (frames.length + 1) % captureEvery === 0) {
-              frameImages.push({ frame: frames.length + 1, presented: presentedFrames, png: directScratch.toDataURL("image/png") });
-            }
-            if (frameImages.length && finalFrameExpected) gpu.frameImages = frameImages;
             if (directScratch && presentedFrames > 0 && (finalFrameExpected || options.readback === true)) {
               if (finalFrameExpected) {
                 let captureTimer;
                 try { await Promise.race([finalCapture, new Promise((_, reject) => { captureTimer = setTimeout(() => reject(new Error("final presentation capture timed out")), 5000); })]); }
                 finally { clearTimeout(captureTimer); }
+                if (options.captureSequenceFrom) {
+                  await sequenceWrite;
+                  if (sequenceError) throw sequenceError;
+                }
+                if (frameImages.length) gpu.frameImages = frameImages;
               }
               const pixels = directScratch.getContext("2d", { willReadFrequently: false }).getImageData(0, 0, directScratch.width, directScratch.height).data;
               let hash = 0x811c9dc5;
@@ -589,6 +608,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       directSubmitDraws: options.directSubmitDraws,
       readColorBuffers: options.readColorBuffers,
       tracePadDelivery: options.tracePadDelivery,
+      lbp2IntroReplay: options.lbp2IntroReplay,
       captureSpuFault: options.captureSpuFault,
       captureDescriptorHistory: options.captureDescriptorHistory,
       packetTimeoutMs: options.packetTimeoutMs ?? Math.max(1_000, timeoutMs - 5_000),

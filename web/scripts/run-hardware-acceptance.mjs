@@ -23,6 +23,7 @@ import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runti
 //   RPCS3_PACKET_FIXTURE=/path/frame.wgpf.gz   RPCS3_CAPTURE_RGBA=1   RPCS3_CAPTURE_SHADERS=1
 //   RPCS3_PRESENTATION_HASH_FRAME=N   Hash raw BGRA output at presented frame N
 //   RPCS3_PRESENTATION_IMAGE=path     Save just that frame as a PPM for a visual comparison
+//   RPCS3_CAPTURE_SEQUENCE_FROM=N     Stream every RPCS3_CAPTURE_EVERY-th WebGPU presentation from N to <report>.frames/
 //   RPCS3_CPU_PROFILE=/path/run.cpuprofile   RPCS3_CPU_INTERVAL_US=10000   RPCS3_TRACE=/path/trace.json
 //   RPCS3_CPU_PROFILE_START_FLIP=4800   Begin CPU sampling after the first progress report at or beyond this flip
 //   RPCS3_FRAME_TIMING=1|waits   Collect per-flip RSX timings without per-draw timestamps
@@ -95,6 +96,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { encodePresentationPpm } from "./presentation-ppm.mjs";
+import { presentationSequence } from "./presentation-sequence.mjs";
 import { gzipSync } from "node:zlib";
 import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
@@ -270,6 +272,7 @@ const runOptions = {
   saveState: env.RPCS3_SAVE_STATE === "1",
   bindGroupCache: env.RPCS3_DIRECT_BIND_CACHE === undefined ? undefined : env.RPCS3_DIRECT_BIND_CACHE === "1",
   captureEvery: env.RPCS3_CAPTURE_EVERY ? Number(env.RPCS3_CAPTURE_EVERY) : undefined,
+  captureSequenceFrom: env.RPCS3_CAPTURE_SEQUENCE_FROM ? Number(env.RPCS3_CAPTURE_SEQUENCE_FROM) : undefined,
   width,
   height,
   readback,
@@ -391,6 +394,7 @@ const runOptions = {
   debugAddresses: env.RPCS3_DEBUG_ADDRESSES ? env.RPCS3_DEBUG_ADDRESSES.split(",").map((value) => Number(value)) : [],
   readColorBuffers: env.RPCS3_READ_COLOR_BUFFERS === "1",
   tracePadDelivery: env.RPCS3_TRACE_PAD_DELIVERY === "1",
+  lbp2IntroReplay: env.RPCS3_LBP2_INTRO_REPLAY === "1",
   // A busy SPURS worker can fill its 1024-entry queue in under a second.
   progressIntervalMs: env.RPCS3_FRAME_TIMING === "pipeline" ? 100 : 1_000,
 };
@@ -644,6 +648,17 @@ try {
     await page.exposeFunction("__rpcs3BeforeShutdown", finishCpuProfile);
   }
 
+  let sequence;
+  if (runOptions.captureSequenceFrom !== undefined) {
+    if (!outputPath || !runOptions.directRenderer || !runOptions.render || untilDraw) {
+      throw new Error("Presentation sequences need a report path and fixed-length direct WebGPU run");
+    }
+    sequence = await presentationSequence({
+      directory: outputPath.replace(/\.json$/, "") + ".frames",
+      from: runOptions.captureSequenceFrom, every: runOptions.captureEvery, frames,
+    });
+    await page.exposeFunction("__rpcs3SavePresentation", sequence.receive);
+  }
   const startedAt = Date.now();
   const runStarted = performance.now();
   const resetInstallData = env.RPCS3_RESET_OPFS_INSTALL_DATA === "1" && !restoreSavestate;
@@ -766,6 +781,10 @@ try {
   mlaaVerification = result.shutdown?.mlaaVerification ?? mlaaVerification;
   if (result.shutdown) delete result.shutdown.mlaaFramebufferCapture;
   const captureErrors = [];
+  if (sequence) {
+    try { result.presentationSequence = sequence.finish(); }
+    catch (error) { captureErrors.push(error.message); }
+  }
   if (env.RPCS3_PRESENTATION_IMAGE) {
     const pixels = Buffer.from(result.presentationPixels ?? "", "base64");
     delete result.presentationPixels;

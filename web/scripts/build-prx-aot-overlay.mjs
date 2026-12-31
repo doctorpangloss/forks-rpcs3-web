@@ -28,8 +28,10 @@ const outputIndex = join(output, "prx.json");
 if (existsSync(outputIndex)) throw new Error("Choose an output directory without an existing PRX index");
 const base = JSON.parse(readFileSync(baseIndex, "utf8"));
 const policy = base.codegen;
-// Flat-only indexes predate the explicit memory layout field.
-const policyKey = (value) => JSON.stringify(Object.entries({ pagedMemory: false, ...value }).sort());
+// Earlier manifests omitted these opt-in code generation settings.
+const policyKey = (value) => JSON.stringify(Object.entries({
+  pagedMemory: false, simdPpuSpills: false, groupPpuReads: false, ...value,
+}).sort());
 if (base.version !== 1 || !base.modules || Array.isArray(base.modules) || policy?.returnDispatch !== true ||
     typeof policy.inlineReads !== "boolean" || typeof policy.inlineWrites !== "boolean" || typeof policy.wasmRegions !== "boolean") {
   throw new Error("Base index must contain a relocatable return-dispatch PPU bundle");
@@ -51,15 +53,18 @@ try {
   symlinkSync(source, join(input, basename(source)));
   execFileSync(compiler, ["firmware", input, "-o", bundle, "--return-dispatch", "--link-hle-exports",
     ...(policy.pagedMemory ? ["--paged-memory"] : []),
+    ...(policy.simdPpuSpills ? ["--simd-ppu-spills"] : []),
+    ...(policy.groupPpuReads ? ["--group-ppu-reads"] : []),
     ...(policy.inlineReads ? [] : ["--no-inline-reads"]),
     ...(policy.inlineWrites ? ["--inline-writes"] : []),
     ...(policy.wasmRegions ? [] : ["--no-regions"]),
-    "-j", "2"], { stdio: "inherit" });
+    "-j", "2"], { stdio: "inherit",
+    env: policy.pagedMemory ? { ...process.env, RPCS3_WASM64: "1" } : process.env });
   const rebuilt = JSON.parse(readFileSync(join(bundle, "index.json"), "utf8"));
   const [[, candidate] = []] = Object.entries(rebuilt.modules ?? {});
   if (Object.keys(rebuilt.modules ?? {}).length !== 1 || !/^[a-f0-9]{40}$/.test(candidate?.sha1 ?? "") ||
       !candidate.parts?.length || policyKey(policy) !== policyKey(rebuilt.codegen)) {
-    throw new Error("Rebuilt firmware does not match the base PPU codegen policy");
+    throw new Error(`Rebuilt firmware does not match the base PPU codegen policy. Expected ${policyKey(policy)}, got ${policyKey(rebuilt.codegen)}`);
   }
   const matches = Object.entries(base.modules).filter(([key, entry]) => (entry.sha1 ?? key) === candidate.sha1);
   if (matches.length !== 1) throw new Error("Expected exactly one base PRX with the same firmware SHA-1");

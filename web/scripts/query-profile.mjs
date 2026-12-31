@@ -27,6 +27,7 @@
 //   node web/scripts/query-profile.mjs report.json --debug-words --gameplay-start-flip 4601 --top 3
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
 //   node web/scripts/query-profile.mjs gameplay-summary.json --pad-reference native-flips.json --gameplay-start-flip 3851 --gameplay-end-flip 4450
+//   node web/scripts/query-profile.mjs gameplay-summary.json --ppu-exits --top 5
 //   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --descriptor-field-offset 0x98 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 3851 --gameplay-end-flip 9850 --window-flips 600
@@ -116,6 +117,7 @@ function parseArgs(argv) {
       }
       opts.descriptorTimeline = true;
     }
+    else if (a === "--ppu-exits") opts.ppuExits = true;
     else if (a === "--pad-reference") {
       opts.padReference = argv[++i];
       if (!opts.padReference || opts.padReference.startsWith("--")) throw new Error("--pad-reference requires a replay report");
@@ -269,6 +271,40 @@ function summarizeDescriptorTimeline(data, result, opts) {
   }
   const matches = timeline.map(format).filter(event => !filter || filter.test(JSON.stringify(event)));
   return { records: timeline.length, matches: matches.length, events: matches.slice(-Math.max(1, opts.top)) };
+}
+
+// Bridge reentries can keep executing compiled code without returning to
+// the dispatcher. Report those independently of actual exits.
+function summarizePpuExits(report, top) {
+  const profile = report.spuDispatchProfile ?? report.result?.spuDispatchProfile ?? report;
+  const imports = profile.importProfile;
+  if (!Array.isArray(imports?.chainExits)) {
+    throw new Error("No PPU exit counters. Use a current JSPI core and set RPCS3_SPU_PROFILE_START_FLIP");
+  }
+  const kinds = ["state", "hook", "local", "external", "missing", "bridge"];
+  const hex = n => "0x" + n.toString(16).padStart(8, "0");
+  const totals = rows => {
+    const counts = Object.fromEntries(kinds.map(k => [k, rows.reduce((sum, row) => sum + row[k], 0)]));
+    const { bridge, ...exits } = counts;
+    return { returns: Object.values(exits).reduce((a, b) => a + b, 0), ...counts };
+  };
+  const rows = imports.chainExits;
+  const threads = new Map();
+  for (const row of rows) {
+    if (!threads.has(row.thread)) threads.set(row.thread, []);
+    threads.get(row.thread).push(row);
+  }
+  return {
+    startFlip: profile.startFlip, endFlip: profile.endFlip, dropped: imports.droppedExits,
+    ...totals(rows),
+    threads: Array.from(threads, ([thread, entries]) => ({ thread: hex(thread), ...totals(entries) }))
+      .sort((a, b) => b.returns - a.returns).slice(0, top),
+    targets: Object.fromEntries(kinds.map(kind => [kind, rows.filter(row => row[kind])
+      .sort((a, b) => b[kind] - a[kind]).slice(0, top).map(row => ({
+        thread: hex(row.thread), pc: hex(row.pc), count: row[kind],
+        ...(kind === "state" ? { combinedFlags: hex(row.flags) } : {}),
+      }))])),
+  };
 }
 
 // A scheduled pad change and the guest's first cellPadGetData report are
@@ -721,7 +757,9 @@ function summarizeReportJson(data, opts) {
     } } : {}),
     ...(result.spuDispatchProfile ? { spuDispatchProfile: result.spuDispatchProfile } : {}),
     gameplayStretchFrames: desktopWindow?.flips ?? data.gameplay?.stretchFrames ?? gameplaySummary?.stretchFrames ?? stretch.length,
-    ...(desktopWindow ? { gameplayWindow: desktopWindow, fpsSource: "gameplayWindow (desktop counter endpoints)" } : {}),
+    ...(desktopWindow ? { gameplayWindow: desktopWindow, fpsSource: "gameplayWindow (desktop counter endpoints)",
+      introStartFlip: data.introStartFlip, earlyDelivery: data.earlyDelivery,
+      strictAotVerified: data.strictAotVerified, replayInputVerified: data.replayInputVerified } : {}),
     gameplayFlips,
     gameplayDraws,
     gameplayRingUploadBytes,
@@ -1632,6 +1670,8 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   const lastFlip = Number.isFinite(opts.gameplayEndFlip) ? opts.gameplayEndFlip : flipTimings.at(-1)?.emuFlipId;
   const timings = flipTimings.filter(t => t.emuFlipId >= firstFlip && t.emuFlipId <= lastFlip);
   console.log(JSON.stringify(summarizeRsxTimings({ firstFlip, lastFlip, timings, drops: timingDrops }, opts.top), null, 2));
+} else if (opts.ppuExits) {
+  console.log(JSON.stringify(summarizePpuExits(raw, opts.top), null, 2));
 } else if (opts.padReference) {
   const reference = JSON.parse(fs.readFileSync(opts.padReference, "utf8"));
   console.log(JSON.stringify(comparePadDelivery(raw, reference, opts), null, 2));

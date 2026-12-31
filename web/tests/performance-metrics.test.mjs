@@ -53,6 +53,18 @@ it("associates first pipeline use only with adjacent flips and monotonic counter
   });
 });
 
+it("partitions queue gaps at the fence without double counting overlapping submissions", () => {
+  const frames = [{ emuFlipId: 1, hostTimeMs: 0 }, { emuFlipId: 2, hostTimeMs: 600 }];
+  const done = [[4, 50], [5, 200, 180], [6, 300, 185], [7, 400, 405], [9, 550, 500]]
+    .map(([frame, hostTimeMs, fenceStartMs]) => ({ frame, hostTimeMs, fenceStartMs }));
+  expect(replayTiming(frames[0], frames[1], frames, [], [], done).gpuCompletionGapsMs).toMatchObject({
+    samples: 3, fenceSamples: 2, nonconsecutive: 1, longestGaps: [
+      { frame: 5, gapMs: 150, beforeFenceMs: 130, pendingMs: 20 },
+      { frame: 6, gapMs: 100, beforeFenceMs: 0, pendingMs: 100 },
+    ],
+  });
+});
+
 it("distinguishes a late observer from stalled GPU work without filling missing guest intervals", () => {
   const frames = [{ emuFlipId: 22, hostTimeMs: 100 }, { emuFlipId: 26, hostTimeMs: 350,
     captureMs: 248, hostTimings: { waitForPacketsMs: 249 },

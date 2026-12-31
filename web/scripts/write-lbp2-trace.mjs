@@ -35,6 +35,39 @@ export function lbp2Inputs({ startAt = 3300, activeUntil = 0, activeFrom = start
   return entries.sort((a, b) => a.frame - b.frame);
 }
 
+// Reproduce lbp2-early-3d.json. On longer runs turn back after each ten
+// sweeps to exercise the starting area in both directions instead of
+// continuously marching through the scripted credits.
+export function earlyLbp2Inputs(activeUntil) {
+  const activeFrom = 1770;
+  const entries = lbp2Inputs({ startAt: 1320, resumeAt: 1500, activeFrom, activeUntil });
+  for (const entry of entries) {
+    if (entry.frame < activeFrom || entry.leftX === 128) continue;
+    if (Math.floor((entry.frame - activeFrom) / 1200) % 2) entry.leftX = 255 - entry.leftX;
+  }
+  return entries;
+}
+
+// A scheduled change can be overwritten before the game ever polls cellPad.
+// Ignore the boot prompts before Start. The game may still be opening its port.
+export function earlyLbp2Delivery(entries, delivery, finalFlip) {
+  const start = entries.findIndex(entry => entry.digital1 & 8);
+  const expected = start < 0 ? [] : entries.slice(start).filter(entry => entry.frame < finalFlip);
+  const reports = new Map((delivery ?? []).map(row => [row.requested.frame, row.firstReport]));
+  const fields = ["digital1", "digital2", "leftX", "leftY", "rightX", "rightY"];
+  const missed = expected.filter((entry, i) => {
+    const pad = reports.get(entry.frame);
+    return !Number.isSafeInteger(pad?.frame) || pad.frame < entry.frame ||
+      pad.frame >= (expected[i + 1]?.frame ?? finalFlip) ||
+      fields.some(field => pad[field] !== entry[field]);
+  });
+  return {
+    expected: expected.length, matched: expected.length - missed.length,
+    missedFrames: missed.slice(0, 10).map(entry => entry.frame),
+    verified: !missed.length && expected.some(entry => entry.leftX !== 128 && (entry.digital2 & 0x40)),
+  };
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [out, until, from, resume, start] = process.argv.slice(2);
   if (!out || !until) throw new Error("Usage: node web/scripts/write-lbp2-trace.mjs output.json activeUntil [activeFrom [resumeAt [startAt]]]");

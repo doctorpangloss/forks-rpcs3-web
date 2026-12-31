@@ -14,7 +14,8 @@ import zlib from "node:zlib";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
-import { createFramePipeline, mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { createFramePipeline, createLbp2IntroReplay, mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { earlyLbp2Inputs, earlyLbp2Delivery } from "./write-lbp2-trace.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { GuestThreadSamples, threadSampleRange } from "./guest-thread-samples.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
@@ -149,6 +150,7 @@ function parseArgs(argv) {
     else if (a === "--read-color-buffers") opts.readColorBuffers = true;
     else if (a === "--save-state") opts.saveState = true;
     else if (a === "--skip-movie") opts.skipMovie = true;
+    else if (a === "--early-3d") opts.early3d = true;
     else if (a === "--png" && argv[i + 1]) opts.pngPath = path.resolve(argv[++i]);
     else if (a === "--json" && argv[i + 1]) opts.jsonPath = path.resolve(argv[++i]);
     else if (a === "--opfs" && argv[i + 1]) opts.opfsDir = path.resolve(argv[++i]);
@@ -497,7 +499,11 @@ async function main() {
   }
 
   let inputTrace = [];
-  if (opts.inputTracePath) {
+  if (opts.early3d) {
+    if (opts.inputTracePath || opts.gameplayTrace || opts.skipMovie)
+      throw new Error("--early-3d supplies its own LBP2 controller schedule");
+    inputTrace = earlyLbp2Inputs(opts.frames);
+  } else if (opts.inputTracePath) {
     const rawTrace = JSON.parse(fs.readFileSync(opts.inputTracePath, "utf8"));
     inputTrace = Array.isArray(rawTrace) ? rawTrace : (rawTrace.entries ?? []);
   } else if (opts.gameplayTrace) {
@@ -742,8 +748,9 @@ async function main() {
       accurateSpuDma: bundleOptions.accurateSpuDma,
       introProfile: opts.skipMovie ? bundleOptions.introProfile : undefined,
       confirmSetup: opts.skipMovie,
+      lbp2IntroReplay: opts.early3d,
       inputTrace,
-      tracePadDelivery: process.env.RPCS3_TRACE_PAD_DELIVERY === "1",
+      tracePadDelivery: opts.early3d || process.env.RPCS3_TRACE_PAD_DELIVERY === "1",
       tracePc: opts.tracePc,
       watchAddress: opts.watchAddress,
       ppuStoreHistory: opts.ppuStoreHistory,
@@ -976,6 +983,11 @@ async function main() {
     if (opts.presentationHashFrame && (presentationHash?.frame !== opts.presentationHashFrame || !/^[0-9a-f]{64}$/.test(presentationHash.sha256))) {
       throw new Error(`No presentation hash for frame ${opts.presentationHashFrame}`);
     }
+    const introStartFlip = lastFrameResult.introReplayStart;
+    if (opts.early3d && Number.isSafeInteger(introStartFlip)) {
+      const template = createLbp2IntroReplay(inputTrace);
+      inputTrace = [...template.initial, ...template.remaining(introStartFlip)];
+    }
     const inputEntriesDue = inputTrace.filter(({ frame }) => frame < lastFrameResult.emuFlipId).length;
     const inputEntriesApplied = lastFrameResult.padScheduleApplied;
     const replayInputVerified = inputEntriesDue === 0 || inputEntriesApplied >= inputEntriesDue;
@@ -1011,6 +1023,7 @@ async function main() {
       emuFlipId: lastFrameResult.emuFlipId,
       padScheduleApplied: inputEntriesApplied,
       introStart: lastFrameResult.introStart,
+      introStartFlip,
       inputEntriesDue,
       inputEntriesApplied,
       replayInputVerified,
@@ -1115,6 +1128,10 @@ async function main() {
     }
     const shutdownPromise = stopRuntime(opts.saveState);
     const shutdown = await shutdownPromise;
+    if (opts.early3d) {
+      report.earlyDelivery = earlyLbp2Delivery(inputTrace, shutdown?.padDelivery, lastFrameResult.emuFlipId);
+      if (!report.earlyDelivery.verified) report.ok = report.replayInputVerified = false;
+    }
     if (opts.frameTiming) {
       report.rsxFrameTiming = {
         ...frameTiming,
@@ -1225,6 +1242,8 @@ async function main() {
 
     if (gpuError) throw new Error(gpuError);
     if (strictAotError) throw new Error(strictAotError);
+    if (report.earlyDelivery && !report.earlyDelivery.verified)
+      throw new Error("LBP2 did not read the expected Start, resume and movement sequence");
     if (!replayInputVerified) {
       throw new Error(`Desktop replay applied ${inputEntriesApplied ?? "an unknown number of"} inputs, expected at least ${inputEntriesDue}`);
     }

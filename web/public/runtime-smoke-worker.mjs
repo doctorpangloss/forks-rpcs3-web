@@ -1,6 +1,6 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
 import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
-import { createIntroStart, ppuCodegenPolicies, spuMlaaModes, spursSelectorModes } from "./rpcs3-runtime-session.mjs";
+import { createIntroStart, createLbp2IntroReplay, ppuCodegenPolicies, spuMlaaModes, spursSelectorModes } from "./rpcs3-runtime-session.mjs";
 import { readJobQueueSnapshot } from "./rpcs3-job-queue-snapshot.mjs";
 import { startAtomicTrace } from "./rpcs3-atomic-trace.mjs";
 import { collectSpuWaitSamples } from "./rpcs3-spu-wait-samples.mjs";
@@ -70,6 +70,8 @@ let padState = { digital1: 0, digital2: 0, leftX: 128, leftY: 128, rightX: 128, 
 let moduleCreateMs = 0;
 let recordInputs = false;
 let introStart;
+let introReplay;
+let introReplayStart;
 let workerWaitStart;
 const inputTrace = [];
 const pendingScheduledInput = [];
@@ -721,6 +723,14 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   const drawRequired = untilDraw;
   const frameOk = initialized === 1 && bootResult === 0 && flipPacketCount === 1 && (!drawRequired || drawPacketCount > 0);
   const emuFlipId = module.ccall("rpcs3_webgpu_frame_counter", "number", [], []) >>> 0;
+  if (introReplay) {
+    const queued = introReplay.update(emuFlipId, directStats?.draws);
+    if (queued) {
+      introReplayStart = queued[0].frame;
+      appendScheduledInput(queued);
+      introReplay = undefined;
+    }
+  }
   if (introStart && introStart.update(emuFlipId, directStats?.draws) !== undefined) {
     applyPadState();
     if (recordInputs) inputTrace.push({ frame: emuFlipId, ...effectivePad() });
@@ -806,6 +816,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     skippedFrames,
     padScheduleApplied: module.ccall("rpcs3_web_pad_schedule_applied", "number", [], []) >>> 0,
     introStart: introStart?.state,
+    introReplayStart,
     descriptorWatchActualFlip,
     captureMs,
     captureBatch: batchSize > 1 ? { batchSize, waitResult,
@@ -1190,6 +1201,8 @@ scope.addEventListener("message", async (event) => {
   presentLatestOnly = event.data.presentLatestOnly === true;
   recordInputs = event.data.recordInputs === true;
   introStart = undefined;
+  introReplay = undefined;
+  introReplayStart = undefined;
   workerWaitStart = undefined;
   inputTrace.length = 0;
   pendingScheduledInput.length = 0;
@@ -1588,7 +1601,8 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support controller delivery tracing");
     }
     module._rpcs3_web_trace_pad_delivery?.(padDeliveryTraceEnabled ? 1 : 0);
-    appendScheduledInput(scheduledInput);
+    if (event.data.lbp2IntroReplay) introReplay = createLbp2IntroReplay(scheduledInput);
+    appendScheduledInput(introReplay?.initial ?? scheduledInput);
     // Keep event-loop schedule updates queued while the guest boots. The boot
     // loop yields to this worker, so accepting a trace update here can race
     // PPU initialization and leave a thread branching through address zero.

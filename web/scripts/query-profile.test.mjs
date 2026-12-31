@@ -5,6 +5,25 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+test("PPU exit counters distinguish state, hook, instance and bridge even at the same address", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "rpcs3-exits-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "result.json");
+  const row = { pc: 4, flags: 32, state: 3, local: 4, external: 2, hook: 1, missing: 0, bridge: 7 };
+  const profile = { startFlip: 1, endFlip: 4, importProfile: { droppedExits: 9,
+    chainExits: [{ ...row, thread: 2 }, { ...row, thread: 1, state: 4, bridge: 0 }] } };
+  for (const report of [{ spuDispatchProfile: profile }, { result: { spuDispatchProfile: profile } }, profile]) {
+    await writeFile(file, JSON.stringify(report));
+    const result = JSON.parse(execFileSync(process.execPath, [new URL("./query-profile.mjs", import.meta.url).pathname,
+      file, "--ppu-exits", "--top", "1"]));
+    assert.equal(result.returns, 21);
+    assert.equal(result.dropped, 9);
+    assert.equal(result.bridge, 7);
+    assert.equal(result.threads[0].returns, 11);
+    assert.deepEqual(result.targets.state, [{ thread: "0x00000001", pc: "0x00000004", combinedFlags: "0x00000020", count: 4 }]);
+  }
+});
+
 test("pad comparison separates applied changes, guest reports, missing samples and timing", async t => {
   const directory = await mkdtemp(join(tmpdir(), "rpcs3-pad-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
@@ -195,7 +214,8 @@ test("desktop summary and replay-window use the same endpoints even with a faste
     start: 3851, end: 4450, flips: 600, draws: 672000, elapsedMs: 37500, fps: 16,
     msPerFrame: { samples: 598, unobserved: 2, mean: 62.5 }, drawActivity: { coverage: 0.99 },
   };
-  await writeFile(report, JSON.stringify({ ok: true, gameplayWindow,
+  await writeFile(report, JSON.stringify({ ok: true, gameplayWindow, introStartFlip: 1790,
+    earlyDelivery: { expected: 50, matched: 50, verified: true }, strictAotVerified: true,
     gameplay: { fps: 29.99, meanMsPerFrame: 33.34, stretchFrames: 1400 } }));
   await writeFile(join(directory, "gameplay-summary.json"), JSON.stringify({ fps: 24, gameplayFlips: 20 }));
   const query = new URL("./query-profile.mjs", import.meta.url);
@@ -209,5 +229,8 @@ test("desktop summary and replay-window use the same endpoints even with a faste
   assert.equal(result.meanMsPerFrame, 62.5);
   assert.equal(result.gameplayDraws, 672000);
   assert.equal(result.gameplayWindow.msPerFrame.unobserved, 2);
+  assert.equal(result.introStartFlip, 1790);
+  assert.equal(result.earlyDelivery.matched, 50);
+  assert.equal(result.strictAotVerified, true);
   assert.match(result.fpsSource, /desktop/);
 });

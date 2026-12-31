@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { ensureStaticPpu, hasStaticPpu } from "../scripts/static-ppu-archive.mjs";
-import { lbp2Inputs } from "../scripts/write-lbp2-trace.mjs";
+import { earlyLbp2Delivery, earlyLbp2Inputs, lbp2Inputs } from "../scripts/write-lbp2-trace.mjs";
 
 test("a stale, interrupted or incomplete static lift cannot be reused", t => {
   const directory = mkdtempSync(join(tmpdir(), "rpcs3-title-"));
@@ -27,6 +27,32 @@ test("a stale, interrupted or incomplete static lift cannot be reused", t => {
   assert.equal(build("paged"), true);
   writeFileSync(join(directory, "build-input.json"), "{");
   assert.equal(build("paged"), true);
+});
+
+test("early 3D requires guest reads of the skip, resume and movement before the next change", () => {
+  const trace = earlyLbp2Inputs(2850);
+  const rows = trace.filter(entry => entry.frame >= 1320)
+    .map(requested => ({ requested, firstReport: { ...requested, frame: requested.frame + 1 } }));
+  const check = () => earlyLbp2Delivery(trace, rows, 2850);
+  assert.equal(check().verified, true);
+  assert.equal(earlyLbp2Delivery(trace, undefined, 2850).verified, false);
+  assert.equal(earlyLbp2Delivery(trace, rows, 1770).verified, false);
+  delete rows[0].firstReport;
+  rows[2].firstReport.frame = 1508;
+  rows[4].firstReport.leftX = 128;
+  rows[5].firstReport.digital2 = 0;
+  assert.equal(check().verified, false);
+  assert.deepEqual(check().missedFrames, [1320, 1500, 1770, 1800]);
+});
+
+test("short intro matches the existing LBP2 inputs and long runs reverse without pressing Start again", () => {
+  const trace = earlyLbp2Inputs(8250);
+  const reference = JSON.parse(readFileSync(new URL("../public/traces/lbp2-early-3d.json", import.meta.url), "utf8"));
+  assert.deepEqual(trace.filter(e => e.frame <= 2940), reference.entries);
+  assert.deepEqual(trace.filter(e => e.digital1 & 8).map(e => e.frame), [1320]);
+  assert.deepEqual([1770, 2970, 4170, 5370].map(frame => trace.find(e => e.frame === frame).leftX), [255, 0, 255, 0]);
+  assert.equal(trace.at(-1).leftX, 128);
+  assert.ok(trace.at(-1).frame <= 8250 && trace.at(-1).frame > 8130);
 });
 
 test("LBP2 confirms once and drives alternating sweeps after the intro", () => {

@@ -1,6 +1,8 @@
 // Gameplay-sequence runner: boots LBP2 via the hardware-acceptance lane, replays a
 // deterministic intro-skip trace, and reports the gameplay FPS from the first heavy draw interval.
 // Capture with RPCS3_SAVE_STATE=1, then run with --resume <gameplay-summary.json>.
+// --early-3d presses Start once at 1320 or after movie detection if later. Default
+// window 2251..2850. Set RPCS3_FRAMES=8250 for a 6000-flip return route.
 // Resume uses 50 warmup flips followed by 600 measured flips unless overridden.
 // --quick <gameplay-summary.json> samples 30 flips after 12 warmup flips without PNG capture.
 // Add --match-cold-window <gameplay-summary.json> to replay the same absolute gameplay window.
@@ -18,7 +20,8 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { mlaaWindow, replayTiming } from "./performance-metrics.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
-import { lbp2Inputs } from "./write-lbp2-trace.mjs";
+import { earlyLbp2Delivery, earlyLbp2Inputs, lbp2Inputs } from "./write-lbp2-trace.mjs";
+import { createLbp2IntroReplay } from "../public/rpcs3-runtime-session.mjs";
 import { fileURLToPath } from "node:url";
 import { matchedCheckpointInputs, matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
@@ -42,6 +45,20 @@ const matchIndex = process.argv.indexOf("--match-cold-window");
 if (matchIndex >= 0 && (!quick || probe || !process.argv[matchIndex + 1]))
   throw new Error("--match-cold-window requires a cold gameplay summary and --quick");
 const resumeIndex = process.argv.indexOf(probe ? "--probe" : quick ? "--quick" : "--resume");
+const early3d = process.argv.includes("--early-3d");
+if (early3d) {
+  if (resumeIndex >= 0 || process.env.RPCS3_INPUT_TRACE || process.env.RPCS3_GAMEPLAY_MENU_RETRY_UNTIL) {
+    throw new Error("--early-3d supplies a cold LBP2 input trace and cannot override another replay");
+  }
+  process.env.RPCS3_FRAMES ??= process.env.RPCS3_GAMEPLAY_END_FLIP ?? "2850";
+  process.env.RPCS3_GAMEPLAY_START_FLIP ??= "2251";
+  process.env.RPCS3_GAMEPLAY_END_FLIP ??= process.env.RPCS3_FRAMES;
+  process.env.RPCS3_GAMEPLAY_MIN_FLIPS ??= String(Number(process.env.RPCS3_GAMEPLAY_END_FLIP) - Number(process.env.RPCS3_GAMEPLAY_START_FLIP) + 1);
+  process.env.RPCS3_GAMEPLAY_MIN_DRAW_COVERAGE ??= "0.99";
+  process.env.RPCS3_CAPTURE_RGBA ??= "0";
+  process.env.RPCS3_TRACE_PAD_DELIVERY = "1";
+  process.env.RPCS3_LBP2_INTRO_REPLAY = "1";
+}
 let checkpointFlip;
 let checkpointInput;
 let matchedColdInputs;
@@ -143,6 +160,7 @@ const diagnosticFlags = [
   "RPCS3_CPU_PROFILE", "RPCS3_TRACE", "RPCS3_FRAME_TIMING", "RPCS3_SPU_PROFILE_START_FLIP",
   "RPCS3_SPU_WAIT_SAMPLES", "RPCS3_CAPTURE_SPU_DMA", "RPCS3_MLAA_VERIFY_BUNDLE",
   "RPCS3_PRESENTATION_IMAGE", "RPCS3_PRESENTATION_HASH_FRAME",
+  "RPCS3_CAPTURE_SEQUENCE_FROM", "RPCS3_CAPTURE_EVERY", "RPCS3_CAPTURE_RGBA", "RPCS3_READBACK",
 ].filter(key => process.env[key] && process.env[key] !== "0");
 if (minimumFps > 0 && diagnosticFlags.length) {
   throw new Error(`FPS acceptance requires a timing run without ${diagnosticFlags.join(", ")}`);
@@ -160,14 +178,15 @@ if (!process.env.RPCS3_TITLE_AOT_DIR && !process.env.RPCS3_CORE_URL) {
 }
 process.env.RPCS3_STRICT_AOT ??= "1";
 
-const entries = lbp2Inputs({ activeUntil: Number(process.env.RPCS3_TRACE_ACTIVE_UNTIL ?? 0), menuRetryUntil });
+const entries = early3d ? earlyLbp2Inputs(frames)
+  : lbp2Inputs({ activeUntil: Number(process.env.RPCS3_TRACE_ACTIVE_UNTIL ?? 0), menuRetryUntil });
 
 const tracePath = path.join(out, "trace.json");
 const explicitTrace = process.env.RPCS3_INPUT_TRACE;
 const trace = explicitTrace ? JSON.parse(await readFile(explicitTrace, "utf8")) : undefined;
 // A matched window replays the cold run's entire input schedule after the
 // checkpoint, including the held pad state at frame zero.
-const replayInputs = matchedColdInputs ?? (trace ? trace.entries
+let replayInputs = matchedColdInputs ?? (trace ? trace.entries
   : restoring ? (checkpointInput ?? []) : entries);
 if (!Array.isArray(replayInputs)) throw new Error("Expected an input trace with an entries array");
 await mkdir(out, { recursive: true });
@@ -276,9 +295,19 @@ const spursTasksetHleCreations = list.at(-1)?.spursTasksetHleCreations ?? null;
 const spursTasksetAttributeHleCreations = list.at(-1)?.spursTasksetAttributeHleCreations ?? null;
 const spursHleFinalizations = list.at(-1)?.spursHleFinalizations ?? null;
 const finalReplayFlip = list.at(-1)?.emuFlipId ?? 0;
+const padDelivery = report.result?.shutdown?.padDelivery;
+const introStartFlip = early3d ? padDelivery?.find(row => row.requested.digital1 & 8)?.requested.frame : undefined;
+if (early3d && Number.isSafeInteger(introStartFlip)) {
+  const template = createLbp2IntroReplay(replayInputs);
+  replayInputs = [...template.initial, ...template.remaining(introStartFlip)];
+  // Save the concrete schedule so a control run can replay identical inputs.
+  await writeFile(tracePath, JSON.stringify({ schema: 1, target: game, entries: replayInputs }) + "\n");
+}
 const inputEntriesDue = replayInputs?.filter(({ frame }) => frame < finalReplayFlip).length ?? 0;
 const inputEntriesApplied = list.at(-1)?.padScheduleApplied ?? null;
-const replayInputVerified = inputEntriesDue === 0 || inputEntriesApplied >= inputEntriesDue;
+const earlyDelivery = early3d ? earlyLbp2Delivery(replayInputs, padDelivery, finalReplayFlip) : undefined;
+const replayInputVerified = (inputEntriesDue === 0 || inputEntriesApplied >= inputEntriesDue) &&
+  (!early3d || earlyDelivery.verified);
 const verifiedSpursControl = env.RPCS3_SPURS_JOB_CHAIN_HLE !== "0" || spursJobChainHleCreations === 0;
 const verifiedSpursFirmwareControl = env.RPCS3_SPURS_FIRMWARE_AOT !== "1" || [
   spursHleInitializations, spursTasksetHleCreations, spursTasksetAttributeHleCreations,
@@ -339,7 +368,9 @@ const summary = {
   inputEntriesDue,
   inputEntriesApplied,
   replayInputVerified,
-  padDelivery: report.result?.shutdown?.padDelivery,
+  padDelivery,
+  earlyDelivery,
+  introStartFlip,
   gameplayFrames: gameplay.length,
   gameplayFlips,
   gameplayDraws: Math.round(gameplayDraws),

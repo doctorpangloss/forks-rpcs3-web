@@ -68,9 +68,18 @@ function completionTiming(first, last, frames, completions) {
     c.hostTimeMs >= first.hostTimeMs && c.hostTimeMs <= last.hostTimeMs);
   if (!times.length) return {};
   const intervals = [];
+  const fences = [];
   for (let i = 1; i < times.length; i++) {
     const dt = times[i].hostTimeMs - times[i - 1].hostTimeMs;
-    if (times[i].frame === times[i - 1].frame + 1 && dt > 0) intervals.push(dt);
+    if (times[i].frame !== times[i - 1].frame + 1 || !(dt > 0)) continue;
+    intervals.push(dt);
+    // The queue can overlap the previous frame. Partition only the part of
+    // this gap that remains after the previous completion was observed.
+    const start = times[i].fenceStartMs;
+    if (Number.isFinite(start) && start <= times[i].hostTimeMs) {
+      const beforeFenceMs = Math.max(0, start - times[i - 1].hostTimeMs);
+      fences.push({ frame: times[i].frame, gapMs: dt, beforeFenceMs, pendingMs: dt - beforeFenceMs });
+    }
   }
   const sparse = [];
   let previous = first;
@@ -89,6 +98,8 @@ function completionTiming(first, last, frames, completions) {
         longestQuietMs: boundaries.slice(1).reduce((max, t, i) => Math.max(max, t - boundaries[i]), 0) };
     });
   return { gpuCompletionGapsMs: { ...gaps(intervals), records: times.length,
+    ...(fences.length ? { fenceSamples: fences.length,
+      longestGaps: fences.sort((a, b) => b.gapMs - a.gapMs).slice(0, 5) } : {}),
     nonconsecutive: times.length - 1 - intervals.length, longestBatches } };
 }
 

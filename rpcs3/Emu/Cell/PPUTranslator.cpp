@@ -765,6 +765,20 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect, bool link)
 					CallFunction(m_addr + 4);
 					m_ir->SetInsertPoint(unwind);
 				}
+				// A firmware helper can commit another stack and return its
+				// continuation instead of the instruction following the call.
+				// Re-read the committed registers. A zero result still means
+				// suspension, an unsupported helper, or a scheduler transfer.
+				if (m_reloc && m_wasm_branch_mode == ppu_wasm_branch_mode::return_to_dispatcher)
+				{
+					const auto resume = BasicBlock::Create(m_context, "hle_export_resume_indirect", m_function);
+					const auto stop = BasicBlock::Create(m_context, "hle_export_stop", m_function);
+					m_ir->CreateCondBr(m_ir->CreateIsNotNull(result), resume, stop);
+					m_ir->SetInsertPoint(resume);
+					ResetLocalRegisters();
+					WasmCallThroughTable(result, seg0);
+					m_ir->SetInsertPoint(stop);
+				}
 				m_ir->CreateRetVoid();
 				return;
 			}
@@ -1007,7 +1021,18 @@ void PPUTranslator::WasmCallThroughTable(Value* target, Value* /*seg0*/)
 	// the top bit set is that tier's miss count rather than a table index.
 	const auto tier_slot = m_ir->CreateGEP(GetType<u32>(), m_ir->CreatePtrAdd(page_ptr, m_ir->getInt32(0x10000)), word);
 	const auto tier = m_ir->CreateLoad(GetType<u32>(), tier_slot);
-	const auto index = m_ir->CreateSelect(m_ir->CreateIsNull(bundled), tier, bundled);
+	Value* candidate = tier;
+	if (m_reloc && m_wasm_branch_mode == ppu_wasm_branch_mode::return_to_dispatcher)
+	{
+		// A published lazy slot must normally pass through worker placement.
+		// Within a relocatable firmware instance that is already executing,
+		// its entire element segment is installed. The span check below
+		// proves ownership before using the payload. Miss counts and the
+		// queued marker without a payload remain uncallable.
+		const auto published = m_ir->CreateICmpUGT(tier, m_ir->getInt32(ppu_wasm_slot::queued));
+		candidate = m_ir->CreateSelect(published, m_ir->CreateAnd(tier, ppu_wasm_slot::payload), tier);
+	}
+	const auto index = m_ir->CreateSelect(m_ir->CreateIsNull(bundled), candidate, bundled);
 	const auto callable = m_ir->CreateICmpULT(m_ir->CreateSub(index, m_ir->getInt32(1)), m_ir->getInt32(0x7fff'ffff));
 	if (m_wasm_branch_mode == ppu_wasm_branch_mode::return_to_dispatcher)
 	{
@@ -3019,6 +3044,31 @@ void PPUTranslator::SC(ppu_opcode_t op)
 	const auto num = GetGpr(11);
 	RegStore(Trunc(GetAddr()), m_cia);
 	FlushRegisters();
+
+	// Resolve the successor while the guest CFG and register layout are
+	// still available. After LLVM folds the CIA store or merges SC blocks
+	// a post-pass cannot reliably reconstruct the continuation.
+	if (m_wasm_aot && !op.lev && m_wasm_branch_mode == ppu_wasm_branch_mode::return_to_dispatcher)
+	{
+		const auto expected = Trunc(GetAddr(4), GetType<u32>());
+		Call(GetType<void>(), "__syscall", m_thread, num);
+		ResetLocalRegisters();
+		const auto state = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateStructGEP(m_thread_type, m_thread, 1));
+		state->setAtomic(llvm::AtomicOrdering::Monotonic);
+		const auto cia = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+		const auto resume = BasicBlock::Create(m_context, "sc_resume", m_function);
+		const auto stop = BasicBlock::Create(m_context, "sc_exit", m_function);
+		m_ir->CreateCondBr(m_ir->CreateAnd(m_ir->CreateIsNull(state), m_ir->CreateICmpEQ(cia, expected)), resume, stop);
+		m_ir->SetInsertPoint(resume);
+		const auto pc = static_cast<u32>(m_addr + (m_reloc ? m_reloc->addr : 0) + 4);
+		if (!m_wasm_hle_exports.contains(pc) && (m_wasm_local_blocks.contains(pc) || m_wasm_part_blocks.contains(pc)))
+			CallFunction(m_addr + 4);
+		else
+			WasmCallThroughTable(cia, m_seg0);
+		m_ir->SetInsertPoint(stop);
+		m_ir->CreateRetVoid();
+		return;
+	}
 
 	if (!op.lev && isa<ConstantInt>(num))
 	{

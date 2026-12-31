@@ -728,6 +728,56 @@ namespace
 	std::atomic<bool> profile_imports{false};
 	std::atomic<u64> dropped_imports{0};
 
+	// A compiled entry can tail-call many blocks before returning to the
+	// runtime. Sample the actual exit, not the last import or saved LR, both
+	// of which may be stale. Keep bridge reentries separate from returns.
+	struct chain_exit
+	{
+		std::atomic<u64> key{0};
+		std::atomic<u32> state{0}, flags{0}, hook{0}, local{0}, external{0}, missing{0}, bridge{0};
+	};
+
+	std::array<chain_exit, 16384> chain_exits{};
+	std::atomic<u64> dropped_exits{0};
+
+	void record_chain_exit(const ppu_thread& ppu, const ppu_wasm_dispatch_context& context, bool bridge = false)
+	{
+		const u32 pc = ppu.cia;
+		const u64 key = (u64{ppu.id} << 32) | pc;
+		const u32 start = ((pc >> 2) ^ (ppu.id * 0x9e3779b9u)) * 0x85ebca6bu;
+		constexpr auto relaxed = std::memory_order_relaxed;
+		for (u32 probe = 0; probe < 128; ++probe)
+		{
+			auto& sample = chain_exits[((start >> 16) + probe) % chain_exits.size()];
+			u64 old = sample.key.load(relaxed);
+			if (!old) sample.key.compare_exchange_strong(old, key, relaxed);
+			if (old && old != key) continue;
+			if (bridge)
+				sample.bridge.fetch_add(1, relaxed);
+			else if (const u32 state = static_cast<u32>(+ppu.state.load()))
+			{
+				sample.flags.fetch_or(state, relaxed);
+				sample.state.fetch_add(1, relaxed);
+			}
+			else
+			{
+				const auto* page = ppu_web_dispatch_page_fast(pc >> 16);
+				const u32 slot = (pc & 0xffff) >> 2;
+				u32 index = page ? page->aot[slot].load(std::memory_order_acquire) : 0;
+				if (!index && page)
+					index = page->tier_index(slot);
+				if (page && page->hooks[slot].load(std::memory_order_acquire))
+					sample.hook.fetch_add(1, relaxed);
+				else if (index && !(index & ppu_wasm_slot::counter))
+					(context.contains(index) ? sample.local : sample.external).fetch_add(1, relaxed);
+				else
+					sample.missing.fetch_add(1, relaxed);
+			}
+			return;
+		}
+		dropped_exits.fetch_add(1, relaxed);
+	}
+
 	import_sample* sample_import(u32 nid, u32 route = 0)
 	{
 		const u64 sample_key = (u64{route} << 32) | nid;
@@ -791,6 +841,18 @@ void ppu_web_append_import_profile(std::string& report)
 				fmt::append(report, R"(,"guestTarget":%u)", route << 2);
 			}
 			report += '}';
+			first = false;
+		}
+	}
+	fmt::append(report, R"(],"droppedExits":%u,"chainExits":[)", dropped_exits.load());
+	first = true;
+	for (const auto& sample : chain_exits)
+	{
+		if (const u64 key = sample.key.load())
+		{
+			fmt::append(report, R"(%s{"thread":%u,"pc":%u,"state":%u,"flags":%u,"hook":%u,"local":%u,"external":%u,"missing":%u,"bridge":%u})",
+				first ? "" : ",", static_cast<u32>(key >> 32), static_cast<u32>(key), sample.state.load(), sample.flags.load(),
+				sample.hook.load(), sample.local.load(), sample.external.load(), sample.missing.load(), sample.bridge.load());
 			first = false;
 		}
 	}
@@ -1521,6 +1583,8 @@ extern u32 ppu_web_direct_hle_bridge(ppu_thread& ppu, const void* base_ptr)
 			if (web_context->contains(aot_index))
 			{
 				++tl_bridge_compiled;
+				if (profile_imports.load(std::memory_order_relaxed)) [[unlikely]]
+					record_chain_exit(ppu, *web_context, true);
 				return aot_index;
 			}
 			return 0;
@@ -2335,11 +2399,14 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 	if (!(target_pc & 0x80000000u) && fnid == call_on_stack_operation) [[unlikely]]
 	{
 		extern bool ppu_web_fiber_call_on_stack(ppu_thread&, u32);
-		if (fiber_context_hle.load() && !ppu.state.load() && ppu_web_fiber_call_on_stack(ppu, target_pc) &&
-			profile_imports.load(std::memory_order_relaxed))
+		if (!fiber_context_hle.load() || ppu.state.load() || !ppu_web_fiber_call_on_stack(ppu, target_pc))
+			return 0;
+		if (profile_imports.load(std::memory_order_relaxed))
 			if (auto* sample = sample_import(fnid))
 				sample->hle.fetch_add(1, std::memory_order_relaxed);
-		return 0;
+		// The verified callback entry and its ABI frame have both been
+		// committed. The caller still checks worker-local table ownership.
+		return ppu.state.load() ? 0 : ppu.cia;
 	}
 	if (!(target_pc & 0x80000000u) &&
 		(fnid == context_save_operation || fnid == context_restore_operation)) [[unlikely]]
@@ -4911,6 +4978,8 @@ void ppu_thread::exec_task()
 #else
 						reinterpret_cast<ppu_web_aot_func_t>(static_cast<uptr>(aot_index))(web_exec_base, this, entry_seg0, &web_context, gpr[0], gpr[1], gpr[2]);
 #endif
+						if (profile_imports.load(std::memory_order_relaxed)) [[unlikely]]
+							record_chain_exit(*this, web_context);
 						if (cia == 0 && web_instruction_pc && !web_reported_zero_pc) [[unlikely]]
 						{
 							web_reported_zero_pc = true;
