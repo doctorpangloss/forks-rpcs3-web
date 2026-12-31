@@ -36,7 +36,8 @@ static void test_ordered_claim(bool commit)
 			line.wait(observed);
 			assert((line.fetch_add(1) & 127) == 0);
 		};
-		read_line(stamp, acquire, &cursor, &header.cursor, sizeof(cursor));
+		const auto seen = read_line(stamp, acquire, &cursor, &header.cursor, sizeof(cursor));
+		assert((seen & ~127ull) == (commit ? 256 : 128));
 		std::atomic_thread_fence(std::memory_order_seq_cst);
 		auto minimum = cursor;
 		for (const auto active : header.active)

@@ -33,6 +33,9 @@
 #include "sys_spu.h"
 #include "sys_time.h"
 #include "sys_timer.h"
+#ifdef __EMSCRIPTEN__
+#include "web_timer.h"
+#endif
 #include "sys_trace.h"
 #include "sys_tty.h"
 #include "sys_usbd.h"
@@ -2204,6 +2207,11 @@ waitpkg_func static void __tpause(u32 cycles, u32 cstate)
 
 bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep)
 {
+#ifdef __EMSCRIPTEN__
+	// Consume the hint before any early exit, including a stop or a restore.
+	auto poll = is_usleep && cpu && web_timer::poll_wakes
+		? std::exchange(web_timer::pending, web_timer::observation{}) : web_timer::observation{};
+#endif
 	static_assert(u64{umax} / max_timeout >= 100, "max timeout is not valid for scaling");
 
 	const u64 start_time = get_system_time();
@@ -2268,6 +2276,28 @@ bool lv2_obj::wait_timeout(u64 usec, ppu_thread* cpu, bool scale, bool is_usleep
 		}
 
 		u64 remaining = usec - passed;
+#ifdef __EMSCRIPTEN__
+		if (poll.line)
+		{
+			// PUTLLC notifies the generation that the PPU read. Registration
+			// rechecks the version and wait32 compares the flag atomically.
+			// A collision cannot satisfy the guest predicate. If the version
+			// did not change, finish the original bounded wait on CPU state.
+			const auto [waiter, flag] = vm::reservation_notifier_begin_wait(poll.line, poll.version);
+			if (waiter)
+			{
+				utils::bless<atomic_t<u32>>(&waiter->raw().wait_flag)->wait(flag, atomic_wait_timeout{remaining * 1000});
+				vm::reservation_notifier_end_wait(*waiter);
+			}
+			const bool changed = !waiter || (vm::reservation_acquire(poll.line) & -128ull) != poll.version;
+			utils::frame_timing::pipeline::mark(!waiter ? "PPU poll advanced" :
+				changed ? "PPU poll changed" : "PPU poll unchanged", cpu->id, poll.line, static_cast<u32>(poll.version), cpu->cia);
+			poll = {};
+			if (changed) usec = 0;
+			passed = get_system_time() - start_time;
+			continue;
+		}
+#endif
 #if defined(__linux__) || defined(__EMSCRIPTEN__)
 		// NOTE: Assumption that timer initialization has succeeded
 		constexpr u64 host_min_quantum = 10;

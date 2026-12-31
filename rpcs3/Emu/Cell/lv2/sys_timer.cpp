@@ -7,6 +7,10 @@
 
 static bool s_web_timer_deadlines = false;
 static bool s_web_zero_yield = false;
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_enable_poll_wakes()
+{
+	web_timer::poll_wakes = true;
+}
 extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_enable_zero_yield()
 {
 	s_web_zero_yield = true;
@@ -473,7 +477,9 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 
 #ifdef __EMSCRIPTEN__
 	const u64 requested = sleep_time;
-	if (s_web_zero_yield) [[unlikely]]
+	const auto poll = web_timer::poll_wakes
+		? web_timer::history.consume(ppu.id, ppu.cia, requested) : web_timer::observation{};
+	if (s_web_zero_yield && !poll.line) [[unlikely]]
 	{
 		static thread_local web_timer::yield_budget budget;
 		if (budget.try_yield(requested))
@@ -512,11 +518,18 @@ error_code sys_timer_usleep(ppu_thread& ppu, u64 sleep_time)
 		// deadline. wait_timeout checks end_time before parking and preserves
 		// clock scaling, stop/retry and the normal LV2 wakeup protocol.
 		register_deadline |= web_timer::short_deadline(requested, sleep_time, s_web_timer_deadlines);
+		// An early wake must not leave a scheduled timeout behind. Explicit
+		// guest durations and configured timer adjustments stay on LV2.
+		const bool poll_wait = poll.line && !add_time;
+		if (poll_wait) register_deadline = false;
 		utils::frame_timing::pipeline::scope timer("PPU usleep", ppu.id, ppu.cia,
 			static_cast<u32>(std::min<u64>(requested, UINT32_MAX)), static_cast<u32>(std::min<u64>(sleep_time, UINT32_MAX)));
 #endif
 		lv2_obj::sleep(ppu, register_deadline ? sleep_time : 0);
 
+#ifdef __EMSCRIPTEN__
+		if (poll_wait) web_timer::pending = poll;
+#endif
 		if (!lv2_obj::wait_timeout(sleep_time, &ppu, true, true))
 		{
 			ppu.state += cpu_flag::again;

@@ -480,6 +480,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       directReservationWait: options.directReservationWait === true,
       ppuTimerDeadlines: options.ppuTimerDeadlines === true,
       ppuZeroYield: options.ppuZeroYield === true,
+      ppuPollWakes: options.ppuPollWakes === true,
       spuPortableCalls: options.spuPortableCalls === true,
       wasmRegions: options.strictAot === true ? options.wasmRegions : options.wasmRegions === true,
       dumpSurfaces: options.dumpSurfaces === true,

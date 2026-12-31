@@ -25,6 +25,25 @@ int main()
 	assert(budget.try_yield(0) && !peer.misses);
 	assert(!budget.try_yield(1) && !budget.misses);
 	assert(!budget.try_yield(UINT64_MAX));
+	web_timer::poll_history history;
+	history.observe(0x2072, 0x101);
+	assert(!history.consume(1, 12, 0).line);
+	history.observe(0x2070, 0x18a);
+	const auto match = history.consume(1, 12, 0);
+	assert(match.line == 0x2000 && match.version == 0x180);
+	assert(!history.consume(1, 12, 0).line);
+	history.observe(0x2070, 0x180);
+	assert(!history.consume(1, 12, 0).line);
+	history.observe(0x2070, 0x180);
+	assert(!history.consume(1, 12, 10).line);
+	history.observe(0x2070, 0x180);
+	assert(!history.consume(1, 12, 0).line);
+	history.observe(0x2070, 0x180);
+	assert(!history.consume(2, 12, 0).line);
+	history.observe(0x2070, 0x180);
+	assert(!history.consume(2, 16, 0).line);
+	history.observe(0x2080, 0x180);
+	assert(!history.consume(2, 16, 0).line);
 	// Wake only the generation field. The adjacent waiter count and all
 	// other RPCS3 atomics use the normal atomic wait engine.
 	web_wait::reservation_table table;

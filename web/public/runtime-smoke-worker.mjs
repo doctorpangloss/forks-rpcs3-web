@@ -1825,6 +1825,11 @@ scope.addEventListener("message", async (event) => {
       module._rpcs3_web_enable_zero_yield();
       startup.ppuZeroYield = true;
     }
+    if (event.data.ppuPollWakes) {
+      if (!module._rpcs3_web_enable_poll_wakes) throw new Error("The core lacks PPU poll notifications");
+      module._rpcs3_web_enable_poll_wakes();
+      startup.ppuPollWakes = true;
+    }
     if (module._rpcs3_web_spu_execution_slices_enable) {
       const enableSlices = event.data.spuExecutionSlices !== false;
       module.ccall("rpcs3_web_spu_execution_slices_enable", null, ["number"], [enableSlices ? 1 : 0]);

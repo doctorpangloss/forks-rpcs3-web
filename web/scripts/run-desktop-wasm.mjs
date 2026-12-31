@@ -157,6 +157,10 @@ function parseArgs(argv) {
     else if (a === "--no-auto-recomp") opts.autoRecomp = false;
     else if (a === "--strict-aot") opts.strictAot = true;
     else if (a === "--ppu-inline-writes") opts.ppuInlineWrites = true;
+    else if (a === "--direct-reservation-wait") opts.directReservationWait = true;
+    else if (a === "--ppu-timer-deadlines") opts.ppuTimerDeadlines = true;
+    else if (a === "--ppu-zero-yield") opts.ppuZeroYield = true;
+    else if (a === "--ppu-poll-wakes") opts.ppuPollWakes = true;
     else if (a === "--ppu-link-reserve" && argv[i + 1]) opts.ppuLinkReserve = Number(argv[++i]);
     else if (a === "--spu-wgsl") opts.spuWgsl = true;
     else if (a === "--no-spu-execution-slices") opts.spuExecutionSlices = false;
@@ -681,6 +685,10 @@ async function main() {
       path: opts.bootPath ?? undefined,
       strictAot: bundleOptions.strictAot,
       presentationYield: opts.presentationYield,
+      directReservationWait: opts.directReservationWait,
+      ppuTimerDeadlines: opts.ppuTimerDeadlines,
+      ppuZeroYield: opts.ppuZeroYield,
+      ppuPollWakes: opts.ppuPollWakes,
       ppuInlineWrites: bundleOptions.ppuInlineWrites === true,
       spuWgsl: opts.spuWgsl,
       spuExecutionSlices: opts.spuExecutionSlices,

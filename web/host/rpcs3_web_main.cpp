@@ -13,6 +13,7 @@
 #include "Emu/Cell/PPUThread.h"
 #include "ppu_store_history.h"
 #include "ppu_reservation_store.h"
+#include "Emu/Cell/lv2/web_timer.h"
 #include "Emu/Cell/PPUModule.h"
 #include "Emu/Cell/SPUThread.h"
 #include "Emu/Cell/SPUWasmAbi.h"
@@ -306,8 +307,10 @@ namespace
 		if ((addr & 127) <= 128 - sizeof(T)) [[likely]]
 		{
 			const u8* src = vm::web_ptr(addr);
-			ppu_reservation::read_line(vm::reservation_acquire(addr), vm::reservation_shared_lock_internal,
+			const u64 stamp = ppu_reservation::read_line(vm::reservation_acquire(addr), vm::reservation_shared_lock_internal,
 				&value, src, sizeof(T));
+			if (web_timer::poll_wakes) [[unlikely]]
+				web_timer::history.observe(addr, stamp);
 		}
 		else
 		{
@@ -319,6 +322,8 @@ namespace
 			src = vm::web_ptr(addr);
 			ppu_reservation::read_line(vm::reservation_acquire(addr), vm::reservation_shared_lock_internal,
 				reinterpret_cast<u8*>(&value) + first, src, sizeof(T) - first);
+			if (web_timer::poll_wakes) [[unlikely]]
+				web_timer::history.read = {};
 		}
 		return value;
 	}

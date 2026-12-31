@@ -10,12 +10,12 @@ namespace ppu_reservation
 	// in this case. Hold one shared reference, without advancing the version
 	// or invalidating an outstanding reservation on a successful read.
 	template <class Reservation, class Acquire>
-	void read_line(Reservation& reservation, Acquire acquire, void* dst,
+	std::uint64_t read_line(Reservation& reservation, Acquire acquire, void* dst,
 		const void* src, std::uint32_t size)
 	{
 		acquire(reservation);
 		std::memcpy(dst, src, size);
-		reservation.fetch_sub(1);
+		return reservation.fetch_sub(1);
 	}
 
 	// The shared count occupies bits 0..5. One shared owner must remain
