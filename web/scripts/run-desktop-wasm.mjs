@@ -986,7 +986,7 @@ async function main() {
     const introStartFlip = lastFrameResult.introReplayStart;
     if (opts.early3d && Number.isSafeInteger(introStartFlip)) {
       const template = createLbp2IntroReplay(inputTrace);
-      inputTrace = [...template.initial, ...template.remaining(introStartFlip)];
+      inputTrace = template.schedule(introStartFlip, lastFrameResult.introReplaySetup);
     }
     const inputEntriesDue = inputTrace.filter(({ frame }) => frame < lastFrameResult.emuFlipId).length;
     const inputEntriesApplied = lastFrameResult.padScheduleApplied;
@@ -1024,6 +1024,7 @@ async function main() {
       padScheduleApplied: inputEntriesApplied,
       introStart: lastFrameResult.introStart,
       introStartFlip,
+      introSetupFlip: lastFrameResult.introReplaySetup,
       inputEntriesDue,
       inputEntriesApplied,
       replayInputVerified,

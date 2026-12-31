@@ -297,9 +297,13 @@ const spursHleFinalizations = list.at(-1)?.spursHleFinalizations ?? null;
 const finalReplayFlip = list.at(-1)?.emuFlipId ?? 0;
 const padDelivery = report.result?.shutdown?.padDelivery;
 const introStartFlip = early3d ? padDelivery?.find(row => row.requested.digital1 & 8)?.requested.frame : undefined;
+let introSetupFlip;
 if (early3d && Number.isSafeInteger(introStartFlip)) {
   const template = createLbp2IntroReplay(replayInputs);
-  replayInputs = [...template.initial, ...template.remaining(introStartFlip)];
+  const setup = padDelivery.find(({ requested }) => requested.frame > (template.initial.at(-1)?.frame ?? 0)
+    && requested.frame < introStartFlip && (requested.digital2 & 64));
+  introSetupFlip = setup?.requested.frame;
+  replayInputs = template.schedule(introStartFlip, introSetupFlip);
   // Save the concrete schedule so a control run can replay identical inputs.
   await writeFile(tracePath, JSON.stringify({ schema: 1, target: game, entries: replayInputs }) + "\n");
 }
@@ -371,6 +375,7 @@ const summary = {
   padDelivery,
   earlyDelivery,
   introStartFlip,
+  introSetupFlip,
   gameplayFrames: gameplay.length,
   gameplayFlips,
   gameplayDraws: Math.round(gameplayDraws),

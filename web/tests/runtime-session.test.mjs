@@ -234,6 +234,24 @@ it.each([[1200, 1320], [2190, 2284]])("queues one Start and keeps gameplay offse
   expect(() => createLbp2IntroReplay([...entries, entries[1]])).toThrow(/single scheduled Start/);
 });
 
+it("confirms late calibration once without consuming the movie Start or losing the replay", () => {
+  const entries = [{ frame: 100, digital2: 64 }, { frame: 108 }, { frame: 1320, digital1: 8 },
+    { frame: 1360 }, { frame: 1500, digital2: 64 }];
+  const replay = createLbp2IntroReplay(entries);
+  let draws = 0;
+  const batches = [];
+  for (let flip = 1; flip <= 1800; flip++) {
+    const next = replay.update(flip, draws += flip <= 1300 ? 17 : flip <= 1590 ? 18 : 1);
+    if (next) batches.push(next);
+  }
+  expect(batches).toHaveLength(2);
+  const [setup, movie] = batches;
+  expect(setup.map(pad => [pad.frame, pad.digital2])).toEqual([[1334, 64], [1342, 0]]);
+  expect(movie.map(pad => pad.frame)).toEqual([1684, 1724, 1864]);
+  expect(replay.schedule(1684, 1334)).toEqual([...replay.initial, ...setup, ...movie]);
+  expect(replay.schedule(1320)).toEqual(entries);
+});
+
 it.each([900, 3900])("sends Start once at the movie after %d loading flips", loading => {
   const gate = createIntroStart("lbp2");
   const edges = [];

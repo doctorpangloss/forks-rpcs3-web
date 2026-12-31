@@ -9,8 +9,21 @@ int main()
 	start();
 	pipeline::configure(2, 4);
 	assert(!pipeline::enabled());
+	// Enter before the profile and leave after it. Both edges used to
+	// discard every slice spanning the window, even across several drains.
+	pipeline::scope long_slice("PPU slice", 11, 0x1000);
+	long_slice.checkpoint(0x1100);
 	note_flip(0);
 	assert(pipeline::enabled());
+	long_slice.checkpoint(0x1200);
+	assert(pipeline::drain().empty());
+	long_slice.checkpoint(0x1300);
+	const auto first = pipeline::drain();
+	assert(first.size() == 1 && first.front().key == 0x1200);
+	long_slice.checkpoint(0x1400);
+	const auto second = pipeline::drain();
+	assert(second.size() == 1 && second.front().key == 0x1300);
+	assert(first.front().end == second.front().begin);
 	// An independent drain must not truncate a scope which is still open.
 	{
 		pipeline::scope job("SPU job", 2, 0x1234);
@@ -40,6 +53,7 @@ int main()
 	note_flip(2);
 	note_flip(3);
 	assert(!pipeline::enabled());
+	long_slice.checkpoint(0x1500);
 	pipeline::mark("ignored", 1, 42);
 	assert(pipeline::drain().empty());
 

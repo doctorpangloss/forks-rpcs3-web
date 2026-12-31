@@ -1192,9 +1192,16 @@ public:
 		entries = 0;
 	}
 
-	void enter(u32 pc)
+	void enter(u32 pc, utils::frame_timing::pipeline::scope& slice)
 	{
-		if (entries == 256) flush();
+		if (entries == 256)
+		{
+			// Both the outer dispatch loop and chained AOT re-entry pass
+			// here. Commit a partial span at the existing counter boundary
+			// so a 65,536-entry slice cannot swallow a short profile.
+			slice.checkpoint(pc);
+			flush();
+		}
 		last_pc = pc;
 		++entries;
 		if (!batched) g_ppu_web_last_pc = pc;
@@ -4791,7 +4798,7 @@ void ppu_thread::exec_task()
 		// instruction, keeping host stack usage bounded and guest addressing u32.
 #if defined(RPCS3_WEB_INTERPRETER_ONLY)
 		u32 web_instruction_pc = cia;
-		web_counters.enter(web_instruction_pc);
+		web_counters.enter(web_instruction_pc, slice);
 		if (web_has_trace) [[unlikely]]
 		{
 			if (web_delay_pc && web_delay_pc == web_instruction_pc)
@@ -5056,7 +5063,7 @@ void ppu_thread::exec_task()
 							}
 							--remaining_entries;
 							web_instruction_pc = cia;
-							web_counters.enter(web_instruction_pc);
+							web_counters.enter(web_instruction_pc, slice);
 							const u32 next_page_idx = web_instruction_pc >> 16;
 							if (next_page_idx != cached_page_idx || !cached_page)
 							{

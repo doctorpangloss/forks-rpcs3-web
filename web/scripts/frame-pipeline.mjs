@@ -94,6 +94,31 @@ function publisherFrames(frames, events, thread, publishing) {
   return Object.fromEntries(keys.map(k => [k, stats(frames.map(f => f.fifoPublishers[thread][k]))]));
 }
 
+// Match the CPU profile's host-time selection exactly. Charge only the
+// clipped, non-overlapping producer intervals in those flips, so the number
+// of spans cannot change the denominator. A PPU slice is wall time, not CPU.
+function publisherWindow(frames, flips, opts, dropped) {
+  if (dropped) throw new Error("FIFO publisher filtering requires a complete pipeline");
+  const thread = hex(opts.fifoPublisher);
+  if (!frames[0]?.fifoPublishers?.[thread]) throw new Error("No FIFO notifications from " + thread);
+  const rows = [];
+  let selectedFlips = 0;
+  for (const [i, frame] of frames.entries()) {
+    const duration = flips[i + 1].hostTimeMs - flips[i].hostTimeMs;
+    if (!(duration > 0 && Number.isFinite(duration))) throw new Error("Missing FIFO publisher host timestamps");
+    if (duration <= (opts.minFlipMs ?? 0) || duration > (opts.maxFlipMs ?? Infinity)) continue;
+    ++selectedFlips;
+    const row = frame.fifoPublishers[thread];
+    if (row.interval > 0) rows.push(row);
+  }
+  const keys = ["interval", ...Object.keys(ppuStates), "unclassified"];
+  return {
+    thread, minFlipMs: opts.minFlipMs, maxFlipMs: opts.maxFlipMs, selectedFlips, publishingFlips: rows.length,
+    totalMs: Object.fromEntries(keys.map(k => [k, ms(rows.reduce((sum, row) => sum + row[k], 0))])),
+    perPublishingFlipMs: Object.fromEntries(keys.map(k => [k, stats(rows.map(row => row[k]))])),
+  };
+}
+
 // A timer returns before the scheduler lets the PPU resume guest execution.
 // Split only a park containing one unambiguous runnable transition for this
 // thread. A timer and a later park at the same PC are separate populations.
@@ -447,7 +472,9 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   return {
     summary: { first, last, dropped, complete: !dropped, maxQueueDepth, frameMs, releases, spansMs, longest,
       jobsInWait, jobsInFifo, signalJobs, signalWorkerBeforeDispatchMs, reservationWaits, readyCounts,
-      hleInFifo, ppuHleByThread, fifoNotifications, queueWake, landmarks },
+      hleInFifo, ppuHleByThread, fifoNotifications, queueWake, landmarks,
+      ...(opts.pipeline && opts.fifoPublisher !== undefined &&
+        { publisherWindow: publisherWindow(frames, flips, opts, dropped) }) },
     frames, events: visible, links, wakes,
     publishing: Object.values(fifoPublishers).flatMap(owner => owner.publishing).sort((a, b) => a.begin - b.begin),
   };

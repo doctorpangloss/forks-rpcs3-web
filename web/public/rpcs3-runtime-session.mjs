@@ -223,7 +223,7 @@ export async function runtimeOptions(target, overrides = {}, assetBase = import.
 // for the transition from the loading screen to sustained movie playback.
 // This is a controller action only. It neither alters emulated time nor
 // declares the subsequent frames to be gameplay.
-export function createIntroStart(profile, scheduled = false, confirmSetup = false) {
+export function createIntroStart(profile, scheduled = false, confirmSetup = false, setupAfter = 0) {
   if (profile !== "lbp2" || scheduled) return undefined;
   let previousFlip = 0, previousDraws = 0, loading = 0, movie = 0;
   let armed = false, setup = 0;
@@ -270,7 +270,7 @@ export function createIntroStart(profile, scheduled = false, confirmSetup = fals
       }
       // A fresh test profile can stop at screen calibration indefinitely.
       // Only scripted runs that request the default size confirm that prompt.
-      if (confirmSetup && state.setup === undefined) {
+      if (confirmSetup && flip > setupAfter && state.setup === undefined) {
         setup = rate === 18 ? setup + elapsed : 0;
         if (setup >= 30) {
           state.setup = flip;
@@ -298,14 +298,24 @@ export function createLbp2IntroReplay(entries) {
   }
   const at = entries.indexOf(starts[0]);
   const initial = entries.slice(0, at);
-  const gate = createIntroStart("lbp2");
+  // A new profile can first show calibration after the last scripted
+  // boot press. Don't consume the movie Start or queue over earlier inputs.
+  const gate = createIntroStart("lbp2", false, true, initial.at(-1)?.frame ?? 0);
+  const calibration = frame => [0, 8].map(offset => ({
+    frame: frame + offset, digital1: 0, digital2: offset ? 0 : 64,
+    leftX: 128, leftY: 128, rightX: 128, rightY: 128,
+  }));
   const remaining = start => entries.slice(at).map(entry => ({
     ...entry, frame: entry.frame + (start - starts[0].frame),
   }));
   return {
     initial, remaining,
+    schedule(start, setupFrame) {
+      return [...initial, ...(Number.isSafeInteger(setupFrame) ? calibration(setupFrame) : []), ...remaining(start)];
+    },
     update(flip, draws) {
       if (!gate.update(flip, draws)) return;
+      if (gate.state.phase === "setup") return calibration(flip + 4);
       // Queue the press on the RSX thread before its target flip.
       const frame = Math.max(starts[0].frame, flip + 4);
       return remaining(frame);

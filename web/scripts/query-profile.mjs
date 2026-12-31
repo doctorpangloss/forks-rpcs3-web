@@ -28,6 +28,8 @@
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
 //   node web/scripts/query-profile.mjs gameplay-summary.json --pad-reference native-flips.json --gameplay-start-flip 3851 --gameplay-end-flip 4450
 //   node web/scripts/query-profile.mjs gameplay-summary.json --ppu-exits --top 5
+//   Add --pipeline --fifo-publisher 0x1000000 --min-flip-ms 67 to a report.json query.
+//   publisherWindow uses the same host timestamps and FIFO intervals as --cpu-report.
 //   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --descriptor-field-offset 0x98 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 3851 --gameplay-end-flip 9850 --window-flips 600
@@ -758,7 +760,7 @@ function summarizeReportJson(data, opts) {
     ...(result.spuDispatchProfile ? { spuDispatchProfile: result.spuDispatchProfile } : {}),
     gameplayStretchFrames: desktopWindow?.flips ?? data.gameplay?.stretchFrames ?? gameplaySummary?.stretchFrames ?? stretch.length,
     ...(desktopWindow ? { gameplayWindow: desktopWindow, fpsSource: "gameplayWindow (desktop counter endpoints)",
-      introStartFlip: data.introStartFlip, earlyDelivery: data.earlyDelivery,
+      introStartFlip: data.introStartFlip, introSetupFlip: data.introSetupFlip, earlyDelivery: data.earlyDelivery,
       strictAotVerified: data.strictAotVerified, replayInputVerified: data.replayInputVerified } : {}),
     gameplayFlips,
     gameplayDraws,

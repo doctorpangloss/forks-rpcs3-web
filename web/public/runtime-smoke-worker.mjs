@@ -72,6 +72,7 @@ let recordInputs = false;
 let introStart;
 let introReplay;
 let introReplayStart;
+let introReplaySetup;
 let workerWaitStart;
 const inputTrace = [];
 const pendingScheduledInput = [];
@@ -726,9 +727,13 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   if (introReplay) {
     const queued = introReplay.update(emuFlipId, directStats?.draws);
     if (queued) {
-      introReplayStart = queued[0].frame;
       appendScheduledInput(queued);
-      introReplay = undefined;
+      if (queued[0].digital1 & 8) {
+        introReplayStart = queued[0].frame;
+        introReplay = undefined;
+      } else {
+        introReplaySetup = queued[0].frame;
+      }
     }
   }
   if (introStart && introStart.update(emuFlipId, directStats?.draws) !== undefined) {
@@ -817,6 +822,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     padScheduleApplied: module.ccall("rpcs3_web_pad_schedule_applied", "number", [], []) >>> 0,
     introStart: introStart?.state,
     introReplayStart,
+    introReplaySetup,
     descriptorWatchActualFlip,
     captureMs,
     captureBatch: batchSize > 1 ? { batchSize, waitResult,
@@ -1203,6 +1209,7 @@ scope.addEventListener("message", async (event) => {
   introStart = undefined;
   introReplay = undefined;
   introReplayStart = undefined;
+  introReplaySetup = undefined;
   workerWaitStart = undefined;
   inputTrace.length = 0;
   pendingScheduledInput.length = 0;

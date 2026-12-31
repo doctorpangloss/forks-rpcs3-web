@@ -214,7 +214,7 @@ test("desktop summary and replay-window use the same endpoints even with a faste
     start: 3851, end: 4450, flips: 600, draws: 672000, elapsedMs: 37500, fps: 16,
     msPerFrame: { samples: 598, unobserved: 2, mean: 62.5 }, drawActivity: { coverage: 0.99 },
   };
-  await writeFile(report, JSON.stringify({ ok: true, gameplayWindow, introStartFlip: 1790,
+  await writeFile(report, JSON.stringify({ ok: true, gameplayWindow, introStartFlip: 1790, introSetupFlip: 1300,
     earlyDelivery: { expected: 50, matched: 50, verified: true }, strictAotVerified: true,
     gameplay: { fps: 29.99, meanMsPerFrame: 33.34, stretchFrames: 1400 } }));
   await writeFile(join(directory, "gameplay-summary.json"), JSON.stringify({ fps: 24, gameplayFlips: 20 }));
@@ -230,6 +230,7 @@ test("desktop summary and replay-window use the same endpoints even with a faste
   assert.equal(result.gameplayDraws, 672000);
   assert.equal(result.gameplayWindow.msPerFrame.unobserved, 2);
   assert.equal(result.introStartFlip, 1790);
+  assert.equal(result.introSetupFlip, 1300);
   assert.equal(result.earlyDelivery.matched, 50);
   assert.equal(result.strictAotVerified, true);
   assert.match(result.fpsSource, /desktop/);

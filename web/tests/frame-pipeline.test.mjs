@@ -81,6 +81,30 @@ test("the signal worker's earlier activity excludes peers and nested waits", () 
   assert.equal(line.firstReadyStoreToReturnMs.mean, 1.75);
 });
 
+test("publisher window matches CPU flip filters and keeps the producer time disjoint", () => {
+  const result = fixture();
+  result.pipeline.events.push(
+    ["fifoEmpty", 0, 7000, 15200, 0, 0, 0], ["RSX notify", 11, 15000, 15000, 10, 0, 0],
+    ["PPU slice", 11, 2000, 18400, 0, 0, 0], ["PPU usleep", 11, 9300, 13200, 1, 0, 0],
+    ["PPU park", 11, 11800, 12300, 1, 0, 0]);
+  // The monotonic boundaries are both 10 ms apart. The CPU profile uses
+  // host timestamps to select, then clips the span at the monotonic flip.
+  result.flipTimings[2].hostTimeMs += 30;
+  const select = options => pipelineReport(result, {
+    pipeline: true, fifoPublisher: 11, ...options,
+  }).summary.publisherWindow;
+  const slow = select({ minFlipMs: 10 });
+  assert.equal(slow.selectedFlips, 1);
+  assert.equal(slow.publishingFlips, 1);
+  assert.deepEqual(slow.totalMs, { interval: 5, queueWait: 0, park: .5, timer: 2.7,
+    hle: 0, slice: 1.8, unclassified: 0 });
+  assert.equal(select({ maxFlipMs: 10 }).totalMs.interval, 3);
+  assert.equal(select({ minFlipMs: 40 }).perPublishingFlipMs.interval, null);
+  assert.throws(() => select({ fifoPublisher: 12 }), /No FIFO notifications/);
+  result.pipeline.dropped = 1;
+  assert.throws(() => select({}), /complete pipeline/);
+});
+
 test("queue wakes use both the queue ID and the scheduled PPU", () => {
   const result = fixture();
   result.pipeline.events.push(["PPU queue wait", 19, 2000, 16000, 8, 19, 0],

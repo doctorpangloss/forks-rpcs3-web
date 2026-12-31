@@ -75,6 +75,22 @@ namespace utils::frame_timing
 			scope(const char* name, word thread, word key, word value = 0, word site = 0, double threshold_us = 0)
 				: sample{name, thread, enabled() ? now_us() : 0, 0, key, value, site}, threshold(threshold_us) {}
 			scope(const scope&) = delete;
+			// Long-running producers can straddle either end of the profile.
+			// Publish completed portions while the ring is active. Never infer
+			// time before the first observation or charge a short span twice.
+			void checkpoint(word next_key)
+			{
+				if (!enabled()) return;
+				const double time = now_us();
+				if (sample.begin)
+				{
+					if (time - sample.begin < threshold) return;
+					sample.end = time;
+					record(sample);
+				}
+				sample.begin = time;
+				sample.key = next_key;
+			}
 			~scope()
 			{
 				if (!sample.begin) return;
