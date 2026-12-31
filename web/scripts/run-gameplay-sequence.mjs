@@ -142,6 +142,7 @@ if (!Number.isFinite(minimumFps) || minimumFps < 0 ||
 const diagnosticFlags = [
   "RPCS3_CPU_PROFILE", "RPCS3_TRACE", "RPCS3_FRAME_TIMING", "RPCS3_SPU_PROFILE_START_FLIP",
   "RPCS3_SPU_WAIT_SAMPLES", "RPCS3_CAPTURE_SPU_DMA", "RPCS3_MLAA_VERIFY_BUNDLE",
+  "RPCS3_PRESENTATION_IMAGE", "RPCS3_PRESENTATION_HASH_FRAME",
 ].filter(key => process.env[key] && process.env[key] !== "0");
 if (minimumFps > 0 && diagnosticFlags.length) {
   throw new Error(`FPS acceptance requires a timing run without ${diagnosticFlags.join(", ")}`);

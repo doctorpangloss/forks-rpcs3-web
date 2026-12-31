@@ -112,6 +112,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
     // Direct WebGPU posts these even with profiling disabled. Preserve the
     // producer clock so a delayed observer cannot create a fictitious GPU gap.
     const gpuCompletions = [];
+    let presentationPixels;
     const recorder = options.frameTiming === "pipeline"
       ? createFramePipeline(options.pipelineStart, options.pipelineEnd, options.pipelineWindowStart, options.pipelineWindowEnd) : undefined;
     const pipeline = recorder?.data;
@@ -224,7 +225,9 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       }
       if (event.data?.type === "runtime-presented") { presentedFrames += 1; return; }
       if (event.data?.type === "runtime-frame-hash") {
-        console.info("[rpcs3-frame-hash] " + JSON.stringify(event.data.hash));
+        const { pixels, ...hash } = event.data.hash;
+        if (pixels && hash.frame === options.presentationHashFrame) presentationPixels = base64Of(pixels);
+        console.info("[rpcs3-frame-hash] " + JSON.stringify(hash));
         return;
       }
       const { packetBuffers = [], ...eventWithoutPackets } = event.data ?? {};
@@ -390,6 +393,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
           }
           if (chromeFrameRaf) cancelAnimationFrame(chromeFrameRaf);
           const result = { flipTimings, chromeFrames, gpuCompletions, pipeline, timingDrops, workerErrors, ...firstResult, ...frames.at(-1), gpu, renderError, packetFixture, events, spuMissBase64, ppuProfileBase64, spuDispatchProfile, spuWasmSelftest, frames: requestedFrames > 1 || untilDraw ? frames : undefined };
+          if (presentationPixels) result.presentationPixels = presentationPixels;
           // The returned result retains detailed evidence. Duplicating thousands of
           // frame records and base64 pixels into a DOM text node creates a large
           // transient allocation precisely when a long device run finishes.
@@ -469,6 +473,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         frame: wantsCapture ? requestedFrames - 1 : undefined,
         every: wantsCapture ? (options.readback === true || untilDraw ? 1 : captureEvery) : undefined,
         hashFrame: options.presentationHashFrame,
+        image: options.presentationImage === true,
       } : undefined,
       reuse,
       fixture,

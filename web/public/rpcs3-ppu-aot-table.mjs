@@ -93,7 +93,7 @@ export async function loadPpuAotBundle({
   if ((!runtimeManifest && !ps3recompManifest) || !Array.isArray(manifest.parts)) {
     throw new Error("unsupported PPU AOT manifest");
   }
-  const { descriptors, compiled, compileMs } = await bundle.compile();
+  const { descriptors, compiled, compileMs, preparedInWorker } = await bundle.compile();
   log(`PPU AOT bundle: compiled ${compiled.length} parts in ${Math.round(compileMs)} ms`);
 
   const table = mainInstance.exports.__indirect_function_table;
@@ -268,7 +268,7 @@ export async function loadPpuAotBundle({
     return {
       parts: parts.length, blocks: blockCount, tableBase, tableSize: load.tableSize, spanStats,
       sha1: typeof manifest.sha1 === "string" ? manifest.sha1 : null,
-      bindings: load.bindings, compileMs, populateMs: registerMs, prebuilt: true,
+      bindings: load.bindings, compileMs, preparedInWorker, populateMs: registerMs, prebuilt: true,
       idleWorkersReady: ready.idleWorkersReady, idleWorkers: ready.idleWorkers,
       workersReady: ready.workersReady, workersSent: ready.workersSent,
       skippedRelocatable: manifest.parts.length - descriptors.length,
@@ -323,6 +323,7 @@ export async function loadPpuAotBundle({
     tableBase,
     tableSize: load.tableSize,
     compileMs,
+    preparedInWorker,
     populateMs,
     idleWorkersReady: ready.idleWorkersReady,
     idleWorkers: ready.idleWorkers,

@@ -5,6 +5,28 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
+test("pad comparison separates applied changes, guest reports, missing samples and timing", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "rpcs3-pad-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const browser = join(directory, "gameplay-summary.json"), native = join(directory, "native-flips.json");
+  function change(frame, leftX = 128, delay = 0) {
+    const requested = { frame, leftX, leftY: 128, rightX: 128, rightY: 128, digital1: 0, digital2: 0 };
+    return { requested, appliedFrame: frame, firstReport: { ...requested, frame: frame + delay } };
+  }
+  const actual = [change(4), change(5, 128, 1), change(7), change(7, 255), change(9, 128, 2), change(10)];
+  actual[2].firstReport.leftY = 0;
+  const reference = [change(5), change(6), change(7), change(7, 255), change(9)];
+  await writeFile(native, JSON.stringify({ padDelivery: reference }));
+  await writeFile(browser, JSON.stringify({ result: { shutdown: { padDelivery: actual } } }));
+  const run = () => JSON.parse(execFileSync(process.execPath, [new URL("./query-profile.mjs", import.meta.url).pathname,
+    browser, "--pad-reference", native, "--gameplay-start-flip", "5", "--gameplay-end-flip", "10"], { stdio: "pipe" }));
+  assert.deepEqual(run(), { actual: 4, reference: 5, scheduledMatches: 4, appliedAtSameFlip: 4,
+    matchingReports: 2, matchingReportTimes: 1, differentReports: 1, missingReports: 1, differentSchedule: 1,
+    firstDifference: { reference: reference[1] } });
+  await writeFile(native, "{}");
+  assert.throws(run, /Pad delivery missing/);
+});
+
 test("SPU source attribution starts at the sampled function and never bills its parent twice", async t => {
   const directory = await mkdtemp(join(tmpdir(), "rpcs3-spu-owners-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

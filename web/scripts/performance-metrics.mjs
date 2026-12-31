@@ -36,6 +36,31 @@ function drawDistribution(first, last, frames) {
   return { drawDistribution: { samples, distinct: counts.size, common } };
 }
 
+// Group only adjacent guest flips with usable cumulative counters. A new
+// pipeline can overlap several CPU and GPU stages. This measures coincidence,
+// not the time spent in the pipeline creation API.
+function pipelineIntervals(first, last, frames) {
+  const samples = new Map();
+  for (const frame of frames) {
+    const id = frame.emuFlipId;
+    if (!Number.isSafeInteger(id) || id < first || id > last) continue;
+    samples.set(id, samples.has(id) ? null : frame);
+  }
+  const created = [], reused = [];
+  for (const [id, frame] of samples) {
+    const previous = samples.get(id - 1);
+    const a = previous?.directStats?.pipelines, b = frame?.directStats?.pipelines;
+    if (!Number.isSafeInteger(a) || !Number.isSafeInteger(b) || a < 0 || b < a) continue;
+    const ms = frame.hostTimeMs - previous.hostTimeMs;
+    if (Number.isFinite(ms) && ms > 0) (b > a ? created : reused).push(ms);
+  }
+  if (!created.length && !reused.length) return {};
+  const describe = values => ({ ...gaps(values),
+    mean: values.length ? values.reduce((sum, x) => sum + x, 0) / values.length : null });
+  return { pipelineIntervalsMs: { withNewPipeline: describe(created), withoutNewPipeline: describe(reused),
+    unclassified: last - first - created.length - reused.length } };
+}
+
 // Queue completion callbacks use the RSX worker's own presentation sequence.
 // Neither its IDs nor the event delivery times are guest flip boundaries.
 function completionTiming(first, last, frames, completions) {
@@ -52,14 +77,15 @@ function completionTiming(first, last, frames, completions) {
   for (const frame of frames) {
     if (frame.emuFlipId <= previous.emuFlipId || frame.emuFlipId > last.emuFlipId) continue;
     if (frame.emuFlipId > previous.emuFlipId + 1 && frame.hostTimeMs > previous.hostTimeMs)
-      sparse.push({ from: previous.emuFlipId, to: frame.emuFlipId, start: previous.hostTimeMs, end: frame.hostTimeMs });
+      sparse.push({ from: previous.emuFlipId, to: frame.emuFlipId, start: previous.hostTimeMs, end: frame.hostTimeMs,
+        captureMs: frame.captureMs, roundTripMs: frame.hostTimings?.waitForPacketsMs, captureBatch: frame.captureBatch });
     previous = frame;
   }
   const longestBatches = sparse.sort((a, b) => (b.end - b.start) - (a.end - a.start)).slice(0, 5)
-    .map(({ from, to, start, end }) => {
+    .map(({ from, to, start, end, captureMs, roundTripMs, captureBatch }) => {
       const during = times.filter(c => c.hostTimeMs > start && c.hostTimeMs <= end);
       const boundaries = [start, ...during.map(c => c.hostTimeMs).sort((a, b) => a - b), end];
-      return { from, to, elapsedMs: end - start, completions: during.length,
+      return { from, to, elapsedMs: end - start, captureMs, roundTripMs, captureBatch, completions: during.length,
         longestQuietMs: boundaries.slice(1).reduce((max, t, i) => Math.max(max, t - boundaries[i]), 0) };
     });
   return { gpuCompletionGapsMs: { ...gaps(intervals), records: times.length,
@@ -109,6 +135,7 @@ export function replayTiming(first, last, frames, timings = [], callbacks = [], 
   }
   return { msPerFrame, ...drawDistribution(first.emuFlipId, last.emuFlipId, frames),
     ...completionTiming(first, last, frames, completions),
+    ...pipelineIntervals(first.emuFlipId, last.emuFlipId, frames),
     ...(callbackGaps.length && { notificationGapsMs: { ...gaps(callbackGaps), coalesced } }) };
 }
 

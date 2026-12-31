@@ -596,8 +596,7 @@ async function waitForFlip(timeoutMs) {
   if (frameCounterAddress && typeof Atomics.waitAsync === "function") {
     const heap = new Int32Array(module.HEAPU8.buffer);
     const result = Atomics.waitAsync(heap, frameCounterAddress >>> 2, expected, Math.max(1, timeoutMs));
-    if (result.async) await result.value;
-    return;
+    return result.async ? await result.value : result.value;
   }
   await new Promise((resolve) => setTimeout(resolve, 1));
 }
@@ -626,6 +625,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
   const packetSummaries = [];
   const packets = [];
   const captureStartedAt = performance.now();
+  let waitStartedAt, waitEndedAt, waitResult, tasksFinishedAt, batchSize;
   let packetDeadline = captureStartedAt + packetTimeoutMs;
   // Interactive presentation only wants the newest complete frame. Skip
   // older complete frames that queued while the page was busy; they are
@@ -652,6 +652,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
       // the host frame counter advanced (no packets to drain)
       const pending = pendingFlips();
       if (pending > 0) {
+        batchSize = pending;
         consumedFlips += pending;
         presentedSkips += pending - 1;
         flipPacketCount = 1;
@@ -683,8 +684,11 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     if (flipPacketCount !== 0) break;
     // Wait for the RSX thread's flip notification (bounded so pad messages
     // and status changes are still observed). This is not guest pacing.
-    await waitForFlip(Math.min(250, packetDeadline - performance.now()));
+    waitStartedAt = performance.now();
+    waitResult = await waitForFlip(Math.min(250, packetDeadline - waitStartedAt));
+    waitEndedAt = performance.now();
     await runHostTasks();
+    tasksFinishedAt = performance.now();
     const recompProgress = spuLlvmPool?.stats()?.recomp;
     if (recompProgress && recompProgress.modulesCompiled + recompProgress.modulesFailed < recompProgress.modulesRequested) {
       packetDeadline = Math.max(packetDeadline, performance.now() + packetTimeoutMs);
@@ -804,6 +808,9 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     introStart: introStart?.state,
     descriptorWatchActualFlip,
     captureMs,
+    captureBatch: batchSize > 1 ? { batchSize, waitResult,
+      lastWaitMs: waitEndedAt === undefined ? 0 : waitEndedAt - waitStartedAt,
+      hostTasksMs: tasksFinishedAt === undefined ? 0 : tasksFinishedAt - waitEndedAt } : undefined,
     workingSet: workingSet(),
     liveThreadNames: diagnostics ? module.ccall("rpcs3_web_live_thread_names", "string", [], []).split("\n").filter(Boolean) : undefined,
     threads: diagnostics ? module.ccall("rpcs3_web_thread_snapshot", "string", [], []) : "",
@@ -1672,6 +1679,7 @@ scope.addEventListener("message", async (event) => {
         log: (line) => { recordLog(line); console.log(line); },
       });
       startup.ppuTailCalls = ppuAotTable.spanStats;
+      startup.ppuLoadWorker = ppuAotTable.preparedInWorker;
       // Declare which exec module the startup bundle placed so a later exec
       // load is not mistaken for the placed module's own blocks.
       if (ppuAotTable?.sha1 && module._rpcs3_web_ppu_aot_declare_exec_module) {

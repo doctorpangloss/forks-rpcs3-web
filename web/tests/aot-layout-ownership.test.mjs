@@ -62,6 +62,86 @@ test('eager preparation compiles each EBOOT part once and still rejects a stale 
   }
 });
 
+test('a linked executable can transfer its compiled module once and release its loader', async () => {
+  const originalFetch = globalThis.fetch;
+  const originalWorker = globalThis.Worker;
+  const manifestUrl = 'https://rpcs3.test/ppu.json';
+  const bytes = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+  const module = new WebAssembly.Module(bytes);
+  const requests = [];
+  let delivery, terminations = 0;
+  globalThis.fetch = async input => {
+    if (String(input) === manifestUrl) return Response.json({
+      codegen: { linkPpuBranches: true }, parts: [{ url: 'main.wasm' }, { relocatable: true, url: 'prx.wasm' }],
+    });
+    requests.push(String(input));
+    return new Response(bytes, { headers: { 'Content-Type': 'application/wasm' } });
+  };
+  globalThis.Worker = class {
+    postMessage(url) {
+      assert.equal(url, 'https://rpcs3.test/main.wasm');
+      queueMicrotask(() => this.onmessage({ data: delivery }));
+    }
+    terminate() { terminations++; }
+  };
+  try {
+    delivery = { module };
+    const bundle = openAotBundle('PPU', manifestUrl, { eager: true });
+    const first = await bundle.compile();
+    assert.equal(first.compiled[0], module);
+    assert.equal(first.preparedInWorker, true);
+    assert.equal(first, await bundle.compile());
+    assert.equal(terminations, 1);
+    assert.deepEqual(requests, []);
+    delivery = { error: 'invalid PPU payload' };
+    await assert.rejects(openAotBundle('PPU', manifestUrl).compile(), /invalid PPU payload/);
+    assert.deepEqual(requests, []);
+    delivery = { unsupported: true };
+    const fallback = await openAotBundle('PPU', manifestUrl).compile();
+    assert.equal(fallback.preparedInWorker, false);
+    assert.ok(fallback.compiled[0] instanceof WebAssembly.Module);
+    assert.equal(terminations, 3);
+    assert.deepEqual(requests, ['https://rpcs3.test/main.wasm']);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalWorker === undefined) delete globalThis.Worker;
+    else globalThis.Worker = originalWorker;
+  }
+});
+
+test('linked PPU loading distinguishes clone restrictions from fetch and compilation failures', async () => {
+  const originalSelf = globalThis.self, originalFetch = globalThis.fetch;
+  const replies = [];
+  let cloneBlocked = false;
+  globalThis.self = { postMessage(message) {
+    if (cloneBlocked && message.module) throw new DOMException('unsupported transfer', 'DataCloneError');
+    replies.push(message);
+  } };
+  try {
+    await import('../public/rpcs3-ppu-load-worker.mjs');
+    const run = async (bytes, status = 200) => {
+      const data = 'https://rpcs3.test/main.wasm';
+      globalThis.fetch = async url => {
+        assert.equal(url, data);
+        return new Response(bytes, { status, headers: { 'Content-Type': 'application/wasm' } });
+      };
+      await globalThis.self.onmessage({ data });
+      assert.equal(replies.length, 1);
+      return replies.shift();
+    };
+    const valid = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0);
+    assert.ok((await run(valid)).module instanceof WebAssembly.Module);
+    assert.match((await run(null, 404)).error, /404/);
+    assert.ok((await run(valid.slice(0, 4))).error);
+    cloneBlocked = true;
+    assert.deepEqual(await run(valid), { unsupported: true });
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalSelf === undefined) delete globalThis.self;
+    else globalThis.self = originalSelf;
+  }
+});
+
 test('inline stores reject bundles without the write-notification ABI', async () => {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => Response.json({ codegen: { inlineWrites: true } });

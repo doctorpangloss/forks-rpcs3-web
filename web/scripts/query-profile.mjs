@@ -26,6 +26,7 @@
 //   node web/scripts/query-profile.mjs report.json --replay-options
 //   node web/scripts/query-profile.mjs report.json --debug-words --gameplay-start-flip 4601 --top 3
 //   node web/scripts/query-profile.mjs report.json --state-reference native-flips.json
+//   node web/scripts/query-profile.mjs gameplay-summary.json --pad-reference native-flips.json --gameplay-start-flip 3851 --gameplay-end-flip 4450
 //   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --descriptor-field-offset 0x98 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 3851 --gameplay-end-flip 9850 --window-flips 600
@@ -114,6 +115,10 @@ function parseArgs(argv) {
         throw new Error("--descriptor-get-pc requires an aligned SPU local-store PC");
       }
       opts.descriptorTimeline = true;
+    }
+    else if (a === "--pad-reference") {
+      opts.padReference = argv[++i];
+      if (!opts.padReference || opts.padReference.startsWith("--")) throw new Error("--pad-reference requires a replay report");
     }
     else if (a === "--state-reference") {
       opts.stateReference = argv[++i];
@@ -264,6 +269,50 @@ function summarizeDescriptorTimeline(data, result, opts) {
   }
   const matches = timeline.map(format).filter(event => !filter || filter.test(JSON.stringify(event)));
   return { records: timeline.length, matches: matches.length, events: matches.slice(-Math.max(1, opts.top)) };
+}
+
+// A scheduled pad change and the guest's first cellPadGetData report are
+// separate observations. Match by input frame and occurrence so missing
+// entries do not shift all subsequent comparisons.
+function comparePadDelivery(report, reference, { gameplayStartFlip: start, gameplayEndFlip: end }) {
+  const fields = ["digital1", "digital2", "leftX", "leftY", "rightX", "rightY"];
+  const same = (a, b) => fields.every(key => Number.isInteger(a[key]) && a[key] === b[key]);
+  function samples(data) {
+    const rows = data.padDelivery ?? data.flips?.padDelivery ?? data.result?.shutdown?.padDelivery;
+    if (!Array.isArray(rows)) throw new Error("Pad delivery missing. Enable RPCS3_TRACE_PAD_DELIVERY=1 on both replays.");
+    const records = new Map(), occurrences = new Map();
+    for (const row of rows) {
+      const frame = row.requested?.frame;
+      if (!Number.isSafeInteger(frame)) throw new Error("Invalid pad change frame");
+      if (frame < start || frame >= end) continue;
+      const index = occurrences.get(frame) ?? 0;
+      occurrences.set(frame, index + 1);
+      records.set(`${frame}.${index}`, row);
+    }
+    return records;
+  }
+  const actual = samples(report), expected = samples(reference);
+  const result = { actual: actual.size, reference: expected.size, scheduledMatches: 0, appliedAtSameFlip: 0,
+    matchingReports: 0, matchingReportTimes: 0, differentReports: 0, missingReports: 0, differentSchedule: 0 };
+  const delivered = row => Number.isSafeInteger(row.firstReport?.frame) && row.firstReport.frame <= end;
+  for (const key of new Set([...expected.keys(), ...actual.keys()])) {
+    const a = actual.get(key), b = expected.get(key);
+    if (!a || !b || !same(a.requested, b.requested)) result.differentSchedule++;
+    else {
+      result.scheduledMatches++;
+      if (Number.isSafeInteger(a.appliedFrame) && a.appliedFrame <= end && a.appliedFrame === b.appliedFrame)
+        result.appliedAtSameFlip++;
+      if (!delivered(a) || !delivered(b)) result.missingReports++;
+      else if (!same(a.firstReport, b.firstReport)) result.differentReports++;
+      else {
+        result.matchingReports++;
+        if (a.firstReport.frame === b.firstReport.frame) result.matchingReportTimes++;
+        continue;
+      }
+    }
+    result.firstDifference ??= { actual: a, reference: b };
+  }
+  return result;
 }
 
 function summarizeNativeReplayWindow(report, opts) {
@@ -1583,6 +1632,9 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
   const lastFlip = Number.isFinite(opts.gameplayEndFlip) ? opts.gameplayEndFlip : flipTimings.at(-1)?.emuFlipId;
   const timings = flipTimings.filter(t => t.emuFlipId >= firstFlip && t.emuFlipId <= lastFlip);
   console.log(JSON.stringify(summarizeRsxTimings({ firstFlip, lastFlip, timings, drops: timingDrops }, opts.top), null, 2));
+} else if (opts.padReference) {
+  const reference = JSON.parse(fs.readFileSync(opts.padReference, "utf8"));
+  console.log(JSON.stringify(comparePadDelivery(raw, reference, opts), null, 2));
 } else if (opts.reservationWaits) {
   const log = fs.readFileSync(opts.reservationWaits, "utf8");
   console.log(JSON.stringify(summarizeReservationWaits(raw.result ?? raw, log, opts), null, 2));

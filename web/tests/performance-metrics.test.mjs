@@ -42,8 +42,21 @@ it("never fills missing timings with averages or reuses a notification count as 
   expect(replayTiming(undefined, undefined, [])).toEqual({});
 });
 
+it("associates first pipeline use only with adjacent flips and monotonic counters", () => {
+  const frames = [[0, 0, 4], [1, 120, 5], [2, 160, 5], [4, 340, 8], [5, 425, 1],
+    [6, 455, 1], [6, 455, 2], [7, 500, 3]].map(([emuFlipId, hostTimeMs, pipelines]) =>
+    ({ emuFlipId, hostTimeMs, directStats: { pipelines } }));
+  expect(replayTiming(frames[0], frames.at(-1), frames).pipelineIntervalsMs).toMatchObject({
+    withNewPipeline: { samples: 1, gapsOver100Ms: 1, mean: 120 },
+    withoutNewPipeline: { samples: 1, gapsOver100Ms: 0, mean: 40 },
+    unclassified: 5,
+  });
+});
+
 it("distinguishes a late observer from stalled GPU work without filling missing guest intervals", () => {
-  const frames = [{ emuFlipId: 22, hostTimeMs: 100 }, { emuFlipId: 26, hostTimeMs: 350 },
+  const frames = [{ emuFlipId: 22, hostTimeMs: 100 }, { emuFlipId: 26, hostTimeMs: 350,
+    captureMs: 248, hostTimings: { waitForPacketsMs: 249 },
+    captureBatch: { batchSize: 4, lastWaitMs: 41, waitResult: "ok", hostTasksMs: 207 } },
     { emuFlipId: 28, hostTimeMs: 550 }];
   const done = [[88, 80], [89, 130], [90, 190], [91, 250], [93, 310], [94, 560]]
     .map(([frame, hostTimeMs]) => ({ frame, hostTimeMs }));
@@ -51,7 +64,8 @@ it("distinguishes a late observer from stalled GPU work without filling missing 
   expect(result.msPerFrame).toMatchObject({ samples: 0, unobserved: 6 });
   expect(result.gpuCompletionGapsMs).toMatchObject({
     records: 4, samples: 2, nonconsecutive: 1, max: 60, longestBatches: [
-      { from: 22, to: 26, elapsedMs: 250, completions: 4, longestQuietMs: 60 },
+      { from: 22, to: 26, elapsedMs: 250, completions: 4, longestQuietMs: 60, captureMs: 248,
+        roundTripMs: 249, captureBatch: { batchSize: 4, lastWaitMs: 41, waitResult: "ok", hostTasksMs: 207 } },
       { from: 26, to: 28, elapsedMs: 200, completions: 0, longestQuietMs: 200 },
     ],
   });

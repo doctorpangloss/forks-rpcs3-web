@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -8,11 +8,77 @@ import { fileURLToPath } from "node:url";
 
 const compiler = process.env.RPCS3_PS3RECOMP ??
   fileURLToPath(new URL("../../build-rpcs3-native/bin/ps3recomp", import.meta.url));
-const available = existsSync(compiler) && ["llvm-mc-22", "ld.lld-22"].every(
+const available = Number(process.versions.node.split(".")[0]) >= 24 &&
+  existsSync(compiler) && ["llvm-mc-22", "ld.lld-22"].every(
   tool => spawnSync(tool, ["--version"]).status === 0);
 
+// Leave the host dispatch pages empty. Only a direct cross-object call can
+// reach the leaf and execute its slow load before returning to the host.
+function runLeaf(directory) {
+  const [filename] = readdirSync(directory).filter(path => path.endsWith(".wasm"));
+  const wasm = new WebAssembly.Module(readFileSync(join(directory, filename)));
+  const memory = new WebAssembly.Memory({ address: "i64", initial: 256n, maximum: 32768n, shared: true });
+  const table = new WebAssembly.Table({ address: "i64", initial: 4096n, element: "anyfunc" });
+  const checks = [];
+  let reads = 0, interrupt;
+  const { exports } = new WebAssembly.Instance(wasm, { env: {
+    memory, __indirect_function_table: table, __memory_base: 65536n, __table_base: 1n,
+    __check: (_thread, pc) => checks.push(Number(pc)),
+    rpcs3_web_vm_read32_raw: address => {
+      assert.equal(address, 0);
+      ++reads;
+      interrupt?.();
+      return 0x12345678;
+    },
+    __error: () => assert.fail("PPU error"),
+  }, "GOT.mem": { __rpcs3_guest_pages: new WebAssembly.Global({ value: "i64", mutable: true }, 0x600000n) } });
+  exports.__wasm_init_memory?.();
+  exports.__wasm_apply_data_relocs?.();
+  exports.__wasm_call_ctors?.();
+  const data = new DataView(memory.buffer);
+  let proc;
+  for (const name of Object.keys(exports).filter(name => name.startsWith("__ppu_blocks_"))) {
+    const base = 65536 + Number(exports[name].value);
+    for (let i = 0; i < data.getUint32(base, true); ++i) {
+      if (data.getUint32(base + 4 + i * 4, true) === 0x10010)
+        proc = table.get(BigInt(exports[name.replace("__ppu_blocks_", "__ppu_block_index_")](i)));
+    }
+  }
+  assert.equal(typeof proc, "function");
+  const thread = 0x200000;
+  const context = new BigUint64Array(memory.buffer, thread, 512);
+  const args = [0x400000n, BigInt(thread), 0n, 0x300000n, 0x11111111n, 0x22222222n, 0x33333333n];
+  proc(...args);
+  // Detect the actual ABI prefix independently of the host's ppu_thread size.
+  const gpr = context.indexOf(args[4]);
+  assert.ok(gpr >= 0);
+  // The vector file starts at the next 16-byte boundary after the FPRs.
+  const vr = Math.ceil((thread + gpr * 8 + 32 * 16) / 16) * 16;
+  const cia = vr + 32 * (16 + 1 + 1) + 20;
+  assert.equal(data.getUint32(cia, true), 0x10018);
+  proc(...args);
+  assert.equal(data.getUint32(cia, true), 0);
+  assert.deepEqual([...context.slice(gpr, gpr + 5)], [...args.slice(4), 1n, 0x78563412n]);
+  assert.equal(reads, 1);
+  assert.deepEqual(checks, []);
+  const output = [...context];
+  // Deliver a stop inside the slow load and resume at the interior PC.
+  context.fill(0n);
+  interrupt = () => context.fill(1n | (1n << 32n), 0, gpr);
+  proc(...args);
+  proc(...args);
+  assert.deepEqual(checks, [0x10018]);
+  assert.equal(data.getUint32(cia, true), 0x10018);
+  context.fill(0n, 0, gpr);
+  proc(...args);
+  assert.equal(data.getUint32(cia, true), 0);
+  assert.equal(context[gpr + 3], 1n);
+  assert.equal(reads, 2);
+  assert.deepEqual([...context], output);
+}
+
 test("link fixed PPU branches across LLVM shards without losing resumable blocks", {
-  skip: !available && "requires native ps3recomp and LLVM 22",
+  skip: !available && "requires Node 24+, native ps3recomp and LLVM 22",
 }, () => {
   const dir = mkdtempSync(join(tmpdir(), "ppu-branches-"));
   const run = (tool, args, input, status = 0) => {
@@ -42,6 +108,7 @@ test("link fixed PPU branches across LLVM shards without losing resumable blocks
       blr
       ${functions}
     leaf:
+      lwz 4,0(5)
       addi 3,3,1
       blr
       .section .opd,"aw"
@@ -62,6 +129,7 @@ test("link fixed PPU branches across LLVM shards without losing resumable blocks
     };
     const [blocks, parts, external] = build("control");
     const [linkedBlocks, linkedParts, calls] = build("linked", "--link-ppu-branches");
+    runLeaf(join(dir, "linked"));
     assert.ok(parts > 1, `expected multiple Wasm parts for ${blocks} blocks`);
     assert.equal(external, 0);
     assert.equal(linkedBlocks, blocks);

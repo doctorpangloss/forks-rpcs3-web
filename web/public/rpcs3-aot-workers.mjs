@@ -12,6 +12,34 @@ export function aotMemory(module, kind) {
   return { pointer, allocate };
 }
 
+// The runtime worker also handles controller input, proxy requests and flip
+// notifications. Let a short-lived worker own the stream for a single large
+// linked EBOOT. Only the immutable module crosses the boundary. No instance,
+// guest memory or table is created here.
+async function prepareLinkedPpu(url) {
+  if (typeof Worker !== "function") return;
+  let worker;
+  try {
+    worker = new Worker(new URL("./rpcs3-ppu-load-worker.mjs", import.meta.url),
+      { type: "module", name: "rpcs3-ppu-load" });
+  } catch {
+    return; // Nested workers may be unavailable on the current host.
+  }
+  try {
+    return await new Promise((resolve, reject) => {
+      worker.onerror = event => { event.preventDefault?.(); resolve(); };
+      worker.onmessageerror = () => resolve();
+      worker.onmessage = ({ data }) => {
+        if (data?.error) reject(new Error(data.error));
+        else resolve(data?.module instanceof WebAssembly.Module ? data.module : undefined);
+      };
+      worker.postMessage(url.href);
+    });
+  } finally {
+    worker.terminate();
+  }
+}
+
 // Only immutable Wasm modules can be prepared concurrently. The runtime still
 // validates its policy and HLE catalog and places SPU, then PPU, in one table.
 export function openAotBundle(kind, manifestUrl, { eager = false } = {}) {
@@ -29,17 +57,26 @@ export function openAotBundle(kind, manifestUrl, { eager = false } = {}) {
     // PRX parts carry segment-relative block names and are linked separately.
     const descriptors = ppu ? data.parts.filter(part => !part.relocatable) : data.parts;
     const compiled = new Array(descriptors.length);
+    let preparedInWorker = false;
     let next = 0;
     await Promise.all(Array.from({ length: Math.min(ppu ? 8 : 4, descriptors.length) }, async () => {
       while (next < descriptors.length) {
         const index = next++;
         const part = descriptors[index];
-        const response = await fetch(new URL(part.url, manifestUrl));
+        const url = new URL(part.url, manifestUrl);
+        if (ppu && descriptors.length === 1 && data.codegen?.linkPpuBranches === true) {
+          compiled[index] = await prepareLinkedPpu(url);
+          if (compiled[index]) {
+            preparedInWorker = true;
+            continue;
+          }
+        }
+        const response = await fetch(url);
         if (!response.ok) throw new Error(`${kind} AOT part ${part.url} fetch returned ${response.status}`);
         compiled[index] = await WebAssembly.compileStreaming(response);
       }
     }));
-    return { descriptors, compiled, compileMs: performance.now() - startedAt };
+    return { descriptors, compiled, compileMs: performance.now() - startedAt, preparedInWorker };
   });
   // Core startup can fail before a loader awaits the original promise.
   if (eager) compile().catch(() => {});

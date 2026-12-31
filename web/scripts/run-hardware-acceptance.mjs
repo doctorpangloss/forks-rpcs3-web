@@ -22,6 +22,7 @@ import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runti
 //   RPCS3_PACKET_CAPTURE_LEVEL=0..5   RPCS3_POOL_SIZE=12   RPCS3_CORE=release|profile|jspi
 //   RPCS3_PACKET_FIXTURE=/path/frame.wgpf.gz   RPCS3_CAPTURE_RGBA=1   RPCS3_CAPTURE_SHADERS=1
 //   RPCS3_PRESENTATION_HASH_FRAME=N   Hash raw BGRA output at presented frame N
+//   RPCS3_PRESENTATION_IMAGE=path     Save just that frame as a PPM for a visual comparison
 //   RPCS3_CPU_PROFILE=/path/run.cpuprofile   RPCS3_CPU_INTERVAL_US=10000   RPCS3_TRACE=/path/trace.json
 //   RPCS3_CPU_PROFILE_START_FLIP=4800   Begin CPU sampling after the first progress report at or beyond this flip
 //   RPCS3_FRAME_TIMING=1|waits   Collect per-flip RSX timings without per-draw timestamps
@@ -92,6 +93,8 @@ import { readFileSync } from "node:fs";
 import { mkdir, open, readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import path from "node:path";
+import { createHash } from "node:crypto";
+import { encodePresentationPpm } from "./presentation-ppm.mjs";
 import { gzipSync } from "node:zlib";
 import { hardwareChromeArgs, useChromeShm } from "./chrome-gpu.mjs";
 import { checkpointPreview } from "./replay-checkpoint.mjs";
@@ -120,6 +123,7 @@ const untilDraw = env.RPCS3_UNTIL_DRAW === "1";
 // a budget well past that to have a gameplay window at all.
 const frames = Math.max(1, Math.min(20_000, Number(env.RPCS3_FRAMES) || (untilDraw ? 3600 : 1)));
 const presentationHashFrame = env.RPCS3_PRESENTATION_HASH_FRAME === undefined ? undefined : Number(env.RPCS3_PRESENTATION_HASH_FRAME);
+if (env.RPCS3_PRESENTATION_IMAGE && !presentationHashFrame) throw new Error("A presentation image needs RPCS3_PRESENTATION_HASH_FRAME");
 if (presentationHashFrame !== undefined && (!Number.isInteger(presentationHashFrame) || presentationHashFrame < 1 || presentationHashFrame > frames)) {
   throw new Error("RPCS3_PRESENTATION_HASH_FRAME must be within the replay window");
 }
@@ -249,6 +253,7 @@ const startupMs = Math.max(1, Number(env.RPCS3_STARTUP_TIMEOUT_MS) || 90_000);
 const gpuMlaaMode = env.RPCS3_GPU_MLAA === "1" ? 1 : 0;
 const runOptions = {
   presentationHashFrame,
+  presentationImage: Boolean(env.RPCS3_PRESENTATION_IMAGE),
   completion,
   expectedVerdict,
   dispatchTimeoutMs: timeoutMs,
@@ -761,6 +766,18 @@ try {
   mlaaVerification = result.shutdown?.mlaaVerification ?? mlaaVerification;
   if (result.shutdown) delete result.shutdown.mlaaFramebufferCapture;
   const captureErrors = [];
+  if (env.RPCS3_PRESENTATION_IMAGE) {
+    const pixels = Buffer.from(result.presentationPixels ?? "", "base64");
+    delete result.presentationPixels;
+    if (presentationHash?.frame !== presentationHashFrame || !pixels.length ||
+        createHash("sha256").update(pixels).digest("hex") !== presentationHash.sha256) {
+      captureErrors.push("Missing or mismatched presentation image");
+    } else {
+      const file = path.resolve(env.RPCS3_PRESENTATION_IMAGE);
+      await writeFile(file, encodePresentationPpm({ ...presentationHash, pixels }), { flag: "wx" });
+      presentationHash.path = file;
+    }
+  }
   if (presentationHashFrame && (presentationHash?.frame !== presentationHashFrame || !/^[0-9a-f]{64}$/.test(presentationHash.sha256))) {
     captureErrors.push(`No presentation hash for frame ${presentationHashFrame}`);
   }
