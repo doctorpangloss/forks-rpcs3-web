@@ -129,11 +129,8 @@ namespace vm
 	extern std::array<std::atomic<u64>, 16384> g_web_flat_fast_write_4k;
 	void web_update_flat_rw_64k(u32 addr, u32 size) noexcept;
 	extern std::array<std::atomic<u32>, 4096> g_web_spu_waiter_addr;
-	// Exact active-waiter table alongside the 4096-slot hash filter so unrelated
-	// writes colliding on a slot skip reservation_notifier_notify in O(1).
-	static constexpr u32 web_spu_active_waiter_cap = 8;
-	extern std::array<std::atomic<u32>, web_spu_active_waiter_cap> g_web_spu_active_waiters;
-	extern std::atomic<u32> g_web_spu_active_waiter_overflow;
+	// Each SPU wait owns a page watch, a DMA pin in main memory and one
+	// reference to its notification slot, including colliding addresses.
 	void web_register_spu_active_waiter(u32 addr) noexcept;
 	void web_unregister_spu_active_waiter(u32 addr) noexcept;
 	extern std::atomic<u32> g_web_rsx_wait_raddr;

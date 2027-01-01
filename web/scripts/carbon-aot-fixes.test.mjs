@@ -17,13 +17,16 @@ test("WasmMaskedStore16 uses __rpcs3_guest_write_pages v128 fast path when inlin
   assert.match(body, /rpcs3_web_vm_write8_raw/, "must keep byte-lane slow-path fallback");
 });
 
-test("vm active-waiter table is declared alongside 4096-slot hash filter", () => {
+test("SPU event waits release the DMA pin before the last watch republishes writes", () => {
   const vmH = read("rpcs3/Emu/Memory/vm.h");
   const vmCpp = read("rpcs3/Emu/Memory/vm.cpp");
   const spuCpp = read("rpcs3/Emu/Cell/SPUThread.cpp");
-  assert.match(vmH, /g_web_spu_active_waiters/, "vm.h must declare g_web_spu_active_waiters");
-  assert.match(vmCpp, /web_register_spu_active_waiter/, "vm.cpp must define register helper");
-  assert.match(vmCpp, /web_unregister_spu_active_waiter/, "vm.cpp must define unregister helper");
+  assert.match(vmH, /g_web_spu_waiter_addr/);
+  assert.doesNotMatch(vmCpp, /g_web_spu_active_waiters/);
+  const release = vmCpp.slice(vmCpp.indexOf("void web_unregister_spu_active_waiter")).split("\n\t}")[0];
+  assert.match(release, /web_page_rsrv_epoch_inc - web_page_rsrv_waiter_inc[\s\S]+web_set_write_page_waiter\(addr, false\)/);
+  assert.match(vmCpp, /g_web_spu_waiter_addr\[web_spu_waiter_slot\(addr\)\]\.fetch_add\(1/);
+  assert.match(vmCpp, /g_web_spu_waiter_addr\[web_spu_waiter_slot\(addr\)\]\.fetch_sub\(1/);
   assert.match(spuCpp, /web_register_spu_active_waiter\(addr\)/, "SPUThread must register active waiter");
   assert.match(spuCpp, /web_unregister_spu_active_waiter\(addr\)/, "SPUThread must unregister active waiter");
 });

@@ -181,42 +181,32 @@ namespace vm
 		(void)size;
 #endif
 	}
-	std::array<std::atomic<u32>, web_spu_active_waiter_cap> g_web_spu_active_waiters{};
-	std::atomic<u32> g_web_spu_active_waiter_overflow{0};
 	std::atomic<u32> g_web_rsx_wait_raddr{0xffff'ffffu};
 	std::atomic<s32*> g_web_rsx_wait_ptr{nullptr};
 
 	void web_register_spu_active_waiter(u32 addr) noexcept
 	{
-		const u32 line = addr & -128u;
-		if (!line) return;
-		for (auto& entry : g_web_spu_active_waiters)
+		const u32 page = addr >> 12;
+		if (page < web_page_rsrv_pages)
 		{
-			u32 expected = 0;
-			if (entry.compare_exchange_strong(expected, line, std::memory_order_seq_cst, std::memory_order_relaxed))
-			{
-				return;
-			}
+			auto& state = g_web_page_rsrv_state[page];
+			web_dma_page::wait_for_put(state, state.fetch_add(web_page_rsrv_waiter_inc | web_page_rsrv_epoch_inc, std::memory_order_seq_cst));
 		}
-		g_web_spu_active_waiter_overflow.fetch_add(1, std::memory_order_seq_cst);
+		web_set_write_page_waiter(addr, true);
+		g_web_spu_waiter_addr[web_spu_waiter_slot(addr)].fetch_add(1, std::memory_order_seq_cst);
 	}
 
 	void web_unregister_spu_active_waiter(u32 addr) noexcept
 	{
-		const u32 line = addr & -128u;
-		if (!line) return;
-		for (auto& entry : g_web_spu_active_waiters)
+		g_web_spu_waiter_addr[web_spu_waiter_slot(addr)].fetch_sub(1, std::memory_order_release);
+		const u32 page = addr >> 12;
+		if (page < web_page_rsrv_pages)
 		{
-			if (entry.load(std::memory_order_relaxed) == line)
-			{
-				u32 expected = line;
-				if (entry.compare_exchange_strong(expected, 0, std::memory_order_release, std::memory_order_relaxed))
-				{
-					return;
-				}
-			}
+			g_web_page_rsrv_state[page].fetch_add(web_page_rsrv_epoch_inc - web_page_rsrv_waiter_inc, std::memory_order_release);
 		}
-		g_web_spu_active_waiter_overflow.fetch_sub(1, std::memory_order_release);
+		// The final watch republishes the PPU write pointer and bitmap. Drop
+		// this waiter's DMA pin first so the refresh sees the surviving owners.
+		web_set_write_page_waiter(addr, false);
 	}
 
 	[[gnu::noinline]] void web_notify_rsx_waiter() noexcept

@@ -2481,38 +2481,17 @@ namespace vm { void web_set_thread_rsrv_page(u32 new_raddr) noexcept; }
 
 struct spu_web_reservation_waiter
 {
-	u32 slot = umax;
-	u32 addr = 0;
+	const u32 addr;
 
-	explicit spu_web_reservation_waiter(u32 addr_) noexcept
+	explicit spu_web_reservation_waiter(u32 addr_) noexcept : addr(addr_)
 	{
-		if (addr_)
-		{
-			addr = addr_;
-			slot = vm::web_spu_waiter_slot(addr);
-			if ((addr >> 12) < vm::web_page_rsrv_pages)
-			{
-				auto& page = vm::g_web_page_rsrv_state[addr >> 12];
-				vm::web_dma_page::wait_for_put(page, page.fetch_add(vm::web_page_rsrv_waiter_inc | vm::web_page_rsrv_epoch_inc, std::memory_order_seq_cst));
-			}
-			vm::web_set_write_page_waiter(addr, true);
-			vm::web_register_spu_active_waiter(addr);
-			vm::g_web_spu_waiter_addr[slot].fetch_add(1, std::memory_order_seq_cst);
-		}
+		if (addr) vm::web_register_spu_active_waiter(addr);
 	}
 
+	spu_web_reservation_waiter(const spu_web_reservation_waiter&) = delete;
 	~spu_web_reservation_waiter() noexcept
 	{
-		if (slot != umax)
-		{
-			vm::g_web_spu_waiter_addr[slot].fetch_sub(1, std::memory_order_release);
-			vm::web_unregister_spu_active_waiter(addr);
-			vm::web_set_write_page_waiter(addr, false);
-			if ((addr >> 12) < vm::web_page_rsrv_pages)
-			{
-				vm::g_web_page_rsrv_state[addr >> 12].fetch_add(vm::web_page_rsrv_epoch_inc - vm::web_page_rsrv_waiter_inc, std::memory_order_release);
-			}
-		}
+		if (addr) vm::web_unregister_spu_active_waiter(addr);
 	}
 };
 
