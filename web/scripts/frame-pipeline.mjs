@@ -85,7 +85,11 @@ function producerTime(events, threadWindows, categories) {
 
 const ppuStates = {
   queueWait: e => e.name === "PPU queue wait", park: e => e.name === "PPU park",
-  timer: e => e.name === "PPU usleep", hle: e => e.name === "PPU HLE", slice: e => e.name === "PPU slice",
+  timer: e => e.name === "PPU usleep",
+  // Short HLE calls have no parent span. Count a recorded wake as HLE
+  // even then, using the same union when its enclosing call is present.
+  hle: e => e.name === "PPU HLE" || e.name === "PPU ready notify",
+  slice: e => e.name === "PPU slice",
 };
 
 // Presentation and queue completion can overlap several frame intervals.
@@ -216,6 +220,29 @@ function schedulerStats(byName, thread, top, start, stop, dropped, publishing, f
   }
   return { timers: ranked(timers), parks: ranked(parks),
     polls: [...polls.values()].sort((a, b) => b.count - a.count).slice(0, top) };
+}
+
+// Group the synchronous notify instructions by publisher and workload.
+// The Wasm return value counts workers taken off the wait queue. It cannot
+// identify which worker ran next, or which job consumed a publication.
+function readyNotifications(events, beforeDispatch, start, stop, frames, top) {
+  const groups = new Map();
+  for (const e of events) {
+    if (e.begin < start || e.end > stop) continue;
+    const id = [e.thread, e.key, e.site].join("/");
+    if (!groups.has(id)) groups.set(id, { thread: hex(e.thread), address: hex(e.key), workload: e.site,
+      workersWoken: 0, wakeCounts: {}, calls: [] });
+    const group = groups.get(id);
+    group.calls.push(e);
+    group.workersWoken += e.value;
+    group.wakeCounts[e.value] = (group.wakeCounts[e.value] ?? 0) + 1;
+  }
+  const waits = [...beforeDispatch].sort((a, b) => a.begin - b.begin);
+  return [...groups.values()].map(({ calls, ...row }) => ({
+    ...row, durationMs: stats(calls.map(duration)),
+    msPerFrame: ms(covered(calls, start, stop) / frames),
+    beforeSignalJobMsPerFrame: ms(covered(intersectWindows(calls, waits), start, stop) / frames),
+  })).sort((a, b) => b.msPerFrame - a.msPerFrame || b.durationMs.count - a.durationMs.count).slice(0, top);
 }
 
 // Both ready-count banks occupy the first reservation line of CellSpurs.
@@ -427,6 +454,7 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
     eventWait: e => e.name === "SPU event wait", otherJob: isManaged, mlaa: isJob,
   });
   const reservationWaits = reservationStats(byName, beforeDispatch, top);
+  const readyNotifies = readyNotifications(byName.get("PPU ready notify") ?? [], beforeDispatch, start, stop, frames.length, top);
   const workloadStores = new Map();
   for (const store of byName.get("PPU ready count") ?? []) {
     const key = identity(store.key, store.site);
@@ -511,7 +539,7 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   }
   return {
     summary: { first, last, events: pipeline.events.length, dropped, complete: !dropped, maxQueueDepth, frameMs, releases, spansMs, longest,
-      jobsInWait, jobsInFifo, signalJobs, signalWorkerBeforeDispatchMs, reservationWaits, readyCounts,
+      jobsInWait, jobsInFifo, signalJobs, signalWorkerBeforeDispatchMs, reservationWaits, readyCounts, readyNotifies,
       hleInFifo, ppuHleByThread, fifoNotifications, queueWake, landmarks,
       ...(opts.pipeline && opts.fifoPublisher !== undefined &&
         { publisherWindow: publisherWindow(frames, flips, opts, dropped) }) },

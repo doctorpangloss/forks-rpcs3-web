@@ -9,6 +9,7 @@ export function pipelineHtml({ frames, events, links, summary }) {
   const flows = links.map(({ wait, signal, batch, job }) =>
     [wait.begin, wait.end, wait.key, signal.thread, signal.begin, batch[0]?.begin, job?.begin, job?.key]);
   const json = JSON.stringify({ frames, rows, flows, producers, stats: summary.frameMs.interval, dropped: summary.dropped,
+    notifications: summary.readyNotifies,
     ranks: [summary.jobsInFifo, summary.jobsInWait], mean: Object.fromEntries(Object.entries(summary.frameMs).map(([key, s]) => [key, s?.mean])) })
     .replaceAll("<", "\\u003c");
   return `<!doctype html><html lang="en"><meta charset="utf-8">
@@ -43,6 +44,11 @@ border:1px solid #617186;padding:10px 12px;border-radius:5px;font:12px/1.6 ui-mo
 <table><thead><tr><th>Image key</th><th>Calls</th><th>p95 per call</th><th>FIFO overlap / frame</th><th>Semaphore overlap / frame</th></tr></thead>
 <tbody id="jobs"></tbody></table>
 <small>Each ranking shows its leading jobs. A dash means the job was outside that list. Concurrent work may overlap a wait without causing it.</small></details>
+<details id="notifyPanel" hidden><summary>SPURS ready counts and worker wakes</summary>
+<table><thead><tr><th>PPU</th><th>SPURS</th><th>Workload</th><th>Notify calls</th><th>Woke none</th><th>Workers woken</th>
+<th>ms/frame</th><th>Before signal job (ms/frame)</th></tr></thead><tbody id="notifications"></tbody></table>
+<small>Each Wasm notify reports how many workers it woke. A worker can wake repeatedly.
+The last column counts time overlapping a renderer wait before the signaling job starts.</small></details>
 <div id="sample"></div>
 <div id="producer"></div>
 <div id="fifoCost" title="Only the notifying PPU during FIFO idle time before notification. Slice time excludes recorded waits and HLE. Unknown includes missing or truncated scopes."></div>
@@ -54,7 +60,7 @@ The browser lane shows animation callbacks that observed a new presentation. Ove
 <div id="tip" hidden></div></main><script>(${viewer.toString()})(${json})</script></html>`;
 }
 
-function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean }) {
+function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean, notifications = [] }) {
   const el = id => document.getElementById(id);
   const ms = v => (v / 1000).toFixed(2);
   const hex = n => "0x" + n.toString(16);
@@ -63,7 +69,8 @@ function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean })
     present: "#7caceb", submit: "#78d2eb", "SPU command": "#d4b4ff", "SPU signal": "#ffebaa",
     "RSX notify": "#e5bffd", "WebGPU queue": "#8da5f3", "rAF observation": "#eef6ff",
     "SPU event wait": "#647a91", "PPU queue wait": "#647a91", "PPU SPURS flag": "#70869c",
-    "PPU ready count": "#68e4cb", "LV2 wake": "#ffebaa", "LV2 runnable": "#ffebaa", "PPU usleep": "#ccabed",
+    "PPU ready count": "#68e4cb", "PPU ready notify": "#43bad5",
+    "LV2 wake": "#ffebaa", "LV2 runnable": "#ffebaa", "PPU usleep": "#ccabed",
     "PPU park": "#758496", "PPU HLE": "#66cfb6", "PPU slice": "#537898", "PPU flip": "#faf0b8" };
   const start = frames[0].begin, end = frames.at(-1).end;
   const peak = frames.reduce((a, b) => a.interval >= b.interval ? a : b);
@@ -223,6 +230,14 @@ function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean })
     " ms   ·   p99 " + stats.p99 + " ms   ·   " + dropped + " dropped events";
   el("mean").textContent = "SPU jobs and frame averages   ·   FIFO idle " + mean.fifo.toFixed(2) +
     " ms   ·   Semaphore waits " + mean.semaphore.toFixed(2) + " ms   ·   Present " + mean.present.toFixed(2) + " ms";
+  for (const group of notifications) {
+    el("notifyPanel").hidden = false;
+    const row = el("notifications").insertRow();
+    for (const value of [group.thread, group.address, group.workload, group.durationMs.count,
+      group.wakeCounts[0] ?? 0, group.workersWoken, group.msPerFrame, group.beforeSignalJobMsPerFrame]) {
+      row.insertCell().textContent = value;
+    }
+  }
   const buttons = new Map();
   for (const job of ranks.flat()) {
     if (buttons.has(job.key)) continue;
@@ -275,6 +290,8 @@ function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean })
     tip.textContent = (symbol || name) + "   " + ms(finish - begin) + " ms\n" + ms(begin - frames[index].begin) +
       " ms from frame start\nWorker " + hex(id) + "   Key " + hex(key) + "\nValue " + hex(value) + "   Site " + hex(site);
     if (name === "PPU usleep") tip.textContent += "\nRequested " + value + " µs   Effective " + site + " µs";
+    if (name === "PPU ready notify") tip.textContent += "\nWorkload " + site + "   Workers woken " + value;
+    if (name === "PPU ready count") tip.textContent += "\nWorkload " + site + "   Ready count " + value;
     if (item.row[9] != null) tip.textContent += "\nBefore LV2 wake " + ms(item.row[9] - begin) +
       " ms   Runnable to resume " + ms(finish - item.row[9]) + " ms";
     tip.style.left = Math.max(0, Math.min(innerWidth - tip.offsetWidth - 4, e.clientX + 12)) + "px";

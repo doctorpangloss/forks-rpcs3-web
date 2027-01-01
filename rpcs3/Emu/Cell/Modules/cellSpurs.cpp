@@ -5,7 +5,9 @@
 #include "Emu/Cell/PPUModule.h"
 #ifdef RPCS3_WEB
 #include "Emu/Cell/PPUAnalyser.h"
+#include "util/web_reservation_wait.hpp"
 #include <emscripten/emscripten.h>
+#include <optional>
 #endif
 #include "Emu/Cell/SPUThread.h"
 #include "Utilities/FrameTiming.h"
@@ -3127,6 +3129,13 @@ s32 cellSpursReadyCountStore(ppu_thread& ppu, vm::ptr<CellSpurs> spurs, u32 wid,
 		return CELL_SPURS_POLICY_MODULE_ERROR_STAT;
 	}
 
+#ifdef RPCS3_WEB
+	std::optional<web_wait::ready_publication> publication;
+	if (utils::frame_timing::pipeline::enabled()) [[unlikely]]
+	{
+		publication.emplace(ppu.id, spurs.addr(), wid);
+	}
+#endif
 	vm::light_op<true>(spurs->readyCount(wid), [&](atomic_t<u8>& v)
 	{
 		v.release(static_cast<u8>(value));

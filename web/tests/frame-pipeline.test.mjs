@@ -50,6 +50,36 @@ test("queue callback tracks reflect concurrency independent of flip parity", () 
   assert.deepEqual(data.events.filter(e => e.name === "WebGPU queue").map(e => e.slot), [0, 1, 2, 0]);
 });
 
+test("ready notifications keep wake counts, including zero, separate by writer and workload", () => {
+  const result = fixture();
+  assert.deepEqual(pipelineReport(result).summary.readyNotifies, []);
+  result.pipeline.events = result.pipeline.events.filter(e => e[0] !== "SPU job");
+  result.pipeline.events.push(["SPU job", 2, 12000, 12800, 37, 7, 0x4030],
+    ["PPU slice", 11, 7000, 13000, 0, 0, 0],
+    ["PPU HLE", 11, 9400, 12600, 42, 0, 0],
+    ["fifoEmpty", 0, 13000, 14900, 0, 0, 0],
+    ["RSX notify", 11, 14800, 14800, 0, 0, 0],
+    ["PPU ready notify", 11, 7500, 8500, 128, 0, 3],
+    ["PPU ready notify", 11, 9200, 9200, 128, 3, 3],
+    ["PPU ready notify", 11, 9500, 12500, 128, 2, 3],
+    ["PPU ready notify", 11, 13000, 13500, 128, 1, 4],
+    ["PPU ready notify", 12, 9500, 9900, 128, 1, 3],
+    ["PPU ready notify", 11, 11000, 11300, 256, 2, 3],
+    ["PPU ready notify", 11, 20000, 20001, 128, 8, 3]);
+  const { readyNotifies, fifoNotifications } = pipelineReport(result).summary;
+  assert.equal(fifoNotifications[0].duringSignalJobLeadMs.hle.mean, 3.1);
+  assert.equal(fifoNotifications[0].duringSignalJobLeadMs.slice.mean, 0.9);
+  assert.deepEqual(readyNotifies.map(r => [r.thread, r.address, r.workload, r.workersWoken]), [
+    ["0xb", "0x80", 3, 5], ["0xb", "0x80", 4, 1], ["0xc", "0x80", 3, 1], ["0xb", "0x100", 3, 2],
+  ]);
+  const [first, second] = readyNotifies;
+  assert.deepEqual(first.wakeCounts, { 0: 1, 2: 1, 3: 1 });
+  assert.equal(first.durationMs.count, 3);
+  assert.equal(first.msPerFrame, 2);
+  assert.equal(first.beforeSignalJobMsPerFrame, 1.5);
+  assert.equal(second.beforeSignalJobMsPerFrame, 0);
+});
+
 test("the signal worker's earlier activity excludes peers and nested waits", () => {
   const result = fixture();
   result.pipeline.events = result.pipeline.events.filter(e => e[0] !== "MLAA rows" && e[0] !== "SPU job");
@@ -290,13 +320,16 @@ test("standalone timeline supports frame selection and zoom", { skip: !process.e
   page.on("pageerror", e => errors.push(e.message));
   const capture = fixture();
   capture.pipeline.events.push(["fifoEmpty", 0, 1000, 5700, 0, 0, 0],
+    ["PPU ready notify", 11, 5200, 5300, 128, 2, 3],
     ["PPU park", 11, 2000, 5000, 44, 32, 1], ["LV2 runnable", 8, 4700, 4700, 11, 0, 0],
     ["RSX notify", 11, 5500, 5500, 0, 0, 0], ["PPU usleep", 12, 3000, 4500, 44, 10, 100]);
   await page.setContent(pipelineHtml(pipelineReport(capture)));
+  assert.equal(await page.isVisible("#notifyPanel"), true);
+  assert.deepEqual(await page.locator("#notifications td").allTextContents(), ["0xb", "0x80", "3", "1", "0", "2", "0.05", "0"]);
   await page.click("#prev");
   assert.match(await page.textContent("#sample"), /Frame 6 /);
   assert.match(await page.textContent("#producer"), /PPU 0xb.*Before LV2 wake 2.70 ms.*Runnable to resume 0.30 ms/);
-  assert.match(await page.textContent("#fifoCost"), /PPU 0xb.*4.50 ms.*Sleep 0.00.*Park 3.00.*Unknown 1.50 ms/);
+  assert.match(await page.textContent("#fifoCost"), /PPU 0xb.*4.50 ms.*Sleep 0.00.*Park 3.00.*Unknown 1.40 ms/);
   const focused = await page.locator("#time").evaluate(canvas => canvas.height);
   await page.click("#focus");
   assert.ok(await page.locator("#time").evaluate(canvas => canvas.height) > focused);

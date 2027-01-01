@@ -12,6 +12,7 @@
 #include <emscripten/threading.h>
 #include "web_wait.hpp"
 #include "web_reservation_wait.hpp"
+#include "Utilities/FrameTiming.h"
 #endif
 
 #ifdef _MSC_VER
@@ -1495,7 +1496,16 @@ atomic_wait_engine::notify_all(const void* data)
 	// notifications drained by lv2_obj::notify_all or the PPU scheduler.
 	if (web_wait::reservations.contains(data))
 	{
-		__builtin_wasm_memory_atomic_notify(static_cast<int*>(const_cast<void*>(data)), 0x7fffffff);
+		auto* flag = static_cast<int*>(const_cast<void*>(data));
+		if (const auto* store = web_wait::ready_publication::current) [[unlikely]]
+		{
+			// The instruction returns how many waiters actually woke. A
+			// changed generation can also prevent a worker from parking.
+			utils::frame_timing::pipeline::scope wake("PPU ready notify", store->thread, store->address, 0, store->workload);
+			wake.sample.value = __builtin_wasm_memory_atomic_notify(flag, 0x7fffffff);
+			return;
+		}
+		__builtin_wasm_memory_atomic_notify(flag, 0x7fffffff);
 		return;
 	}
 #endif
