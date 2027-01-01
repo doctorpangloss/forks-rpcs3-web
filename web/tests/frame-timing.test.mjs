@@ -12,8 +12,9 @@ test('RSX phase totals follow flip boundaries and survive independent draining',
   writeFileSync(join(dir,'test.cpp'),`#include "Utilities/FrameTiming.h"
 #include <cassert>
 int main(){using namespace utils::frame_timing;
-start();add_phase_us(phase::submit,120);add_phase_us(phase::present,300);note_flip(7);
+start();add_phase_us(phase::submit,120);add_phase_us(phase::present,300);note_flip(7,587);
 auto first=drain();assert(first.frames.size()==1);assert(first.frames[0].phases_us[0]==120);assert(first.frames[0].phases_us[1]==300);
+assert(first.frames[0].draw_calls==587);
 add_phase_us(phase::submit,25);assert(drain().frames.empty());note_flip(9);auto second=drain();assert(second.frames[0].frame==2);assert(second.frames[0].vblank_count==9);assert(second.frames[0].phases_us[0]==25);assert(second.frames[0].phases_us[1]==0);
 enabled=false;{phase_scope scope(phase::submit);}assert(pending_phases[0]==0);
 start();note_flip(10);assert(drain().frames[0].phases_us[0]==0);

@@ -44,6 +44,15 @@ namespace vk
 		}
 	}
 
+	void instance::destroy_surface()
+	{
+		if (m_surface)
+		{
+			vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
+			m_surface = VK_NULL_HANDLE;
+		}
+	}
+
 	void instance::destroy()
 	{
 		if (!m_instance) return;
@@ -54,12 +63,7 @@ namespace vk
 			m_debugger = nullptr;
 		}
 
-		if (m_surface)
-		{
-			vkDestroySurfaceKHR(m_instance, m_surface, nullptr);
-			m_surface = VK_NULL_HANDLE;
-		}
-
+		destroy_surface();
 		vkDestroyInstance(m_instance, nullptr);
 		m_instance = VK_NULL_HANDLE;
 	}

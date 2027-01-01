@@ -12,6 +12,7 @@
 #include <QFileInfo>
 #include <QTimer>
 #include <QFile>
+#include <QSaveFile>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -837,7 +838,7 @@ int run_rpcs3(int argc, char** argv)
 	parser.addOption(QCommandLineOption("benchmark-state-frame", "Sample selected guest words at this flip.", "frame"));
 	parser.addOption(QCommandLineOption("benchmark-state-addresses", "Comma-separated guest word addresses for the state sample.", "addresses"));
 	parser.addOption(QCommandLineOption("benchmark-progress", "Write the current guest flip for profiling coordination.", "path"));
-	parser.addOption(QCommandLineOption("benchmark-report", "Write emulated flip timestamps on shutdown.", "path"));
+	parser.addOption(QCommandLineOption("benchmark-report", "Write emulated flip timestamps at the benchmark deadline or on exit.", "path"));
 	parser.addOption(QCommandLineOption(arg_fullscreen, "Run games in fullscreen mode. Only used when no-gui is set."));
 	const QCommandLineOption screen_option(arg_gs_screen, "Forces the emulator to use the specified screen for the game window.", "index", "");
 	parser.addOption(screen_option);
@@ -920,6 +921,14 @@ int run_rpcs3(int argc, char** argv)
 		if (!valid || !capture_frame || !parser.isSet("benchmark-report"))
 			report_fatal_error("benchmark-capture-frame requires a positive frame and benchmark-report");
 	}
+	int benchmark_duration = 0;
+	if (parser.isSet("benchmark-duration"))
+	{
+		bool valid = false;
+		benchmark_duration = parser.value("benchmark-duration").toInt(&valid);
+		if (!valid || benchmark_duration <= 0 || !parser.isSet("benchmark-report"))
+			report_fatal_error("benchmark-duration requires a positive duration and benchmark-report");
+	}
 	if (parser.isSet("benchmark-report"))
 	{
 		struct state_sample
@@ -960,27 +969,49 @@ int run_rpcs3(int argc, char** argv)
 		}
 		utils::frame_timing::start(capture_frame, state_frame, std::move(probe));
 		const auto output = parser.value("benchmark-report");
-		QObject::connect(app.data(), &QCoreApplication::aboutToQuit, [output, snapshot, state_frame, trace_pad_delivery]
+		const auto write_report = [output, snapshot, state_frame, trace_pad_delivery](bool deadline)
 		{
 			const auto batch = utils::frame_timing::drain();
+			const auto applied = injected_pad::applied();
+			const auto delivery = trace_pad_delivery ? injected_pad::delivery_report() : std::string{};
 			QJsonArray frames;
 			const double start = batch.frames.empty() ? 0 : batch.frames.front().time_us;
 			for (const auto& sample : batch.frames)
-				frames.append(QJsonObject{{"emuFlipId", static_cast<double>(sample.frame)}, {"elapsedMs", (sample.time_us - start) / 1000.0}, {"monotonicUs", sample.time_us}});
-			QFile file(output);
+				frames.append(QJsonObject{{"emuFlipId", static_cast<double>(sample.frame)}, {"elapsedMs", (sample.time_us - start) / 1000.0},
+					{"monotonicUs", sample.time_us}, {"drawCalls", static_cast<double>(sample.draw_calls)}});
+			QSaveFile file(output);
 			if (!file.open(QIODevice::WriteOnly)) { sys_log.error("Cannot write benchmark report"); return; }
 			QJsonObject report{{"schemaVersion", 2}, {"frames", frames}, {"dropped", static_cast<double>(batch.dropped)},
-				{"inputEntriesApplied", static_cast<double>(injected_pad::applied())}};
+				{"deadlineReached", deadline}, {"inputEntriesApplied", static_cast<double>(applied)}};
 			if (trace_pad_delivery)
-				report.insert("padDelivery", QJsonDocument::fromJson(QByteArray::fromStdString(injected_pad::delivery_report())).array());
+				report.insert("padDelivery", QJsonDocument::fromJson(QByteArray::fromStdString(delivery)).array());
 			if (state_frame)
 			{
 				const std::lock_guard lock(snapshot->mutex);
-				if (!snapshot->words.isEmpty())
+				if (!snapshot->words.isEmpty() && state_frame <= batch.frames.size() + batch.dropped)
 					report.insert("stateProbe", QJsonObject{{"emuFlipId", static_cast<double>(state_frame)}, {"debugWords", snapshot->words}});
 			}
-			file.write(QJsonDocument(report).toJson());
-		});
+			const auto json = QJsonDocument(report).toJson();
+			if (file.write(json) != json.size() || !file.commit())
+				sys_log.error("Cannot commit benchmark report");
+		};
+		const auto on_quit = QObject::connect(app.data(), &QCoreApplication::aboutToQuit, [write_report] { write_report(false); });
+		if (benchmark_duration)
+		{
+			QTimer::singleShot(benchmark_duration, Qt::PreciseTimer, app.data(), [on_quit, write_report]
+			{
+				// Drain once, before stopping LLVM workers. Teardown must neither
+				// add flips to the timed window nor overwrite it on aboutToQuit.
+				QObject::disconnect(on_quit);
+				write_report(true);
+				// Use the game window's exit handshake once the guest is running.
+				// RPCS3 still forces a stop if the guest ignores the request.
+				if (Emu.IsRunning())
+					Emu.GracefulShutdown(true, true);
+				else
+					Emu.Kill();
+			});
+		}
 	}
 	else if (parser.isSet("benchmark-state-frame") || parser.isSet("benchmark-state-addresses"))
 	{
@@ -1001,15 +1032,6 @@ int run_rpcs3(int argc, char** argv)
 					{"monotonicUs", utils::frame_timing::now_us()}}).toJson(QJsonDocument::Compact));
 		});
 		progress->start(500);
-	}
-
-	if (parser.isSet("benchmark-duration"))
-	{
-		bool valid = false;
-		const int duration = parser.value("benchmark-duration").toInt(&valid);
-		if (!valid || duration <= 0 || !parser.isSet("benchmark-report"))
-			report_fatal_error("benchmark-duration requires a positive duration and benchmark-report");
-		QTimer::singleShot(duration, app.data(), [] { Emu.Kill(); });
 	}
 
 	for (const auto& opt : parser.optionNames())

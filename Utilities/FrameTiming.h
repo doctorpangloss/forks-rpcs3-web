@@ -72,6 +72,7 @@ namespace utils::frame_timing
 		phase_times phases_us{};
 		semaphore_stalls semaphores{};
 		std::uint64_t vblank_count = 0;
+		std::uint32_t draw_calls = 0;
 	};
 
 	inline std::atomic<bool> enabled{false};
@@ -207,7 +208,7 @@ namespace utils::frame_timing
 	}
 
 	// Return a one-shot capture request after the configured guest flip.
-	inline bool note_flip(std::uint64_t vblank_count)
+	inline bool note_flip(std::uint64_t vblank_count, std::uint32_t draw_calls = 0)
 	{
 		if (!enabled.load(std::memory_order_acquire)) return false;
 		const double time = now_us();
@@ -219,7 +220,7 @@ namespace utils::frame_timing
 			++frame;
 			if (pipeline::first)
 				pipeline::active.store(frame >= pipeline::first - 1 && frame < pipeline::last, std::memory_order_release);
-			if (samples.size() < 60'000) samples.push_back({frame, time, pending_phases, pending_semaphores, vblank_count});
+			if (samples.size() < 60'000) samples.push_back({frame, time, pending_phases, pending_semaphores, vblank_count, draw_calls});
 			else ++dropped;
 			pending_phases = {};
 			pending_semaphores = {};

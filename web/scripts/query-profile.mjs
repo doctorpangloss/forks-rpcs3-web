@@ -373,8 +373,23 @@ function summarizeNativeReplayWindow(report, opts) {
   }
   const flips = closingFlip - openingFlip;
   const elapsedMs = (frames[close].monotonicUs - frames[open].monotonicUs) / 1000;
+  // Native RSX snapshots its per-flip draw count before resetting frame
+  // statistics. The opening flip supplies a timestamp only. Keep the same
+  // endpoints even if the selected window includes loading or a movie.
+  const thresholdPerFlip = Number.isFinite(opts.gameplayAnchorDpf) && opts.gameplayAnchorDpf > 0
+    ? opts.gameplayAnchorDpf : 300;
+  const measured = frames.slice(open + 1, close + 1);
+  const observed = measured.filter(s => Number.isSafeInteger(s.drawCalls) && s.drawCalls >= 0);
+  const heavy = observed.filter(s => s.drawCalls >= thresholdPerFlip);
+  const drawCount = observed.length === flips ? observed.reduce((sum, s) => sum + s.drawCalls, 0) : undefined;
   return {
     host: "native", openingFlip, closingFlip, flips, elapsedMs, fps: flips * 1000 / elapsedMs,
+    ...(observed.length && {
+      drawCount, drawsPerFlip: drawCount === undefined ? undefined : drawCount / flips,
+      firstHeavyDrawFlip: heavy[0]?.emuFlipId ?? null,
+      drawActivity: { thresholdPerFlip, observedIntervals: observed.length,
+        intervalsAtOrAboveThreshold: heavy.length, coverage: heavy.length / flips },
+    }),
     msPerFrame: { samples: intervals.length, p50: percentile(intervals, 0.5), p95: percentile(intervals, 0.95),
       p99: percentile(intervals, 0.99), mean: elapsedMs / flips },
     inputEntriesApplied: report.inputEntriesApplied,

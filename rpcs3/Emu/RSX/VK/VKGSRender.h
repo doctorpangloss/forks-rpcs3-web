@@ -214,6 +214,7 @@ public:
 	VKGSRender() noexcept : VKGSRender(nullptr) {}
 
 private:
+	void destroy_instance();
 	void prepare_rtts(rsx::framebuffer_creation_context context);
 
 	void close_and_submit_command_buffer(

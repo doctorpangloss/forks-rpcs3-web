@@ -794,7 +794,8 @@ VKGSRender::~VKGSRender()
 {
 	if (m_device == VK_NULL_HANDLE)
 	{
-		//Initialization failed
+		// Initialization can fail after the display is opened.
+		destroy_instance();
 		return;
 	}
 
@@ -886,12 +887,22 @@ VKGSRender::~VKGSRender()
 
 	// Device handles/contexts
 	m_swapchain->destroy();
-	m_instance.destroy();
+	destroy_instance();
+}
 
+void VKGSRender::destroy_instance()
+{
 #if defined(HAVE_X11) && defined(HAVE_VULKAN)
 	if (m_display_handle)
+	{
+		// Xlib can invoke driver callbacks while closing the display. Keep
+		// the Vulkan driver loaded until after those callbacks have run.
+		m_instance.destroy_surface();
 		XCloseDisplay(m_display_handle);
+		m_display_handle = nullptr;
+	}
 #endif
+	m_instance.destroy();
 }
 
 bool VKGSRender::on_access_violation(u32 address, bool is_writing)

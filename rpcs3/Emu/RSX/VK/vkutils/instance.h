@@ -49,6 +49,7 @@ namespace vk
 
 		~instance();
 
+		void destroy_surface();
 		void destroy();
 
 		void enable_debugging();

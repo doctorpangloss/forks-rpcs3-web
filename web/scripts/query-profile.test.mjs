@@ -116,6 +116,38 @@ test("report FPS prefers the runner summary and labels both windows", async t =>
   assert.match(result.fpsSource, /gameplay-summary\.json/);
 });
 
+test("native replay windows use per-flip draws without moving the timing endpoints", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "native-draws-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const report = join(directory, "native-flips.json");
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  async function read(draws, ...args) {
+    const frames = draws.map((drawCalls, i) => ({ emuFlipId: i + 1, monotonicUs: (i + 1) * 40_000, drawCalls }));
+    await writeFile(report, JSON.stringify({ schemaVersion: 2, frames }));
+    return JSON.parse(execFileSync(process.execPath, [query.pathname, report, "--replay-window",
+      "--gameplay-start-flip", "2", "--gameplay-end-flip", "4", ...args]));
+  }
+  const complete = await read([9999, 1, 300, 500, 777]);
+  assert.equal(complete.fps, 25);
+  assert.equal(complete.drawCount, 801);
+  assert.equal(complete.drawsPerFlip, 267);
+  assert.equal(complete.firstHeavyDrawFlip, 3);
+  assert.deepEqual(complete.drawActivity, {
+    thresholdPerFlip: 300, observedIntervals: 3, intervalsAtOrAboveThreshold: 2, coverage: 2 / 3,
+  });
+  const partial = await read([0, 300, null, 640], "--gameplay-anchor-dpf", "600");
+  assert.equal(partial.firstHeavyDrawFlip, 4);
+  assert.equal(partial.drawActivity.observedIntervals, 2);
+  assert.equal(partial.drawActivity.coverage, 1 / 3);
+  assert.equal(partial.drawCount, undefined);
+  const empty = await read([0, 1, 0, 1]);
+  assert.equal(empty.firstHeavyDrawFlip, null);
+  assert.equal(empty.drawActivity.coverage, 0);
+  const legacy = await read([undefined, undefined, undefined, undefined]);
+  assert.equal(legacy.fps, complete.fps);
+  assert.equal(legacy.drawActivity, undefined);
+});
+
 test("browser windows share counters, keep a partial tail and match single-window timings", async t => {
   const directory = await mkdtemp(join(tmpdir(), "rpcs3-browser-windows-"));
   t.after(() => rm(directory, { recursive: true, force: true }));

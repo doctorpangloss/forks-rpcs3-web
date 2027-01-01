@@ -2618,7 +2618,7 @@ namespace rsx
 
 		if (info.emu_flip)
 		{
-			if (utils::frame_timing::note_flip(vblank_count.load()))
+			if (utils::frame_timing::note_flip(vblank_count.load(), info.stats.draw_calls))
 			{
 				g_user_asked_for_frame_capture = true;
 				rsx_log.notice("Benchmark requested RSX capture at guest flip %u", utils::frame_timing::capture_frame);
