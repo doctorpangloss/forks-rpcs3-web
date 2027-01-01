@@ -258,6 +258,7 @@ static s32 join_before_exit(u64 arg)
 }
 
 static u32 start_order;
+static volatile u32 yield_steps[2];
 
 static s32 record_start(u64 arg)
 {
@@ -269,6 +270,21 @@ static s32 record_start(u64 arg)
 		check("RPCS3-DISPATCH/1 FAIL active-worker-count\n", workers, 1);
 	}
 	start_order = (start_order << 4) | (u32)arg;
+	if (arg == 1 || arg == 2)
+	{
+		// Two equal-priority fibers resume at the same PC with different
+		// stacks and TLS. Exercise repeated transfers across counter flushes.
+		const u32 self = (u32)arg - 1;
+		volatile u64 cookie = 0x123456789abcdef0ull ^ arg;
+		for (u32 i = 0; i < 160; ++i)
+		{
+			yield_steps[self] = i + 1;
+			check("RPCS3-DISPATCH/1 FAIL ready-yield\n", fiber_yield(), 0);
+			check("RPCS3-DISPATCH/1 FAIL ready-yield-stack\n", cookie == (0x123456789abcdef0ull ^ arg), 1);
+			check("RPCS3-DISPATCH/1 FAIL ready-yield-owner\n", fiber_self() == (self ? joining_fiber : exiting_fiber), 1);
+			check("RPCS3-DISPATCH/1 FAIL ready-yield-peer\n", yield_steps[self ^ 1] >= i + 1, 1);
+		}
+	}
 	return (s32)arg;
 }
 
@@ -430,6 +446,8 @@ void fixture_main(void)
 		fiber_create(running_scheduler, callback_fiber, record_entry, 3, 0, callback_stack, sizeof(callback_stack), NULL), 0);
 	check("RPCS3-DISPATCH/1 FAIL run-ready-order\n", fiber_run(running_scheduler), 0);
 	check("RPCS3-DISPATCH/1 FAIL priority-and-fifo-order\n", start_order, 0x312);
+	check("RPCS3-DISPATCH/1 FAIL first-yield-count\n", yield_steps[0], 160);
+	check("RPCS3-DISPATCH/1 FAIL second-yield-count\n", yield_steps[1], 160);
 	s32 ready_status = 0;
 	check("RPCS3-DISPATCH/1 FAIL collect-first-ready\n", fiber_join(exiting_fiber, &ready_status), 0);
 	check("RPCS3-DISPATCH/1 FAIL status-first-ready\n", ready_status, 1);

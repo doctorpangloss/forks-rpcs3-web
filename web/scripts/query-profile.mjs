@@ -806,6 +806,7 @@ function summarizeReportJson(data, opts) {
     spuInstructions: lastFrame?.spuInstructions ?? data.spuInstructionsTotal ?? data.workingSet?.spuInstructions ?? data.status?.spuInstructions,
     ppuDirectHleCalls: lastFrame?.ppuDirectHleCalls ?? data.ppuDirectHleCallsTotal ?? data.status?.ppuDirectHleCalls,
     ppuFirmwareHleCalls: lastFrame?.ppuFirmwareHleCalls ?? data.ppuFirmwareHleCallsTotal ?? data.status?.ppuFirmwareHleCalls,
+    linkFirmwareCalls: lastFrame?.linkFirmwareCalls ?? data.linkFirmwareCalls,
     spursTasksetHleCreations: lastFrame?.spursTasksetHleCreations ?? data.spursTasksetHleCreations,
     spursHandlerHleEntries: lastFrame?.spursHandlerHleEntries ?? data.spursHandlerHleEntries,
     spursTasksetAttributeHleCreations: lastFrame?.spursTasksetAttributeHleCreations ?? data.spursTasksetAttributeHleCreations,

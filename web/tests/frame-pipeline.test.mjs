@@ -105,6 +105,23 @@ test("publisher window matches CPU flip filters and keeps the producer time disj
   assert.throws(() => select({}), /complete pipeline/);
 });
 
+test("a publisher's waits during presentation are clipped to outstanding fences and separated from FIFO", () => {
+  const result = fixture();
+  result.pipeline.events.push(
+    ["fifoEmpty", 0, 1000, 3000, 0, 0, 0], ["RSX notify", 11, 2000, 2000, 10, 0, 0],
+    ["present", 0, 5000, 12000, 0, 0, 0], ["WebGPU queue", 0, 7500, 8000, 9, 0, 0],
+    ["PPU slice", 11, 0, 20000, 0, 0, 0], ["PPU usleep", 11, 8000, 11000, 55, 10, 10],
+    ["PPU park", 11, 9500, 10500, 55, 0, 0], ["PPU park", 12, 0, 20000, 0, 0, 0]);
+  const { frameMs, fifoNotifications: [ppu] } = pipelineReport(result).summary;
+  const overlap = ppu.duringPresentQueuePerFrameMs;
+  assert.deepEqual(overlap.interval, frameMs.queueInPresent);
+  assert.equal(overlap.interval.mean, 3.75);
+  assert.equal(overlap.timer.mean, 1);
+  assert.equal(overlap.park.mean, .5);
+  assert.equal(overlap.slice.mean, 2.25);
+  assert.equal(ppu.beforeNotifyPerFrameMs.interval.mean, .5);
+});
+
 test("queue wakes use both the queue ID and the scheduled PPU", () => {
   const result = fixture();
   result.pipeline.events.push(["PPU queue wait", 19, 2000, 16000, 8, 19, 0],

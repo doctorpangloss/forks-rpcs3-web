@@ -48,3 +48,21 @@ struct ppu_wasm_dispatch_context
 	}
 };
 static_assert(sizeof(ppu_wasm_dispatch_context) == 24);
+
+// A firmware call switches instances with an ordinary Wasm call. Only
+// return_call_indirect inside the original compiled instance is allowed
+// afterwards. A globally published lazy slot is not proof of local placement.
+namespace ppu_wasm_transfer
+{
+	constexpr bool can_enter(std::uint32_t index, bool placed, bool hook, std::uint32_t remaining)
+	{
+		return remaining >= 2 && index && index < ppu_wasm_slot::counter && placed && !hook;
+	}
+
+	inline bool can_resume(const ppu_wasm_dispatch_context& caller, std::uint32_t pc,
+		std::uint32_t bundled, bool hook, bool pending)
+	{
+		return pc && !(pc & 3) && bundled && bundled < ppu_wasm_slot::counter &&
+			caller.contains(bundled) && !hook && !pending;
+	}
+}

@@ -723,6 +723,7 @@ namespace
 	{
 		std::atomic<u64> key{0};
 		std::atomic<u64> hle{0}, guest{0}, transfers{0}, hle_ns{0};
+		std::atomic<u64> linked{0}, resumed{0}, firmware_ns{0};
 	};
 
 	std::array<import_sample, 2048> import_samples{};
@@ -838,6 +839,9 @@ void ppu_web_append_import_profile(std::string& report)
 			const u32 route = static_cast<u32>(key >> 32);
 			fmt::append(report, R"(%s{"fnid":%u,"hle":%u,"guest":%u,"transfers":%u,"hleNs":%u)",
 				first ? "" : ",", static_cast<u32>(key), slot.hle.load(), slot.guest.load(), slot.transfers.load(), slot.hle_ns.load());
+			if (slot.linked.load())
+				fmt::append(report, R"(,"linked":%u,"resumed":%u,"firmwareNs":%u)",
+					slot.linked.load(), slot.resumed.load(), slot.firmware_ns.load());
 			if (route == direct_abi_route)
 			{
 				fmt::append(report, R"(,"directAbi":true,"provider":{"module":"sysPrxForUser","fnid":%u})", static_cast<u32>(key));
@@ -2415,7 +2419,16 @@ bool ppu_web_stage_hle_transfer(ppu_thread& ppu, u32 continuation)
 	return true;
 }
 
-extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 return_pc)
+namespace
+{
+	struct staged_firmware_call
+	{
+		bool ready = false;
+		import_sample* sample = nullptr;
+	};
+}
+
+static u32 ppu_web_invoke_import(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 return_pc, staged_firmware_call& staged)
 {
 	using namespace fiber_firmware_abi;
 	if (!(target_pc & 0x80000000u) && fnid == call_on_stack_operation) [[unlikely]]
@@ -2764,11 +2777,12 @@ extern u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32
 		sample->transfers.fetch_add(1, std::memory_order_relaxed);
 	if (transfer.continuation)
 	{
-		// The hook has supplied the destination register state. Returning zero
-		// leaves the current Wasm frame and lets the dispatcher enter that state.
+		// Unwind the import's transfer and firmware scopes before running
+		// any guest code. The callee owns the entire register file now.
 		ppu.cia = transfer.continuation;
 		ppu.web_hle_actual = ppu.cia;
 		ppu.web_hle_after = ppu.cia;
+		staged = {true, sample};
 		return 0;
 	}
 	ppu.gpr[1] = saved_r1;
@@ -4589,6 +4603,107 @@ namespace
 		}
 		return ppu_web_is_hot_placed_here(tier);
 	}
+
+	// A staged import may use the already installed firmware on this worker.
+	// Keep the guest dispatch budget, instrumentation and table ownership of
+	// the outer chain. A nested transfer unwinds to the normal dispatch loop.
+	atomic_t<bool> g_link_firmware_calls{false};
+	struct firmware_caller
+	{
+		ppu_thread& ppu;
+		ppu_wasm_dispatch_context& context;
+		ppu_web_execution_counters& counters;
+		utils::frame_timing::pipeline::scope& slice;
+		u32& remaining;
+	};
+	thread_local firmware_caller* current_firmware_caller = nullptr;
+
+	struct firmware_caller_scope
+	{
+		firmware_caller* previous;
+		explicit firmware_caller_scope(firmware_caller* caller)
+			: previous(std::exchange(current_firmware_caller, caller)) {}
+		~firmware_caller_scope() { current_firmware_caller = previous; }
+	};
+
+	u32 run_staged_firmware(ppu_thread& ppu, import_sample* sample)
+	{
+		auto* caller = current_firmware_caller;
+		if (!caller || &caller->ppu != &ppu || ppu.state.load())
+			return 0;
+		const u32 pc = ppu.cia;
+		const auto* page = ppu_web_dispatch_page_fast(pc >> 16);
+		const u32 slot = (pc & 0xffff) >> 2;
+		if (!page || page->aot[slot].load(std::memory_order_acquire))
+			return 0;
+		const u32 index = page->tier_index(slot);
+		if (!ppu_wasm_transfer::can_enter(index, ppu_web_is_hot_placed_here(index),
+			page->hooks[slot].load(std::memory_order_acquire) != nullptr, caller->remaining))
+			return 0;
+
+		const auto span = ppu_web_instance_span(index);
+		if (!span.contains(index))
+			return 0;
+		const u64 seg0 = ppu_web_dispatch_seg0_fast(pc >> 16);
+		if (!seg0 || ppu.state.load())
+			return 0;
+
+		// Placement always goes through the dispatcher. Subsequent
+		// calls use an ordinary, bounded Wasm call.
+		// Carry the diagnostics forward, but never widen a table span.
+		firmware_caller_scope block_recursion(nullptr);
+		auto callee = caller->context;
+		callee.table_begin = span.table_begin;
+		callee.table_end = span.table_end;
+		--caller->remaining;
+		caller->counters.enter(pc, caller->slice);
+		caller->counters.compiled_entry();
+		const auto start = sample ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+		reinterpret_cast<ppu_web_aot_func_t>(static_cast<uptr>(index))(
+			ppu_web_aot_exec_base(), &ppu, seg0, &callee, ppu.gpr[0], ppu.gpr[1], ppu.gpr[2]);
+		if (sample)
+		{
+			const auto elapsed = std::chrono::steady_clock::now() - start;
+			sample->firmware_ns.fetch_add(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count(), std::memory_order_relaxed);
+			sample->linked.fetch_add(1, std::memory_order_relaxed);
+		}
+		caller->context.lr_write_pc = callee.lr_write_pc;
+		caller->context.lr_write_value = callee.lr_write_value;
+		caller->context.gpr11_write_pc = callee.gpr11_write_pc;
+		caller->context.gpr11_write_value = callee.gpr11_write_value;
+
+		// The scheduler may have selected a different fiber. Respect its
+		// committed CIA and register image, including a changed stack and TOC.
+		const u32 resume = ppu.cia;
+		const auto* dest = ppu_web_dispatch_page_fast(resume >> 16);
+		const u32 word = (resume & 0xffff) >> 2;
+		if (!dest || !ppu_wasm_transfer::can_resume(caller->context, resume,
+			dest->aot[word].load(std::memory_order_acquire), dest->hooks[word].load(std::memory_order_acquire) != nullptr,
+			!!ppu.state.load()))
+			return 0;
+		--caller->remaining;
+		caller->counters.enter(resume, caller->slice);
+		if (sample)
+			sample->resumed.fetch_add(1, std::memory_order_relaxed);
+		return resume;
+	}
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rpcs3_web_set_link_firmware_calls(u32 enabled)
+{
+	g_link_firmware_calls.release(enabled != 0);
+}
+
+extern "C" EMSCRIPTEN_KEEPALIVE u32 rpcs3_web_link_firmware_calls_enabled()
+{
+	return g_link_firmware_calls.load();
+}
+
+u32 ppu_web_direct_hle_fnid(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 return_pc)
+{
+	staged_firmware_call staged;
+	const u32 next = ppu_web_invoke_import(ppu, target_pc, fnid, return_pc, staged);
+	return staged.ready ? run_staged_firmware(ppu, staged.sample) : next;
 }
 
 extern void ppu_web_dump_last_blocks(const ppu_thread& ppu)
@@ -4773,6 +4888,8 @@ void ppu_thread::exec_task()
 #ifdef RPCS3_WEB
 	thread_local u32 tl_web_slice_count = 0;
 	u32 remaining_entries = (tl_web_slice_count < 16) ? (++tl_web_slice_count, 64u) : 65536u;
+	firmware_caller web_caller{*this, web_context, web_counters, slice, remaining_entries};
+	const bool web_can_link = g_link_firmware_calls.load() && !web_record_compiled_history && !web_descriptor_publish_pc && !web_profile_blocks;
 #endif
 	while (true)
 	{
@@ -4998,7 +5115,10 @@ void ppu_thread::exec_task()
 							cia = redirect;
 						}
 #else
-						reinterpret_cast<ppu_web_aot_func_t>(static_cast<uptr>(aot_index))(web_exec_base, this, entry_seg0, &web_context, gpr[0], gpr[1], gpr[2]);
+						{
+							firmware_caller_scope link(web_can_link && !entry_seg0 ? &web_caller : nullptr);
+							reinterpret_cast<ppu_web_aot_func_t>(static_cast<uptr>(aot_index))(web_exec_base, this, entry_seg0, &web_context, gpr[0], gpr[1], gpr[2]);
+						}
 #endif
 						if (profile_imports.load(std::memory_order_relaxed)) [[unlikely]]
 							record_chain_exit(*this, web_context);

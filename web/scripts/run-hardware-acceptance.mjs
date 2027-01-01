@@ -45,6 +45,7 @@ import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runti
 //   RPCS3_PPU_PER_PART_SPANS=1    Restrict tail calls to proven same-instance entries as on Safari
 //   RPCS3_SPURS_FIRMWARE_AOT=1     Use the offline firmware provider for cellSpurs exports
 //   RPCS3_FIBER_CONTEXT_HLE=0     Execute Cell Fiber context routines through guest AOT
+//   RPCS3_LINK_FIRMWARE_CALLS=1   Run staged firmware calls on the existing compiled chain
 //   RPCS3_SPU_SINGLE_BLOCK=1   Dispatch one compiled SPU entry at a time for fault isolation
 //   RPCS3_DIRECT_BIND_CACHE=1   Reuse direct-renderer WebGPU bind groups
 //   RPCS3_SPU_WGSL_MIN_PREFIX=32   Minimum guaranteed GPU instructions per dispatch (0 disables filtering)
@@ -307,6 +308,7 @@ const runOptions = {
     : undefined,
   spursFirmwareAot: env.RPCS3_SPURS_FIRMWARE_AOT === "1",
   fiberContextHle: env.RPCS3_FIBER_CONTEXT_HLE === "0" ? false : undefined,
+  linkFirmwareCalls: env.RPCS3_LINK_FIRMWARE_CALLS === undefined ? undefined : env.RPCS3_LINK_FIRMWARE_CALLS === "1",
   spuSingleBlock: env.RPCS3_SPU_SINGLE_BLOCK === "1",
   spuAotRegions: env.RPCS3_SPU_AOT_REGIONS !== "0",
   spuDispatchCache: env.RPCS3_SPU_DISPATCH_CACHE !== "0",

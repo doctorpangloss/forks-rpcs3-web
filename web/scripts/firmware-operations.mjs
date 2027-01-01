@@ -85,11 +85,12 @@ export function rankImportCalls(modules, profile, { search, top }) {
     return { ...call, candidates, ...(entries.length === 1 && { audit: firmwareOperation(entries[0]) }) };
   }).filter(row => !search || search.test([row.fnid, ...row.candidates, row.audit?.dependency].join(" ")));
   rows.sort((a, b) => (b.guest + b.hle) - (a.guest + a.hle) || a.fnid - b.fnid);
-  const sum = key => rows.reduce((n, row) => n + row[key], 0);
+  const sum = key => rows.reduce((n, row) => n + (row[key] ?? 0), 0);
   return { type: "rpcs3-observed-imports", dropped: profile.dropped, symbols: rows.length,
     unmatched: rows.filter(row => !row.candidates.length).length,
     ambiguous: rows.filter(row => row.candidates.length > 1).length,
-    hle: sum("hle"), guest: sum("guest"), transfers: sum("transfers"), calls: rows.slice(0, top) };
+    hle: sum("hle"), guest: sum("guest"), transfers: sum("transfers"),
+    linked: sum("linked"), resumed: sum("resumed"), firmwareNs: sum("firmwareNs"), calls: rows.slice(0, top) };
 }
 
 const fiberContextOperations = new Map([

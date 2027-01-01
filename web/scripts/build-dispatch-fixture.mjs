@@ -27,11 +27,12 @@ const memoryCheckpoint = process.argv[2] === "--memory-checkpoint";
 const checkpoint = libnetCheckpoint || memoryCheckpoint;
 const spursEventFlag = process.argv[2] === "--spurs-event-flag";
 const fiberScheduler = process.argv[2] === "--fiber-scheduler";
+const pagedFiber = fiberScheduler && process.argv[3] === "--paged-memory";
 const spuDmaFault = process.argv[2]?.startsWith("--spu-dma-fault=");
 const spuOnlyOutput = spuDmaFault ? process.argv[2].slice("--spu-dma-fault=".length)
   : process.argv[2]?.startsWith("--spu-only=") ? process.argv[2].slice("--spu-only=".length) : undefined;
-if (process.argv.length > 2 && (process.argv.length !== 3 || (!spuOnlyOutput && !gcmInvalidate && !gcmColorLoad && !checkpoint && !spursEventFlag && !fiberScheduler))) {
-  throw new Error("usage: build-dispatch-fixture.mjs [--gcm-invalidate | --gcm-color-load | --libnet-checkpoint | --memory-checkpoint | --spurs-event-flag | --fiber-scheduler | --spu-only=OUTPUT_DIRECTORY | --spu-dma-fault=OUTPUT_DIRECTORY]");
+if (process.argv.length > 2 && (process.argv.length !== (pagedFiber ? 4 : 3) || (!spuOnlyOutput && !gcmInvalidate && !gcmColorLoad && !checkpoint && !spursEventFlag && !fiberScheduler))) {
+  throw new Error("usage: build-dispatch-fixture.mjs [--gcm-invalidate | --gcm-color-load | --libnet-checkpoint | --memory-checkpoint | --spurs-event-flag | --fiber-scheduler [--paged-memory] | --spu-only=OUTPUT_DIRECTORY | --spu-dma-fault=OUTPUT_DIRECTORY]");
 }
 const outputRoot = spuOnlyOutput ? resolve(spuOnlyOutput) : join(repoRoot, "bin/test");
 const cacheBase = resolve(process.env.XDG_CACHE_HOME ?? join(homedir(), ".cache"));
@@ -91,7 +92,7 @@ if (gcmInvalidate || gcmColorLoad || checkpoint || spursEventFlag || fiberSchedu
   const name = checkpoint ? process.argv[2].slice(2) : gcmInvalidate ? "gcm-invalidate-tile" : gcmColorLoad ? "gcm-color-load" : spursEventFlag ? "spurs-event-flag" : "fiber-scheduler";
   const fixtures = join(webRoot, "public/fixtures");
   const elf = join(fixtures, `${name}.elf`);
-  const bundle = join(webRoot, "public/local-aot", name, libnetCheckpoint ? "ppu-m64-paged" : memoryCheckpoint ? "ppu-m64" : fiberScheduler ? "ppu-inline" : "ppu");
+  const bundle = join(webRoot, "public/local-aot", name, libnetCheckpoint || pagedFiber ? "ppu-m64-paged" : memoryCheckpoint ? "ppu-m64" : fiberScheduler ? "ppu-inline" : "ppu");
   const compiler = resolve(process.env.RPCS3_PS3RECOMP ?? join(repoRoot, "build-rpcs3-native/bin/ps3recomp"));
   mkdirSync(fixtures, { recursive: true });
   execFileSync(join(ps3dev, "ppu/bin/powerpc64-ps3-elf-gcc"), [
@@ -104,10 +105,11 @@ if (gcmInvalidate || gcmColorLoad || checkpoint || spursEventFlag || fiberSchedu
   execFileSync(join(ps3dev, "bin/sprxlinker"), [elf], { stdio: "inherit" });
   execFileSync(compiler, [
     "build", elf, "-o", bundle, "--return-dispatch", ...(fiberScheduler || gcmColorLoad || checkpoint ? ["--inline-writes"] : []),
-    ...(libnetCheckpoint ? ["--paged-memory"] : []),
+    ...(libnetCheckpoint || pagedFiber ? ["--paged-memory"] : []),
+    ...(pagedFiber ? ["--link-ppu-imports", "--link-ppu-branches", "--simd-ppu-spills", "--group-ppu-reads"] : []),
     "-j", process.env.RPCS3_FIXTURE_JOBS ?? "2",
   ], {
-    env: checkpoint ? { ...process.env, RPCS3_WASM64: "1" } : process.env,
+    env: checkpoint || pagedFiber ? { ...process.env, RPCS3_WASM64: "1" } : process.env,
     stdio: "inherit",
   });
   process.exit(0);

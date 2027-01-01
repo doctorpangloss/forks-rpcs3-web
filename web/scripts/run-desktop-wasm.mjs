@@ -178,6 +178,7 @@ function parseArgs(argv) {
     else if (a === "--spurs-handler-hle") opts.spursHandlerHle = true;
     else if (a === "--spurs-firmware-aot") opts.spursFirmwareAot = true;
     else if (a === "--no-fiber-context-hle") opts.fiberContextHle = false;
+    else if (a === "--link-firmware-calls" || a === "--no-link-firmware-calls") opts.linkFirmwareCalls = a === "--link-firmware-calls";
     else if (a === "--spu-single-block") opts.spuSingleBlock = true;
     else if (a === "--spu-wgsl-min-prefix" && argv[i + 1] !== undefined) opts.spuWgslMinPrefix = Number(argv[++i]);
     else if (a === "--spu-wait-samples") opts.spuWaitSamples = true;
@@ -710,6 +711,7 @@ async function main() {
       spursHandlerHle: opts.spursHandlerHle,
       spursFirmwareAot: opts.spursFirmwareAot,
       fiberContextHle: opts.fiberContextHle,
+      linkFirmwareCalls: opts.linkFirmwareCalls,
       spuSingleBlock: opts.spuSingleBlock,
       spuWgslMinPrefix: opts.spuWgslMinPrefix,
       spuProfileStartFlip: opts.spuProfileStartFlip,
@@ -1054,6 +1056,7 @@ async function main() {
       spursJobChainHleCreations: lastFrameResult.spursJobChainHleCreations,
       spursHandlerHleEntries: lastFrameResult.spursHandlerHleEntries,
       fiberContextHle: lastFrameResult.fiberContextHle,
+      linkFirmwareCalls: lastFrameResult.linkFirmwareCalls,
       spursHleInitializations: lastFrameResult.spursHleInitializations,
       spursHleFinalizations: lastFrameResult.spursHleFinalizations,
       spuAotDispatchesTotal: lastFrameResult.spuAotTable?.dispatches,
@@ -1201,6 +1204,10 @@ async function main() {
       strictAotError = [strictAotError, "The core did not disable Cell Fiber context HLE"].filter(Boolean).join(". ");
       report.ok = false;
     }
+    if (opts.linkFirmwareCalls !== undefined && report.linkFirmwareCalls !== Number(opts.linkFirmwareCalls)) {
+      strictAotError = [strictAotError, "Firmware continuation mode mismatch"].filter(Boolean).join(". ");
+      report.ok = false;
+    }
     if (opts.directRenderer) {
       report.webgpu.validationError = gpuError ?? null;
       if (gpuError) report.ok = false;
@@ -1276,6 +1283,7 @@ async function main() {
         spuInstructionsTotal: lastCompletedFrame?.spuInstructions ?? lastProgress?.spuInstructions,
         padScheduleApplied: lastCompletedFrame?.padScheduleApplied,
         fiberContextHle: lastCompletedFrame?.fiberContextHle,
+        linkFirmwareCalls: lastCompletedFrame?.linkFirmwareCalls,
         spursJobChainHleCreations: lastCompletedFrame?.spursJobChainHleCreations,
         spursHandlerHleEntries: lastCompletedFrame?.spursHandlerHleEntries,
         descriptorWatchActualFlip: lastCompletedFrame?.descriptorWatchActualFlip,

@@ -69,16 +69,35 @@ const ppuStates = {
   timer: e => e.name === "PPU usleep", hle: e => e.name === "PPU HLE", slice: e => e.name === "PPU slice",
 };
 
-// A frame may see multiple FIFO gaps, a gap crossing a flip, or no gap.
-// Use all frames as the denominator and only the producer lane until notify.
-// Keep these durations separate from full-frame PPU sleep and park totals.
-function publisherFrames(frames, events, thread, publishing) {
+// Presentation and queue completion can overlap several frame intervals.
+// Count the union of overlapping callbacks once, including nested fences.
+function intersectWindows(left, right) {
+  const windows = [];
+  for (let i = 0, j = 0; i < left.length && j < right.length;) {
+    const a = left[i], b = right[j];
+    const begin = Math.max(a.begin, b.begin), end = Math.min(a.end, b.end);
+    if (begin < end) {
+      const last = windows.at(-1);
+      if (last && last.end >= begin) last.end = Math.max(last.end, end);
+      else windows.push({ begin, end });
+    }
+    if (a.end <= b.end) i++;
+    else j++;
+  }
+  return windows;
+}
+
+// A frame may see multiple gaps, a gap crossing a flip, or no gap.
+// Use all frames as the denominator and only the publisher's lane.
+function publisherFrames(frames, events, thread, publishing, keepFifo = false) {
   const lane = events.filter(e => e.thread === Number(thread) && e.end > e.begin);
   const keys = ["interval", ...Object.keys(ppuStates), "unclassified"];
+  const rows = [];
   let firstGap = 0, next = 0, active = [];
   for (const f of frames) {
     const row = Object.fromEntries(keys.map(key => [key, 0]));
-    (f.fifoPublishers ??= {})[thread] = row;
+    rows.push(row);
+    if (keepFifo) (f.fifoPublishers ??= {})[thread] = row;
     active = active.filter(e => e.end > f.begin);
     while (next < lane.length && lane[next].begin < f.end) active.push(lane[next++]);
     while (firstGap < publishing.length && publishing[firstGap].end <= f.begin) ++firstGap;
@@ -91,7 +110,7 @@ function publisherFrames(frames, events, thread, publishing) {
       cursor = end;
     }
   }
-  return Object.fromEntries(keys.map(k => [k, stats(frames.map(f => f.fifoPublishers[thread][k]))]));
+  return Object.fromEntries(keys.map(k => [k, stats(rows.map(row => row[k]))]));
 }
 
 // Match the CPU profile's host-time selection exactly. Charge only the
@@ -429,11 +448,14 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
     if (last.begin > start && last.begin <= stop)
       owner.publishing.push({ thread: last.thread, begin: Math.max(start, idle.begin), end: last.begin });
   }
+  const presenting = intersectWindows(byName.get("present") ?? [], byName.get("WebGPU queue") ?? []);
   const fifoNotifications = Object.entries(fifoPublishers).map(([thread, info]) => ({
     thread, count: info.count, addresses: info.addresses, afterNotifyMs: stats(info.afterNotify),
     scheduler: schedulerStats(byName, thread, top, start, stop, dropped, info.publishing, frames.length),
     beforeNotifyMs: producerTime(visible, info.publishing, ppuStates),
-    beforeNotifyPerFrameMs: publisherFrames(frames, visible, thread, info.publishing),
+    beforeNotifyPerFrameMs: publisherFrames(frames, visible, thread, info.publishing, true),
+    // Concurrent activity is not necessarily a dependency on this fence.
+    duringPresentQueuePerFrameMs: publisherFrames(frames, visible, thread, presenting),
     // The RSX can also wait on an SPU while the PPU submits work for
     // another frame. Preserve the PPU lane during that interval. This
     // measures overlap and does not infer a dispatch from a ready store.

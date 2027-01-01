@@ -541,6 +541,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       faultGuestRanges: options.faultGuestRanges,
       spursFirmwareAot: options.spursFirmwareAot,
       fiberContextHle: options.fiberContextHle,
+      linkFirmwareCalls: options.linkFirmwareCalls,
       spuSingleBlock: options.spuSingleBlock,
       spuAotRegions: options.spuAotRegions,
       spuWgslMinPrefix: options.spuWgslMinPrefix,

@@ -300,6 +300,7 @@ async function captureDispatch(expectedVerdict = "", timeoutMs = 30_000) {
     verdict,
     expectedVerdict,
     fiberContextHle: module._rpcs3_web_fiber_context_hle_enabled?.(),
+    linkFirmwareCalls: module._rpcs3_web_link_firmware_calls_enabled?.(),
     spursHleInitializations: module._rpcs3_web_spurs_hle_initializations?.(),
     spursHleFinalizations: module._rpcs3_web_spurs_hle_finalizations?.(),
     ppuInstructions,
@@ -846,6 +847,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     spursJobChainHleCreations: module._rpcs3_web_spurs_job_chain_hle_creations?.(),
     spursHandlerHleEntries: module._rpcs3_web_spurs_handler_hle_entries?.(),
     fiberContextHle: module._rpcs3_web_fiber_context_hle_enabled?.(),
+    linkFirmwareCalls: module._rpcs3_web_link_firmware_calls_enabled?.(),
     spursHleInitializations: module._rpcs3_web_spurs_hle_initializations?.(),
     spursHleFinalizations: module._rpcs3_web_spurs_hle_finalizations?.(),
     spuMissCount: spuFallbackHistogram ? module.ccall("rpcs3_web_spu_miss_count", "number", [], []) >>> 0 : 0,
@@ -1578,6 +1580,12 @@ scope.addEventListener("message", async (event) => {
       throw new Error("The core does not support the Cell Fiber context control");
     }
     module._rpcs3_web_set_fiber_context_hle?.(event.data.fiberContextHle === false ? 0 : 1);
+    if (event.data.linkFirmwareCalls !== undefined && !module._rpcs3_web_set_link_firmware_calls) {
+      throw new Error("Core lacks firmware continuation control");
+    }
+    // Only strict AOT has the offline placement contract. Older runtimes
+    // without this export continue using the ordinary dispatch path.
+    module._rpcs3_web_set_link_firmware_calls?.(Number(event.data.linkFirmwareCalls ?? strictAot));
     if (event.data.spuSingleBlock === true && !module._rpcs3_web_set_spu_single_block) {
       throw new Error("This core does not support single-block SPU AOT dispatch");
     }

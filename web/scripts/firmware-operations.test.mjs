@@ -2,6 +2,17 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { rankImportCalls } from "./firmware-operations.mjs";
 
+test("compiled continuations distinguish firmware time, unwinds and successful returns across all rows", () => {
+  const calls = [
+    { fnid: 1, hle: 12, guest: 0, transfers: 11, linked: 10, resumed: 8, hleNs: 400, firmwareNs: 25000 },
+    { fnid: 2, hle: 4, guest: 0, transfers: 3, linked: 2, resumed: 2, firmwareNs: 8000 },
+    { fnid: 3, hle: 1, guest: 0, transfers: 1 },
+  ];
+  const profile = rankImportCalls([], { dropped: 0, calls }, { top: 1 });
+  assert.equal(profile.calls.length, 1);
+  assert.deepEqual([profile.transfers, profile.linked, profile.resumed, profile.firmwareNs], [15, 12, 10, 33000]);
+});
+
 const fnid = 0xd208f91d;
 const modules = [{ imports: [
   { module: "sceNp", fnid, name: "sceNpUtilCmpNpId", policy: "guest-aot" },
