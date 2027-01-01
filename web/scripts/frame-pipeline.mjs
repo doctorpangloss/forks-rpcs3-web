@@ -1,5 +1,24 @@
 import { percentile } from "./performance-metrics.mjs";
 
+function contiguousFlips(selected, first, end) {
+  return Number.isSafeInteger(first) && Number.isSafeInteger(end) && end > first &&
+    selected.length === end - first + 1 && selected.every((f, i) => f.emuFlipId === first + i &&
+      Number.isFinite(f.monotonicUs) && (!i || f.monotonicUs > selected[i - 1].monotonicUs));
+}
+
+// Validate the same raw capture on both hosts before reporting success.
+// The opening flip supplies the timestamp for the first interval.
+export function pipelineCaptureStatus({ pipeline, flipTimings = [], timingDrops = 0 } = {}) {
+  const events = pipeline?.events?.length ?? 0;
+  const dropped = (pipeline?.dropped ?? 0) + timingDrops;
+  const first = pipeline?.start > 1 ? pipeline.start - 1 : pipeline?.first;
+  const end = pipeline?.end ?? pipeline?.last;
+  const selected = flipTimings.filter(f => f.emuFlipId >= first && f.emuFlipId <= end);
+  const complete = events > 0 && dropped === 0 && first >= pipeline.first && end <= pipeline.last &&
+    contiguousFlips(selected, first, end);
+  return { complete, events, dropped, first, end };
+}
+
 const ms = us => Math.round(us) / 1000;
 const hex = word => "0x" + word.toString(16);
 function stats(values) {
@@ -279,9 +298,8 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   const first = opts.gameplayStartFlip || pipeline.start || Math.max(pipeline.first, flipTimings[0].emuFlipId + 1);
   const last = Number.isFinite(opts.gameplayEndFlip) ? opts.gameplayEndFlip : (pipeline.end ?? Math.min(pipeline.last, flipTimings.at(-1).emuFlipId));
   const flips = flipTimings.filter(f => f.emuFlipId >= first - 1 && f.emuFlipId <= last);
-  if (first < pipeline.first || last > pipeline.last || last < first || flips.length !== last - first + 2 ||
-    flips.some((f, i) => f.emuFlipId !== first - 1 + i || !Number.isFinite(f.monotonicUs) ||
-      (i && f.monotonicUs <= flips[i - 1].monotonicUs))) throw new Error("Missing or invalid pipeline flip boundaries");
+  if (first < pipeline.first || last > pipeline.last || !contiguousFlips(flips, first - 1, last))
+    throw new Error("Missing or invalid pipeline flip boundaries");
   const start = flips[0].monotonicUs, stop = flips.at(-1).monotonicUs;
   const events = pipeline.events.map(([name, thread, begin, end, key, value, site]) => {
     if (!(Number.isFinite(begin) && Number.isFinite(end) && end >= begin)) throw new Error("Invalid span " + name);
@@ -492,7 +510,7 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
     source.readyStoresBeforeNotify = [...stores.values()].sort((a, b) => b.count - a.count).slice(0, top);
   }
   return {
-    summary: { first, last, dropped, complete: !dropped, maxQueueDepth, frameMs, releases, spansMs, longest,
+    summary: { first, last, events: pipeline.events.length, dropped, complete: !dropped, maxQueueDepth, frameMs, releases, spansMs, longest,
       jobsInWait, jobsInFifo, signalJobs, signalWorkerBeforeDispatchMs, reservationWaits, readyCounts,
       hleInFifo, ppuHleByThread, fifoNotifications, queueWake, landmarks,
       ...(opts.pipeline && opts.fifoPublisher !== undefined &&

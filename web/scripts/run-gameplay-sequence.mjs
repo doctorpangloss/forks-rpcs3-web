@@ -22,6 +22,7 @@ import { mlaaWindow, replayTiming } from "./performance-metrics.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { earlyLbp2Delivery, earlyLbp2Inputs, lbp2Inputs, readLbp2Sync } from "./write-lbp2-trace.mjs";
 import { createLbp2IntroReplay } from "../public/rpcs3-runtime-session.mjs";
+import { pipelineCaptureStatus } from "./frame-pipeline.mjs";
 import { fileURLToPath } from "node:url";
 import { matchedCheckpointInputs, matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
 
@@ -342,13 +343,16 @@ const verifiedSpuProfile = (env.RPCS3_SPU_WAIT_SAMPLES !== "1" || spuProfile?.wa
   (env.RPCS3_SPU_PROFILE_END_FLIP === undefined || (spuProfile?.startFlip ===
     (Number(env.RPCS3_SPU_PROFILE_START_FLIP) ? Number(env.RPCS3_SPU_PROFILE_START_FLIP) + replayOffset : 0) &&
     spuProfile?.endFlip === Number(env.RPCS3_SPU_PROFILE_END_FLIP) + replayOffset));
-const runtimeOk = code === 0 && syncOk && verifiedSpuProfile && verifiedSpursControl && verifiedSpursFirmwareControl && verifiedFiberControl && verifiedLinkControl && replayInputVerified &&
+const pipelineCapture = env.RPCS3_FRAME_TIMING === "pipeline" ? pipelineCaptureStatus(report.result) : undefined;
+const runtimeOk = code === 0 && syncOk && (!pipelineCapture || pipelineCapture.complete) &&
+  verifiedSpuProfile && verifiedSpursControl && verifiedSpursFirmwareControl && verifiedFiberControl && verifiedLinkControl && replayInputVerified &&
   (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
 const wallMs = Math.round(performance.now() - startedAt);
 const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - performance.timeOrigin - startedAt) : undefined;
 const summary = {
   ok: runtimeOk && meetsGameplayTarget,
   runtimeOk,
+  pipelineCapture,
   ...(env.RPCS3_SPURS_SELECTOR === "verify" ? { diagnostic: true } : {}),
   spursJobChainHleCreations,
   spursHandlerHleEntries,

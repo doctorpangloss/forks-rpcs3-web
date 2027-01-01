@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFramePipeline, mlaaVerificationError } from "../public/rpcs3-runtime-session.mjs";
-import { pipelineReport, pipelineSymbols, pipelineTrace } from "../scripts/frame-pipeline.mjs";
+import { pipelineCaptureStatus, pipelineReport, pipelineSymbols, pipelineTrace } from "../scripts/frame-pipeline.mjs";
 import { pipelineHtml } from "../scripts/frame-pipeline-viewer.mjs";
 
 const fixture = () => ({
@@ -227,6 +227,27 @@ test("an ambiguous or stale write never becomes a causal link", () => {
   assert.equal(pipelineReport(result).summary.complete, false);
   result.flipTimings.splice(1, 1);
   assert.throws(() => pipelineReport(result), /boundaries/);
+});
+
+test("capture success requires events and uninterrupted timestamps throughout the matched interval", () => {
+  const data = fixture();
+  Object.assign(data.pipeline, { first: 5, start: 6, end: 7, last: 8 });
+  const check = () => pipelineCaptureStatus(data);
+  assert.deepEqual(check(), { first: 5, end: 7, events: 10, dropped: 0, complete: true });
+  data.pipeline.dropped = 17;
+  data.timingDrops = 2;
+  assert.equal(check().dropped, 19);
+  assert.equal(check().complete, false);
+  data.pipeline.dropped = data.timingDrops = 0;
+  data.flipTimings[1].monotonicUs = 0;
+  assert.equal(check().complete, false);
+  data.flipTimings[1].monotonicUs = 10000;
+  data.pipeline.events = [];
+  assert.equal(check().complete, false);
+  data.pipeline.events = [["A"]];
+  data.flipTimings.shift();
+  assert.equal(check().complete, false);
+  assert.equal(pipelineCaptureStatus({}).complete, false);
 });
 
 test("live collection is bounded and retains both native and page drops", () => {

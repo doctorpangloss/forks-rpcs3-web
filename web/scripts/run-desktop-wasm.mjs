@@ -15,6 +15,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { createFramePipeline, createLbp2IntroReplay, mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { pipelineCaptureStatus } from "./frame-pipeline.mjs";
 import { earlyLbp2Inputs, earlyLbp2Delivery, readLbp2Sync } from "./write-lbp2-trace.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { GuestThreadSamples, threadSampleRange } from "./guest-thread-samples.mjs";
@@ -1179,9 +1180,8 @@ async function main() {
       report.pipeline = recorder.data;
       report.flipTimings = flipTimings;
       report.timingDrops = frameTiming.dropped;
-      if (!recorder.data.events.length || recorder.data.dropped || frameTiming.dropped ||
-          flipTimings.length !== recorder.data.end - recorder.data.first + 1 ||
-          flipTimings.some((f, i) => f.emuFlipId !== recorder.data.first + i)) {
+      report.pipelineCapture = pipelineCaptureStatus(report);
+      if (!report.pipelineCapture.complete) {
         captureError = "Incomplete desktop pipeline capture";
       }
     }
