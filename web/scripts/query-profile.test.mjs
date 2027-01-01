@@ -18,10 +18,36 @@ test("PPU exit counters distinguish state, hook, instance and bridge even at the
       file, "--ppu-exits", "--top", "1"]));
     assert.equal(result.returns, 21);
     assert.equal(result.dropped, 9);
+    assert.equal(result.returnsPerFlip, undefined);
+    assert.equal(result.firmware, undefined);
     assert.equal(result.bridge, 7);
     assert.equal(result.threads[0].returns, 11);
     assert.deepEqual(result.targets.state, [{ thread: "0x00000001", pc: "0x00000004", combinedFlags: "0x00000020", count: 4 }]);
   }
+});
+
+test("a linked firmware call counts as an AOT entry without adding a dispatcher return", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "rpcs3-linked-exits-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, "result.json");
+  const profile = { startFlip: 40, endFlip: 44, importProfile: {
+    chainExits: [{ pc: 4, thread: 1, flags: 0, state: 0, local: 2, external: 2, hook: 1, missing: 0, bridge: 15 }],
+    calls: [{ transfers: 20, linked: 19, resumed: 18 }, { transfers: 5, linked: 5, resumed: 5 }, { hle: 4 }],
+    droppedExits: 0, dropped: 0,
+  } };
+  const query = async () => {
+    await writeFile(file, JSON.stringify(profile));
+    return JSON.parse(execFileSync(process.execPath, [new URL("./query-profile.mjs", import.meta.url).pathname,
+      file, "--ppu-exits", "--top", "1"]));
+  };
+  const result = await query();
+  assert.equal(result.returnsPerFlip, 1.25);
+  assert.deepEqual(result.firmware, { transfers: 25, linked: 24, resumed: 23, dropped: 0,
+    linkedPerFlip: 6, resumedPerFlip: 5.75 });
+  profile.importProfile.dropped = 1;
+  assert.equal((await query()).firmware.linkedPerFlip, undefined);
+  profile.endFlip = 40;
+  assert.equal((await query()).returnsPerFlip, undefined);
 });
 
 test("pad comparison separates applied changes, guest reports, missing samples and timing", async t => {

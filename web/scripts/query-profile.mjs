@@ -277,8 +277,9 @@ function summarizeDescriptorTimeline(data, result, opts) {
   return { records: timeline.length, matches: matches.length, events: matches.slice(-Math.max(1, opts.top)) };
 }
 
-// Bridge reentries can keep executing compiled code without returning to
-// the dispatcher. Report those independently of actual exits.
+// compiled_entry() also charges nested calls into a firmware instance.
+// Only record_chain_exit(..., false) observes a return to the dispatcher.
+// Count those directly instead of subtracting unrelated batched counters.
 function summarizePpuExits(report, top) {
   const profile = report.spuDispatchProfile ?? report.result?.spuDispatchProfile ?? report;
   const imports = profile.importProfile;
@@ -293,6 +294,18 @@ function summarizePpuExits(report, top) {
     return { returns: Object.values(exits).reduce((a, b) => a + b, 0), ...counts };
   };
   const rows = imports.chainExits;
+  const exits = totals(rows);
+  const flips = profile.endFlip - profile.startFlip;
+  const perFlip = n => Number((n / flips).toFixed(3));
+  const validWindow = Number.isSafeInteger(profile.startFlip) && Number.isSafeInteger(profile.endFlip) && flips > 0;
+  const calls = imports.calls;
+  const sum = key => calls.reduce((total, c) => total + (c[key] ?? 0), 0);
+  const firmware = Array.isArray(calls) && {
+    transfers: sum("transfers"), linked: sum("linked"), resumed: sum("resumed"), dropped: imports.dropped,
+    ...(validWindow && imports.dropped === 0 && {
+      linkedPerFlip: perFlip(sum("linked")), resumedPerFlip: perFlip(sum("resumed")),
+    }),
+  };
   const threads = new Map();
   for (const row of rows) {
     if (!threads.has(row.thread)) threads.set(row.thread, []);
@@ -300,7 +313,9 @@ function summarizePpuExits(report, top) {
   }
   return {
     startFlip: profile.startFlip, endFlip: profile.endFlip, dropped: imports.droppedExits,
-    ...totals(rows),
+    ...exits,
+    ...(validWindow && imports.droppedExits === 0 && { returnsPerFlip: perFlip(exits.returns) }),
+    ...(firmware && { firmware }),
     threads: Array.from(threads, ([thread, entries]) => ({ thread: hex(thread), ...totals(entries) }))
       .sort((a, b) => b.returns - a.returns).slice(0, top),
     targets: Object.fromEntries(kinds.map(kind => [kind, rows.filter(row => row[kind])
