@@ -200,6 +200,18 @@ namespace utils::frame_timing
 		enabled.store(true, std::memory_order_release);
 	}
 
+	// Only note_flip reads these bounds during runtime. Keep them under its
+	// lock and reject any window whose first interval has already started.
+	inline bool arm_pipeline(std::uint32_t first, std::uint32_t last)
+	{
+		std::lock_guard lock(mutex);
+		if (!pipeline::configured() || pipeline::first || first <= frame + 1 || last < first)
+			return false;
+		pipeline::first = first;
+		pipeline::last = last;
+		return true;
+	}
+
 	inline void set_probe(std::uint32_t at_frame, std::function<void()> on_probe)
 	{
 		std::lock_guard lock(mutex);

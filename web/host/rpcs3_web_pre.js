@@ -979,7 +979,17 @@ if (typeof self !== "undefined" && typeof self.addEventListener === "function") 
     if (!data.rpcs3PrepareGpu) return;
     (async () => {
       const canvas = data.rpcs3PrepareGpu.canvas;
-      self.__rpcs3GpuCapture = data.rpcs3PrepareGpu.capture;
+      const capture = data.rpcs3PrepareGpu.capture;
+      // A synchronized replay arms its readback only after it has observed
+      // the matching guest frame. The RSX worker owns the actual snapshot.
+      if (capture?.replayHashFrame) {
+        const target = capture.replayHashFrame;
+        if (!(target instanceof Uint32Array) || !(target.buffer instanceof SharedArrayBuffer) || target.length !== 1) {
+          throw new Error("Expected one shared replay capture frame");
+        }
+        Object.defineProperty(capture, "hashFrame", { get: () => Atomics.load(target, 0) });
+      }
+      self.__rpcs3GpuCapture = capture;
       const bindGroupCache = data.rpcs3PrepareGpu.bindGroupCache !== false;
       self.__rpcs3BindGroupCache = bindGroupCache;
       const presentationYield = data.rpcs3PrepareGpu.presentationYield ?? "message";

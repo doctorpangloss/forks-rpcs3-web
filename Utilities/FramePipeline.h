@@ -32,8 +32,8 @@ namespace utils::frame_timing
 		inline std::atomic<bool> active{false};
 		inline word first = 0, last = 0;
 
-		// Configured once, before boot. 'current' is the interval ending at
-		// the next RSX flip, never a guessed PPU/SPU frame number.
+		// Allocate lanes before boot. An empty window reserves hooks for a
+		// replay whose first and last RSX flips aren't known until playback.
 		inline void configure(word start, word stop)
 		{
 			if (!lanes) lanes = std::make_unique<std::array<lane, 64>>();
@@ -41,6 +41,7 @@ namespace utils::frame_timing
 			last = stop;
 			active.store(start == 1, std::memory_order_release);
 		}
+		inline bool configured() { return static_cast<bool>(lanes); }
 		inline bool enabled() { return active.load(std::memory_order_relaxed); }
 
 		inline void record(event sample)

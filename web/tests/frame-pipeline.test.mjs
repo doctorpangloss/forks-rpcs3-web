@@ -62,7 +62,8 @@ test("the signal worker's earlier activity excludes peers and nested waits", () 
     ["fifoEmpty", 0, 2000, 4000, 0, 0, 0], ["RSX notify", 11, 3400, 3400, 0x1000, 0, 0],
     ["PPU park", 11, 7500, 9300, 44, 32, 1], ["PPU park", 12, 8100, 11800, 50, 32, 2],
     ["PPU usleep", 11, 10000, 14000, 56, 10, 100]);
-  const { summary } = pipelineReport(result);
+  const { summary, beforeDispatch } = pipelineReport(result);
+  assert.deepEqual(beforeDispatch, [{ thread: 2, begin: 8000, end: 12000 }]);
   const before = summary.signalWorkerBeforeDispatchMs;
   assert.equal(before.interval.mean, 4);
   assert.equal(before.otherJob.mean, 1.5);

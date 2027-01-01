@@ -1,4 +1,4 @@
-import { runtimeOptions, presentationCanvas, frameCount, createFramePipeline } from "./rpcs3-runtime-session.mjs";
+import { runtimeOptions, presentationCanvas, frameCount, createFramePipeline, replayFrameLimit } from "./rpcs3-runtime-session.mjs";
 import { decodeDrawPacket, PacketKind, SectionKind } from "./rpcs3-webgpu-packet.mjs";
 import { prepareWebGPU, releaseWebGPU, renderPacketsToWebGPU, stopWebGPUPresentation } from "./rpcs3-webgpu-renderer.mjs";
 import { encodePacketFixture } from "./rpcs3-webgpu-fixture.mjs";
@@ -55,7 +55,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
     const bootPath = typeof target === "string" && target.startsWith("/") ? target : undefined;
     const fixture = bootPath ? undefined : target;
     const untilDraw = options.untilDraw === true;
-    const requestedFrames = dispatchCompletion
+    let requestedFrames = dispatchCompletion
       ? 1
       // A commercial title reaches gameplay thousands of flips in, so a performance run needs a
       // budget past that; a fixture still asks for the one frame it wants.
@@ -211,6 +211,12 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
         return;
       }
       if (failing) return;
+      if (options.lbp2Sync && event.data?.introReplayMatch && !frames.at(-1)?.introReplayMatch) {
+        const match = event.data.introReplayMatch;
+        recorder?.align(match);
+        requestedFrames = replayFrameLimit(options, match);
+        console.info(`[rpcs3-3d-match] offset=${match.offset} target=${requestedFrames}`);
+      }
       if (event.data?.frameTimings && event.data.type !== "runtime-shutdown") {
         recorder?.batch(event.data.frameTimings);
         flipTimings.push(...event.data.frameTimings.frames);
@@ -244,7 +250,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       if (event.data?.type === "runtime-presented") { presentedFrames += 1; return; }
       if (event.data?.type === "runtime-frame-hash") {
         const { pixels, ...hash } = event.data.hash;
-        if (pixels && hash.frame === options.presentationHashFrame) presentationPixels = base64Of(pixels);
+        if (pixels && (options.lbp2Sync || hash.frame === options.presentationHashFrame)) presentationPixels = base64Of(pixels);
         console.info("[rpcs3-frame-hash] " + JSON.stringify(hash));
         return;
       }
@@ -610,6 +616,7 @@ async function run(target = "fixtures/gs_gcm_basic_triangle.elf", options = {}) 
       readColorBuffers: options.readColorBuffers,
       tracePadDelivery: options.tracePadDelivery,
       lbp2IntroReplay: options.lbp2IntroReplay,
+      lbp2Sync: options.lbp2Sync,
       captureSpuFault: options.captureSpuFault,
       captureDescriptorHistory: options.captureDescriptorHistory,
       packetTimeoutMs: options.packetTimeoutMs ?? Math.max(1_000, timeoutMs - 5_000),

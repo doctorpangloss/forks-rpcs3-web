@@ -1,6 +1,6 @@
 import { calibrateCpuProfileClock, createWorkerProfiler, writeCpuProfiles } from "./worker-profiler.mjs";
 import { writeReplayReport } from "./replay-report.mjs";
-import { mlaaVerificationError, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { mlaaVerificationError, spursSelectorError, replayFrameLimit } from "../public/rpcs3-runtime-session.mjs";
 // Hardware (physical-adapter) acceptance runner. Drives the same page API
 // (`__rpcs3Runtime.run`) as the Playwright lanes and the hosted-origin iPad
 // runner, from a persistent Chrome profile whose origin-private storage holds
@@ -125,7 +125,7 @@ const untilDraw = env.RPCS3_UNTIL_DRAW === "1";
 // gameplay — LittleBigPlanet 2's first heavy frame is around flip 3500 — so a performance run needs
 // a budget well past that to have a gameplay window at all.
 const frames = Math.max(1, Math.min(20_000, Number(env.RPCS3_FRAMES) || (untilDraw ? 3600 : 1)));
-const presentationHashFrame = env.RPCS3_PRESENTATION_HASH_FRAME === undefined ? undefined : Number(env.RPCS3_PRESENTATION_HASH_FRAME);
+let presentationHashFrame = env.RPCS3_PRESENTATION_HASH_FRAME === undefined ? undefined : Number(env.RPCS3_PRESENTATION_HASH_FRAME);
 if (env.RPCS3_PRESENTATION_IMAGE && !presentationHashFrame) throw new Error("A presentation image needs RPCS3_PRESENTATION_HASH_FRAME");
 if (presentationHashFrame !== undefined && (!Number.isInteger(presentationHashFrame) || presentationHashFrame < 1 || presentationHashFrame > frames)) {
   throw new Error("RPCS3_PRESENTATION_HASH_FRAME must be within the replay window");
@@ -397,6 +397,7 @@ const runOptions = {
   readColorBuffers: env.RPCS3_READ_COLOR_BUFFERS === "1",
   tracePadDelivery: env.RPCS3_TRACE_PAD_DELIVERY === "1",
   lbp2IntroReplay: env.RPCS3_LBP2_INTRO_REPLAY === "1",
+  lbp2Sync: env.RPCS3_LBP2_SYNC ? JSON.parse(env.RPCS3_LBP2_SYNC) : undefined,
   // A busy SPURS worker can fill its 1024-entry queue in under a second.
   progressIntervalMs: env.RPCS3_FRAME_TIMING === "pipeline" ? 100 : 1_000,
 };
@@ -487,6 +488,7 @@ try {
   let firstEstimateTimeMs;
   let mlaaVerification;
   let presentationHash;
+  let replayOffset = runOptions.lbp2Sync ? undefined : 0;
   page.on("response", (response) => {
     if (response.status() < 400) return;
     const line = `[http ${response.status()}] ${response.url()}`;
@@ -509,9 +511,11 @@ try {
       if (preview) process.stderr.write(`[checkpoint] guest boot completed in ${Math.round(performance.now())} ms, waiting for 3D draws\n`);
     }
     const progress = messageText.startsWith("[rpcs3-progress]");
-    if (progress && workerProfiler && !cpuProfileStart && cpuProfileStartFlip) {
+    const replay = /^\[rpcs3-3d-match\] offset=(-?\d+)/.exec(messageText);
+    if (replay) replayOffset = Number(replay[1]);
+    if (progress && workerProfiler && !cpuProfileStart && cpuProfileStartFlip && replayOffset !== undefined) {
       const flip = Number(messageText.match(/\bflip=(\d+)/)?.[1]);
-      if (flip >= cpuProfileStartFlip) startCpuProfile(flip).catch(() => {});
+      if (flip >= cpuProfileStartFlip + replayOffset) startCpuProfile(flip).catch(() => {});
     }
     if (progress) onProgress?.(messageText);
     const estimate = progress && preview?.(messageText, performance.now());
@@ -527,7 +531,7 @@ try {
         const total = readFileSync("/proc/pressure/cpu", "utf8").match(/^some .* total=(\d+)/m)?.[1];
         if (total !== undefined) {
           const sample = { flip: Number(flip), hostMs: performance.now(), stalledUs: Number(total) };
-          if (sample.flip < gameplayStartFlip) pressureBeforeGameplay = sample;
+          if (replayOffset === undefined || sample.flip < gameplayStartFlip + replayOffset) pressureBeforeGameplay = sample;
           else pressureDuringGameplay = sample;
         }
       } catch {
@@ -536,7 +540,7 @@ try {
     }
     const line = `[${message.type()}] ${messageText}${received}`;
     if (browserConsole.length < 2_000) browserConsole.push(line);
-    if (message.type() === "error" || progress) process.stderr.write(`${line}\n`);
+    if (message.type() === "error" || progress || replay) process.stderr.write(`${line}\n`);
   });
   page.on("pageerror", (error) => {
     const line = `[pageerror] ${error.stack || error.message}`;
@@ -733,7 +737,7 @@ try {
       const flip = Number(line.match(/\bflip=(\d+)/)?.[1]);
       if (!(flip > lastFlip)) return;
       lastFlip = flip;
-      const reachedTarget = flip >= frames;
+      const reachedTarget = flip >= replayFrameLimit(runOptions, replayOffset === undefined ? undefined : { offset: replayOffset });
       const nearSavestate = runOptions.saveState && flip >= frames - runOptions.progressEvery;
       arm(reachedTarget || nearSavestate ? Math.max(90_000, stallMs) : stallMs, reachedTarget);
     };
@@ -783,6 +787,11 @@ try {
   mlaaVerification = result.shutdown?.mlaaVerification ?? mlaaVerification;
   if (result.shutdown) delete result.shutdown.mlaaFramebufferCapture;
   const captureErrors = [];
+  if (env.RPCS3_LBP2_SYNC) {
+    const offset = (result.frames?.at(-1) ?? result).introReplayMatch?.offset;
+    if (!Number.isSafeInteger(offset)) captureErrors.push("Missing native 3D draw sequence");
+    else if (presentationHashFrame) presentationHashFrame += offset;
+  }
   if (sequence) {
     try { result.presentationSequence = sequence.finish(); }
     catch (error) { captureErrors.push(error.message); }
@@ -845,8 +854,9 @@ try {
   await stopTrace();
 
   const frameList = result.frames ?? [result];
+  const requiredFrames = replayFrameLimit(runOptions, frameList.at(-1)?.introReplayMatch);
   const completed = Boolean(result.ok) && !result.renderError
-    && (isDispatch ? true : (untilDraw ? frameList.some((frame) => (frame.drawPacketCount ?? 0) > 0) : (result.emuFlipId ?? result.workingSet?.flipCounter ?? frameList.length) >= frames));
+    && (isDispatch ? true : (untilDraw ? frameList.some((frame) => (frame.drawPacketCount ?? 0) > 0) : (result.emuFlipId ?? result.workingSet?.flipCounter ?? frameList.length) >= requiredFrames));
   const { packetFixture, ...resultWithoutFixture } = result;
   const rgbaBase64 = result.gpu?.rgbaBase64;
   if (result.spuMissBase64) {
@@ -887,7 +897,8 @@ try {
       firstEstimateTimeMs,
       completed,
       softwareAdapterRejected: softwareAdapter,
-      requestedFrames: frames,
+      requestedFrames: requiredFrames,
+      ...(runOptions.lbp2Sync && { frameLimit: frames }),
       completedFrames: frameList.length,
       renderedFrames: rendered.length,
       untilDraw,

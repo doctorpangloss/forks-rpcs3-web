@@ -3175,6 +3175,11 @@ extern "C"
 		utils::frame_timing::pipeline::configure(first, last);
 	}
 
+	EMSCRIPTEN_KEEPALIVE bool rpcs3_web_pipeline_arm(u32 first, u32 last)
+	{
+		return utils::frame_timing::arm_pipeline(first, last);
+	}
+
 	// Sample the last guest location published by each runnable PPU. Never
 	// walk a live guest stack or retain a pointer beyond the ID manager lock.
 	// AOT can keep the PC in a local, so these are observations, not cycles.
@@ -3230,7 +3235,7 @@ extern "C"
 			}
 			result += '}';
 		}
-		if (utils::frame_timing::pipeline::first)
+		if (utils::frame_timing::pipeline::configured())
 		{
 			fmt::append(result, "],\"pipelineDrops\":%u,\"pipeline\":[", utils::frame_timing::pipeline::dropped.load());
 			bool separate = false;

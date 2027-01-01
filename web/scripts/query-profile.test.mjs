@@ -42,6 +42,15 @@ test("pad comparison separates applied changes, guest reports, missing samples a
   assert.deepEqual(run(), { actual: 4, reference: 5, scheduledMatches: 4, appliedAtSameFlip: 4,
     matchingReports: 2, matchingReportTimes: 1, differentReports: 1, missingReports: 1, differentSchedule: 1,
     firstDifference: { reference: reference[1] } });
+  const shifted = [change(15), change(16, 128, 1), change(17), change(17, 255), change(19)];
+  await writeFile(browser, JSON.stringify({ shutdown: { padDelivery: shifted },
+    introReplayMatch: { flip: 14, referenceFlip: 4, offset: 10 } }));
+  assert.deepEqual(run(), { actual: 5, reference: 5, scheduledMatches: 5, appliedAtSameFlip: 5,
+    matchingReports: 5, matchingReportTimes: 4, differentReports: 0, missingReports: 0, differentSchedule: 0,
+    firstReportDelayDifference: { frame: 6, actual: 7, reference: 6 } });
+  await writeFile(browser, JSON.stringify({ padDelivery: [change("5")] }));
+  assert.throws(run, /Invalid pad change frame/);
+  await writeFile(browser, JSON.stringify({ padDelivery: actual }));
   await writeFile(native, "{}");
   assert.throws(run, /Pad delivery missing/);
 });
@@ -266,4 +275,11 @@ test("desktop summary and replay-window use the same endpoints even with a faste
   assert.equal(result.earlyDelivery.matched, 50);
   assert.equal(result.strictAotVerified, true);
   assert.match(result.fpsSource, /desktop/);
+  const replaySamples = Array.from({ length: 601 }, (_, i) => ({
+    emuFlipId: 3850 + i, hostTimeMs: i * 62.5, directStats: { draws: 777 + i * 1120 },
+  }));
+  await writeFile(report, JSON.stringify({ ok: true, gameplayWindow, replaySamples }));
+  assert.equal(read("--replay-window").fps, replay.fps);
+  const split = read("--replay-window", "--window-flips", "120", "--gameplay-start-flip", "3851", "--gameplay-end-flip", "4450");
+  assert.deepEqual(split.windows.map(w => w.drawCount), Array(5).fill(134400));
 });

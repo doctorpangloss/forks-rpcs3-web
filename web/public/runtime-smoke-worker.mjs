@@ -73,6 +73,9 @@ let introStart;
 let introReplay;
 let introReplayStart;
 let introReplaySetup;
+let introReplayMatch;
+let replayCapture;
+let replayPipeline;
 let workerWaitStart;
 const inputTrace = [];
 const pendingScheduledInput = [];
@@ -729,9 +732,34 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     const queued = introReplay.update(emuFlipId, directStats?.draws);
     if (queued) {
       appendScheduledInput(queued);
-      if (queued[0].digital1 & 8) {
-        introReplayStart = queued[0].frame;
+      if (introReplay.match) {
+        introReplayMatch = introReplay.match;
+        const { offset } = introReplayMatch;
+        if (replayPipeline) {
+          const first = replayPipeline.first + offset;
+          const last = replayPipeline.last + offset;
+          if (first <= emuFlipId + 1 || last > 0xffffffff || !module._rpcs3_web_pipeline_arm?.(first, last))
+            throw new Error("Cannot capture the matched pipeline window");
+          replayPipeline = { first, last };
+        }
+        if (spuProfileStartFlip > 0) {
+          spuProfileStartFlip += offset;
+          if (spuProfileStartFlip <= emuFlipId) throw new Error("Matched SPU window already started");
+        }
+        if (spuProfileEndFlip !== undefined) {
+          spuProfileEndFlip += offset;
+          if (spuProfileEndFlip <= emuFlipId) throw new Error("Matched SPU window already ended");
+        }
+        if (replayCapture) {
+          const target = replayCapture.frame + introReplayMatch.offset;
+          if (target <= emuFlipId || target > 0xffffffff) throw new Error("Matched capture is outside the replay");
+          replayCapture.configureProbe?.(target);
+          Atomics.store(replayCapture.target, 0, target);
+        }
         introReplay = undefined;
+      } else if (queued[0].digital1 & 8) {
+        introReplayStart = queued[0].frame;
+        if (!introReplay.synchronized) introReplay = undefined;
       } else {
         introReplaySetup = queued[0].frame;
       }
@@ -756,13 +784,13 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     setSpuDmaWatch(true);
     watchStartFlip = 0;
   }
-  if (spuProfileStartFlip !== undefined && spuProfileActualFlip === undefined && emuFlipId >= spuProfileStartFlip) {
+  if (!introReplay?.synchronized && spuProfileStartFlip !== undefined && spuProfileActualFlip === undefined && emuFlipId >= spuProfileStartFlip) {
     startSpuProfile();
     spuProfileActualFlip = emuFlipId;
   }
   // Snapshot here so inspector latency does not extend the workload. A single
   // snapshot also keeps profile serialization out of the gameplay loop.
-  if (spuProfileEndFlip !== undefined && !spuProfileSnapshot && emuFlipId >= spuProfileEndFlip) {
+  if (!introReplay?.synchronized && spuProfileEndFlip !== undefined && !spuProfileSnapshot && emuFlipId >= spuProfileEndFlip) {
     clearInterval(spuWaitTimer);
     spuProfileSnapshot = readSpuProfile(emuFlipId);
   }
@@ -824,6 +852,7 @@ async function captureFrame(type, discardPackets = false, untilDraw = false) {
     introStart: introStart?.state,
     introReplayStart,
     introReplaySetup,
+    introReplayMatch,
     descriptorWatchActualFlip,
     captureMs,
     captureBatch: batchSize > 1 ? { batchSize, waitResult,
@@ -1212,6 +1241,9 @@ scope.addEventListener("message", async (event) => {
   introReplay = undefined;
   introReplayStart = undefined;
   introReplaySetup = undefined;
+  introReplayMatch = undefined;
+  replayCapture = undefined;
+  replayPipeline = undefined;
   workerWaitStart = undefined;
   inputTrace.length = 0;
   pendingScheduledInput.length = 0;
@@ -1357,6 +1389,10 @@ scope.addEventListener("message", async (event) => {
         scope.postMessage({ type: "worker-error", error: msg });
       };
       if (!module.__rpcs3GpuWorker) {
+        if (event.data.lbp2Sync && event.data.capture?.hashFrame) {
+          replayCapture = { frame: event.data.capture.hashFrame, target: new Uint32Array(new SharedArrayBuffer(4)) };
+          event.data.capture.replayHashFrame = replayCapture.target;
+        }
         directGpu = await module.rpcs3PrepareGpu(event.data.gpuCanvas, flagAddress, event.data.capture,
           event.data.presentationYield, event.data.bindGroupCache, event.data.preferGpuCompletion === true,
           event.data.displayClock, event.data.adaptiveClock);
@@ -1541,7 +1577,12 @@ scope.addEventListener("message", async (event) => {
     }
     ppuProfile = event.data.ppuProfile === true;
     if (event.data.frameTiming === "pipeline") {
-      module._rpcs3_web_pipeline_start(event.data.pipelineStart, event.data.pipelineEnd);
+      if (event.data.lbp2Sync) {
+        replayPipeline = { first: event.data.pipelineStart, last: event.data.pipelineEnd };
+        module._rpcs3_web_pipeline_start(0, 0);
+      } else {
+        module._rpcs3_web_pipeline_start(event.data.pipelineStart, event.data.pipelineEnd);
+      }
     }
     spuMlaaMode = module._rpcs3_web_set_spu_mlaa_mode && spuMlaaModes.has(event.data.spuMlaaMode)
       ? event.data.spuMlaaMode : "off";
@@ -1616,7 +1657,7 @@ scope.addEventListener("message", async (event) => {
       throw new Error("This core does not support controller delivery tracing");
     }
     module._rpcs3_web_trace_pad_delivery?.(padDeliveryTraceEnabled ? 1 : 0);
-    if (event.data.lbp2IntroReplay) introReplay = createLbp2IntroReplay(scheduledInput);
+    if (event.data.lbp2IntroReplay) introReplay = createLbp2IntroReplay(scheduledInput, event.data.lbp2Sync);
     appendScheduledInput(introReplay?.initial ?? scheduledInput);
     // Keep event-loop schedule updates queued while the guest boots. The boot
     // loop yields to this worker, so accepting a trace update here can race
@@ -1890,7 +1931,7 @@ scope.addEventListener("message", async (event) => {
       module._rpcs3_web_frame_timing_set_waits_only?.(waitsOnly ? 1 : 0);
       module.ccall("rpcs3_web_frame_timing_start", null, [], []);
     }
-    if (stateProbeEnabled) {
+    const configureProbe = (frame) => {
       if (!module._rpcs3_web_state_probe_configure) throw new Error("This core does not support flip-time state probes");
       if (debugAddresses.length > 64 || debugAddresses.some(address => !Number.isInteger(address) || address < 0 || address > 0xfffffffc || address % 4)) {
         throw new Error("Expected up to 64 aligned guest word addresses for the flip-time state probe");
@@ -1900,12 +1941,16 @@ scope.addEventListener("message", async (event) => {
       if (!addressList) throw new Error("Could not allocate the flip-time state probe");
       try {
         module.HEAPU32.set(debugAddresses, addressList / 4);
-        if (!module._rpcs3_web_state_probe_configure(probeFrame, rawAddressList, debugAddresses.length)) {
+        if (!module._rpcs3_web_state_probe_configure(frame, rawAddressList, debugAddresses.length)) {
           throw new Error("The core rejected the flip-time state probe");
         }
       } finally {
         module._free(rawAddressList);
       }
+    };
+    if (stateProbeEnabled) {
+      if (replayCapture) replayCapture.configureProbe = configureProbe;
+      else configureProbe(probeFrame);
     }
     if (benchmark || spuProfileStartFlip === 0) {
       if (spuProfileStartFlip === 0) startSpuProfile();
@@ -1955,9 +2000,11 @@ scope.addEventListener("message", async (event) => {
       // At hundreds of ready stores per flip the submitting PPU can wrap
       // its 1024-entry ring between progress reports. Drain just the timing
       // records during capture without running host tasks more frequently.
-      const { pipelineStart = 1, pipelineEnd = Infinity } = event.data;
       let ticks = 0;
       pipelineSampleTimer = setInterval(() => {
+        if (replayPipeline && !introReplayMatch) return;
+        const pipelineStart = replayPipeline?.first ?? event.data.pipelineStart ?? 1;
+        const pipelineEnd = replayPipeline?.last ?? event.data.pipelineEnd ?? Infinity;
         module._rpcs3_web_pipeline_sample_ppu?.();
         if (++ticks % 6 || consumedFlips + 1 < pipelineStart || consumedFlips > pipelineEnd) return;
         const batch = frameTimings();

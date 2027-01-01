@@ -57,6 +57,21 @@ int main()
 	pipeline::mark("ignored", 1, 42);
 	assert(pipeline::drain().empty());
 
+	start();
+	pipeline::configure(0, 0);
+	note_flip(1);
+	assert(pipeline::configured() && !pipeline::enabled());
+	assert(!arm_pipeline(2, 4));
+	assert(!arm_pipeline(5, 4));
+	assert(arm_pipeline(3, 4));
+	assert(!arm_pipeline(5, 6));
+	note_flip(2);
+	assert(pipeline::enabled());
+	note_flip(3);
+	assert(pipeline::enabled());
+	note_flip(4);
+	assert(!pipeline::enabled());
+
 	constexpr spu_mlaa::service_job ok{0x10000, 0x10000, 0x2000, 0x2080, 0x050002d0, 0x14000145};
 	static_assert(ok.supported());
 	for (unsigned participant = 0; participant < 256; participant++)

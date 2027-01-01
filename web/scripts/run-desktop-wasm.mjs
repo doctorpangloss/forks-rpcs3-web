@@ -15,7 +15,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker as NodeWorker } from "node:worker_threads";
 import { createFramePipeline, createLbp2IntroReplay, mlaaVerificationError, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
-import { earlyLbp2Inputs, earlyLbp2Delivery } from "./write-lbp2-trace.mjs";
+import { earlyLbp2Inputs, earlyLbp2Delivery, readLbp2Sync } from "./write-lbp2-trace.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
 import { GuestThreadSamples, threadSampleRange } from "./guest-thread-samples.mjs";
 import { parsePpuLoadSample, parseSpuAtomicPcs } from "../public/rpcs3-atomic-trace.mjs";
@@ -151,6 +151,11 @@ function parseArgs(argv) {
     else if (a === "--save-state") opts.saveState = true;
     else if (a === "--skip-movie") opts.skipMovie = true;
     else if (a === "--early-3d") opts.early3d = true;
+    else if (a === "--sync-3d") {
+      opts.syncPath = argv[++i];
+      if (!opts.syncPath || opts.syncPath.startsWith("--")) throw new Error("--sync-3d needs native-flips.json");
+      opts.early3d = true;
+    }
     else if (a === "--png" && argv[i + 1]) opts.pngPath = path.resolve(argv[++i]);
     else if (a === "--json" && argv[i + 1]) opts.jsonPath = path.resolve(argv[++i]);
     else if (a === "--opfs" && argv[i + 1]) opts.opfsDir = path.resolve(argv[++i]);
@@ -499,11 +504,12 @@ async function main() {
     console.error(`[desktop-wasm] Dawn Vulkan WebGPU initialized (${opts.width}x${opts.height})`);
   }
 
-  let inputTrace = [];
+  let inputTrace = [], lbp2Sync;
   if (opts.early3d) {
     if (opts.inputTracePath || opts.gameplayTrace || opts.skipMovie)
       throw new Error("--early-3d supplies its own LBP2 controller schedule");
     inputTrace = earlyLbp2Inputs(opts.frames);
+    if (opts.syncPath) lbp2Sync = await readLbp2Sync(opts.syncPath, inputTrace);
   } else if (opts.inputTracePath) {
     const rawTrace = JSON.parse(fs.readFileSync(opts.inputTracePath, "utf8"));
     inputTrace = Array.isArray(rawTrace) ? rawTrace : (rawTrace.entries ?? []);
@@ -581,8 +587,21 @@ async function main() {
   const recorder = opts.frameTiming === "pipeline" ? createFramePipeline(
     opts.gameplayWindow.start - 1, opts.gameplayWindow.end + 1, opts.gameplayWindow.start, opts.gameplayWindow.end) : undefined;
   const flipTimings = [];
+  let introReplayMatch;
   worker.on("message", (msg) => {
     if (!msg) return;
+    if (lbp2Sync && !introReplayMatch && msg.introReplayMatch) {
+      introReplayMatch = msg.introReplayMatch;
+      const { offset } = introReplayMatch;
+      recorder?.align(introReplayMatch);
+      if (opts.spuProfileStartFlip > 0) opts.spuProfileStartFlip += offset;
+      if (opts.spuProfileEndFlip !== undefined) opts.spuProfileEndFlip += offset;
+      if (opts.presentationHashFrame) opts.presentationHashFrame += offset;
+      if (opts.gameplayWindow) {
+        opts.gameplayWindow.start += offset;
+        opts.gameplayWindow.end += offset;
+      }
+    }
     if (msg.type === "runtime-gpu-done") recorder?.completion(msg);
     if (msg.frameTimings) {
       recorder?.batch(msg.frameTimings);
@@ -751,6 +770,7 @@ async function main() {
       introProfile: opts.skipMovie ? bundleOptions.introProfile : undefined,
       confirmSetup: opts.skipMovie,
       lbp2IntroReplay: opts.early3d,
+      lbp2Sync,
       inputTrace,
       tracePadDelivery: opts.early3d || process.env.RPCS3_TRACE_PAD_DELIVERY === "1",
       tracePc: opts.tracePc,
@@ -858,6 +878,7 @@ async function main() {
       steadyWallStart = performance.now();
       gameplaySamples.push({
         emuFlipId: lastFrameResult.emuFlipId ?? 1,
+        cumulativeDraws: lbp2Sync && lastFrameResult.directStats?.draws,
         hostTimeMs: performance.now() - startedAt,
         draws: lastRenderSummary?.draws ?? lastFrameResult.drawPacketCount ?? 0,
         wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
@@ -884,6 +905,7 @@ async function main() {
         frameTimesMs.push(now - t0);
         gameplaySamples.push({
           emuFlipId: lastFrameResult.emuFlipId ?? f,
+          cumulativeDraws: lbp2Sync && lastFrameResult.directStats?.draws,
           hostTimeMs: now - startedAt,
           draws: r?.draws ?? lastFrameResult.drawPacketCount ?? 0,
           wgslDispatches: lastFrameResult.spuAotTable?.wgslDispatches,
@@ -942,6 +964,7 @@ async function main() {
     const heavyDpfMean = heavyDpfs.length
       ? heavyDpfs.reduce((acc, v) => acc + v, 0) / heavyDpfs.length
       : 0;
+    if (lbp2Sync && !introReplayMatch) throw new Error("Missing native 3D draw sequence");
     let gameplayWindow;
     if (opts.gameplayWindow) {
       const { start, end } = opts.gameplayWindow;
@@ -987,8 +1010,8 @@ async function main() {
     }
     const introStartFlip = lastFrameResult.introReplayStart;
     if (opts.early3d && Number.isSafeInteger(introStartFlip)) {
-      const template = createLbp2IntroReplay(inputTrace);
-      inputTrace = template.schedule(introStartFlip, lastFrameResult.introReplaySetup);
+      const template = createLbp2IntroReplay(inputTrace, lbp2Sync);
+      inputTrace = template.schedule(introStartFlip, lastFrameResult.introReplaySetup, introReplayMatch?.offset);
     }
     const inputEntriesDue = inputTrace.filter(({ frame }) => frame < lastFrameResult.emuFlipId).length;
     const inputEntriesApplied = lastFrameResult.padScheduleApplied;
@@ -1001,6 +1024,10 @@ async function main() {
       verdict: lastFrameResult.verdict,
       framesCaptured,
       gameplayWindow,
+      // Use the same cumulative counter as Chrome. A missing observation
+      // must leave a gap instead of shifting every subsequent comparison.
+      replaySamples: lbp2Sync && gameplaySamples.map(({ emuFlipId, hostTimeMs, cumulativeDraws }) =>
+        ({ emuFlipId, hostTimeMs, directStats: { draws: cumulativeDraws } })),
       ...(edgeWindow ? { diagnostic: true, edgeWindow, artifacts } : {}),
       ...(guestSamples ? { diagnostic: true, threadSamples: guestSamples.report() } : {}),
       ...(workerWaits ? { diagnostic: true, workerWaits } : {}),
@@ -1026,6 +1053,8 @@ async function main() {
       padScheduleApplied: inputEntriesApplied,
       introStart: lastFrameResult.introStart,
       introStartFlip,
+      introReplayMatch,
+      sparseVmProbe: lastFrameResult.sparseVmProbe,
       introSetupFlip: lastFrameResult.introReplaySetup,
       inputEntriesDue,
       inputEntriesApplied,

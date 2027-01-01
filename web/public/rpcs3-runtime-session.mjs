@@ -48,13 +48,20 @@ export function createFramePipeline(first, last, start, end, limit = 500_000) {
     throw new Error("Invalid pipeline window");
   }
   const data = { events: [], dropped: 0, first, last, start, end };
-  let overflow = 0, nativeDrops = 0;
+  let overflow = 0, nativeDrops = 0, aligned = false;
   const add = event => {
     if (data.events.length < limit) data.events.push(event);
     else data.dropped = nativeDrops + ++overflow;
   };
   return {
     data,
+    align(match) {
+      if (aligned || !match) return;
+      for (const key of ["first", "last", "start", "end"]) {
+        if (data[key] !== undefined) data[key] += match.offset;
+      }
+      aligned = true;
+    },
     batch(batch) {
       if (!batch.pipeline) return;
       nativeDrops = batch.pipelineDrops ?? 0;
@@ -291,7 +298,7 @@ export function createIntroStart(profile, scheduled = false, confirmSetup = fals
 // Hold back the scripted Start until the same movie transition used by live
 // playback. Keep the original timing on ready profiles and move all later
 // inputs together when loading ran long. Ordinary input replays stay exact.
-export function createLbp2IntroReplay(entries) {
+export function createLbp2IntroReplay(entries, sync) {
   const starts = entries.filter(entry => entry.digital1 & 8);
   if (starts.length !== 1 || !Number.isSafeInteger(starts[0].frame)) {
     throw new Error("Expected a single scheduled Start for LBP2 intro playback");
@@ -305,20 +312,43 @@ export function createLbp2IntroReplay(entries) {
     frame: frame + offset, digital1: 0, digital2: offset ? 0 : 64,
     leftX: 128, leftY: 128, rightX: 128, rightY: 128,
   }));
-  const remaining = start => entries.slice(at).map(entry => ({
-    ...entry, frame: entry.frame + (start - starts[0].frame),
+  // Keep the Start press and its release together. All later commands
+  // follow the same individual guest flips relative to the matched scene.
+  let sentStart, previous, match;
+  const history = [];
+  const remaining = (start, offset = start - starts[0].frame) => entries.slice(at).map((entry, index) => ({
+    ...entry, frame: entry.frame + (index < 2 ? start - starts[0].frame : offset),
   }));
   return {
-    initial, remaining,
-    schedule(start, setupFrame) {
-      return [...initial, ...(Number.isSafeInteger(setupFrame) ? calibration(setupFrame) : []), ...remaining(start)];
+    initial, remaining, synchronized: Boolean(sync),
+    get match() { return match; },
+    schedule(start, setupFrame, offset) {
+      if (sync && !Number.isSafeInteger(offset)) throw new Error("Missing native 3D match");
+      return [...initial, ...(Number.isSafeInteger(setupFrame) ? calibration(setupFrame) : []), ...remaining(start, offset)];
     },
     update(flip, draws) {
+      if (sentStart !== undefined) {
+        if (!sync || match || flip < sentStart || !Number.isSafeInteger(draws) || flip <= previous.flip) return;
+        if (previous.flip === flip - 1 && draws >= previous.draws) history.push(draws - previous.draws);
+        else history.length = 0;
+        previous = { flip, draws };
+        if (history.length > sync.width) history.shift();
+        if (history.length !== sync.width) return;
+        const referenceFlip = sync.signals[history.join(",")];
+        if (!Number.isSafeInteger(referenceFlip)) return;
+        const offset = flip - referenceFlip;
+        const delayed = remaining(sentStart, offset).slice(2);
+        if (!delayed.length || delayed[0].frame <= Math.max(flip + 3, remaining(sentStart)[1].frame)) return;
+        match = { flip, referenceFlip, offset, draws: [...history] };
+        return delayed;
+      }
       if (!gate.update(flip, draws)) return;
       if (gate.state.phase === "setup") return calibration(flip + 4);
       // Queue the press on the RSX thread before its target flip.
       const frame = Math.max(starts[0].frame, flip + 4);
-      return remaining(frame);
+      sentStart = frame;
+      previous = { flip, draws };
+      return sync ? remaining(frame).slice(0, 2) : remaining(frame);
     },
   };
 }
@@ -445,4 +475,15 @@ export function requestRuntime(worker, request, response, timeoutMs = 15_000) {
 
 export function frameCount(frame) {
   return frame.emuFlipId ?? frame.workingSet?.flipCounter ?? frame.frameSequence ?? 0;
+}
+
+// The boot limit covers variable loading time. Once synchronized, finish at
+// the last requested measurement. Fixed-frame captures still need their
+// original final frame on the renderer worker.
+export function replayFrameLimit(options, match) {
+  if (!options.lbp2Sync || !match || options.captureRgba || options.captureEvery || options.readback ||
+      options.saveState || options.saveStatePath || !options.pipelineWindowEnd) return options.frames;
+  const end = Math.max(options.pipelineWindowEnd, options.presentationHashFrame ?? 0,
+    options.frameTiming === "pipeline" ? options.pipelineEnd : 0, options.spuProfileEndFlip ?? 0);
+  return Math.min(options.frames, end + match.offset);
 }

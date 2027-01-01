@@ -1476,7 +1476,7 @@ static void spu_web_refresh_dispatch_boundaries()
 		mark(mlaa_rows);
 		mark(mlaa_tiles);
 	}
-	if (utils::frame_timing::pipeline::first)
+	if (utils::frame_timing::pipeline::configured())
 	{
 		for (const auto pc : mlaa_boundaries) mark(pc);
 		mark(0x32a0);
@@ -5846,7 +5846,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						u32 chain_runner = span.runner;
 #ifdef RPCS3_WEB_JSPI
 						const bool mlaa_needs_wgsl_breakout =
-							mlaa_selection == spu_web_mlaa_mode::service || utils::frame_timing::pipeline::first ||
+							mlaa_selection == spu_web_mlaa_mode::service || utils::frame_timing::pipeline::configured() ||
 #ifdef RPCS3_STATIC_SPU_LINK
 							(mlaa_selection == spu_web_mlaa_mode::verify_threshold || mlaa_selection == spu_web_mlaa_mode::verify_blend ||
 								mlaa_mode == spu_web_mlaa_mode::verify || mlaa_mode == spu_web_mlaa_mode::verify_compact ||

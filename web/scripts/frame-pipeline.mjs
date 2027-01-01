@@ -497,7 +497,7 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
       hleInFifo, ppuHleByThread, fifoNotifications, queueWake, landmarks,
       ...(opts.pipeline && opts.fifoPublisher !== undefined &&
         { publisherWindow: publisherWindow(frames, flips, opts, dropped) }) },
-    frames, events: visible, links, wakes,
+    frames, events: visible, links, wakes, beforeDispatch,
     publishing: Object.values(fifoPublishers).flatMap(owner => owner.publishing).sort((a, b) => a.begin - b.begin),
   };
 }

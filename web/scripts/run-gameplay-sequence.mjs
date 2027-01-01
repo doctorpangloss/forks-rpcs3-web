@@ -20,7 +20,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { mlaaWindow, replayTiming } from "./performance-metrics.mjs";
 import { descriptorTimeline } from "./descriptor-timeline.mjs";
-import { earlyLbp2Delivery, earlyLbp2Inputs, lbp2Inputs } from "./write-lbp2-trace.mjs";
+import { earlyLbp2Delivery, earlyLbp2Inputs, lbp2Inputs, readLbp2Sync } from "./write-lbp2-trace.mjs";
 import { createLbp2IntroReplay } from "../public/rpcs3-runtime-session.mjs";
 import { fileURLToPath } from "node:url";
 import { matchedCheckpointInputs, matchedCheckpointWindow, replayCheckpoint, replayTitleBundles } from "./replay-checkpoint.mjs";
@@ -45,10 +45,19 @@ const matchIndex = process.argv.indexOf("--match-cold-window");
 if (matchIndex >= 0 && (!quick || probe || !process.argv[matchIndex + 1]))
   throw new Error("--match-cold-window requires a cold gameplay summary and --quick");
 const resumeIndex = process.argv.indexOf(probe ? "--probe" : quick ? "--quick" : "--resume");
-const early3d = process.argv.includes("--early-3d");
+// --sync-3d native-flips.json keeps the measurement and capture endpoints
+// in native coordinates. RPCS3_FRAMES is still the absolute safety limit.
+const syncArg = process.argv.indexOf("--sync-3d");
+const syncPath = syncArg < 0 ? undefined : process.argv[syncArg + 1];
+if (syncArg >= 0 && (!syncPath || syncPath.startsWith("--"))) throw new Error("--sync-3d needs native-flips.json");
+const early3d = process.argv.includes("--early-3d") || Boolean(syncPath);
 if (early3d) {
   if (resumeIndex >= 0 || process.env.RPCS3_INPUT_TRACE || process.env.RPCS3_GAMEPLAY_MENU_RETRY_UNTIL) {
     throw new Error("--early-3d supplies a cold LBP2 input trace and cannot override another replay");
+  }
+  if (syncPath) {
+    process.env.RPCS3_GAMEPLAY_END_FLIP ??= "2850";
+    process.env.RPCS3_FRAMES ??= String(Number(process.env.RPCS3_GAMEPLAY_END_FLIP) + 3000);
   }
   process.env.RPCS3_FRAMES ??= process.env.RPCS3_GAMEPLAY_END_FLIP ?? "2850";
   process.env.RPCS3_GAMEPLAY_START_FLIP ??= "2251";
@@ -180,6 +189,7 @@ process.env.RPCS3_STRICT_AOT ??= "1";
 
 const entries = early3d ? earlyLbp2Inputs(frames)
   : lbp2Inputs({ activeUntil: Number(process.env.RPCS3_TRACE_ACTIVE_UNTIL ?? 0), menuRetryUntil });
+const lbp2Sync = syncPath ? await readLbp2Sync(syncPath, entries) : undefined;
 
 const tracePath = path.join(out, "trace.json");
 const explicitTrace = process.env.RPCS3_INPUT_TRACE;
@@ -198,6 +208,7 @@ const env = {
   RPCS3_WEB_URL: url,
   RPCS3_CHROME_PROFILE: profile,
   RPCS3_FRAMES: String(frames),
+  RPCS3_LBP2_SYNC: lbp2Sync ? JSON.stringify(lbp2Sync) : undefined,
   RPCS3_CAPTURE_RGBA: captureRgba,
   RPCS3_CAPTURE_EVERY: String(captureEvery),
   RPCS3_CORE: process.env.RPCS3_CORE || "jspi",
@@ -235,6 +246,10 @@ const list = [...(report?.result?.frames ?? report?.frames ?? [])]
   .filter((f) => Number.isFinite(f?.emuFlipId) && Number.isFinite(f?.hostTimeMs))
   .sort((a, b) => a.emuFlipId - b.emuFlipId);
 
+const introReplayMatch = list.at(-1)?.introReplayMatch;
+const replayOffset = introReplayMatch?.offset ?? 0;
+const syncOk = !lbp2Sync || (Number.isSafeInteger(introReplayMatch?.offset) &&
+  list.at(-1)?.emuFlipId >= gameplayEndFlip + replayOffset);
 const gameplay = [];
 let gameplayDraws = 0;
 let drawActiveIntervals = 0;
@@ -245,7 +260,7 @@ let maxDpf = 0;
 for (let i = 1; i < list.length; i++) {
   const a = list[i - 1];
   const b = list[i];
-  if (b.emuFlipId > gameplayEndFlip) break;
+  if (b.emuFlipId > gameplayEndFlip + replayOffset) break;
   const de = b.emuFlipId - a.emuFlipId;
   const dt = b.hostTimeMs - a.hostTimeMs;
   if (de <= 0 || dt <= 0) continue;
@@ -253,8 +268,8 @@ for (let i = 1; i < list.length; i++) {
   if (dpf >= gameplayAnchor) firstDraw ??= b;
   if (dpf > maxDpf) maxDpf = dpf;
   // A sparse sample straddling the start also contains warmup flips and time.
-  if (a.emuFlipId < gameplayStartFlip - 1) continue;
-  if (gameplay.length || (b.emuFlipId >= gameplayStartFlip && dpf >= gameplayAnchor)) {
+  if (!syncOk || a.emuFlipId < gameplayStartFlip + replayOffset - 1) continue;
+  if (gameplay.length || (b.emuFlipId >= gameplayStartFlip + replayOffset && dpf >= gameplayAnchor)) {
     beforeGameplay ??= a;
     gameplayDraws += dpf * de;
     gameplay.push({ emuFlipId: b.emuFlipId, hostTimeMs: b.hostTimeMs, spuAotTable: b.spuAotTable, dpf });
@@ -298,12 +313,12 @@ const finalReplayFlip = list.at(-1)?.emuFlipId ?? 0;
 const padDelivery = report.result?.shutdown?.padDelivery;
 const introStartFlip = early3d ? padDelivery?.find(row => row.requested.digital1 & 8)?.requested.frame : undefined;
 let introSetupFlip;
-if (early3d && Number.isSafeInteger(introStartFlip)) {
-  const template = createLbp2IntroReplay(replayInputs);
+if (early3d && Number.isSafeInteger(introStartFlip) && (!lbp2Sync || introReplayMatch)) {
+  const template = createLbp2IntroReplay(replayInputs, lbp2Sync);
   const setup = padDelivery.find(({ requested }) => requested.frame > (template.initial.at(-1)?.frame ?? 0)
     && requested.frame < introStartFlip && (requested.digital2 & 64));
   introSetupFlip = setup?.requested.frame;
-  replayInputs = template.schedule(introStartFlip, introSetupFlip);
+  replayInputs = template.schedule(introStartFlip, introSetupFlip, introReplayMatch?.offset);
   // Save the concrete schedule so a control run can replay identical inputs.
   await writeFile(tracePath, JSON.stringify({ schema: 1, target: game, entries: replayInputs }) + "\n");
 }
@@ -324,9 +339,10 @@ const verifiedLinkControl = env.RPCS3_LINK_FIRMWARE_CALLS === undefined ||
   (["0", "1"].includes(env.RPCS3_LINK_FIRMWARE_CALLS) && linkFirmwareCalls === Number(env.RPCS3_LINK_FIRMWARE_CALLS));
 const spuProfile = report.result?.spuDispatchProfile;
 const verifiedSpuProfile = (env.RPCS3_SPU_WAIT_SAMPLES !== "1" || spuProfile?.waitSamples?.polls > 0) &&
-  (env.RPCS3_SPU_PROFILE_END_FLIP === undefined || (spuProfile?.startFlip === Number(env.RPCS3_SPU_PROFILE_START_FLIP) &&
-    spuProfile?.endFlip === Number(env.RPCS3_SPU_PROFILE_END_FLIP)));
-const runtimeOk = code === 0 && verifiedSpuProfile && verifiedSpursControl && verifiedSpursFirmwareControl && verifiedFiberControl && verifiedLinkControl && replayInputVerified &&
+  (env.RPCS3_SPU_PROFILE_END_FLIP === undefined || (spuProfile?.startFlip ===
+    (Number(env.RPCS3_SPU_PROFILE_START_FLIP) ? Number(env.RPCS3_SPU_PROFILE_START_FLIP) + replayOffset : 0) &&
+    spuProfile?.endFlip === Number(env.RPCS3_SPU_PROFILE_END_FLIP) + replayOffset));
+const runtimeOk = code === 0 && syncOk && verifiedSpuProfile && verifiedSpursControl && verifiedSpursFirmwareControl && verifiedFiberControl && verifiedLinkControl && replayInputVerified &&
   (env.RPCS3_STRICT_AOT !== "1" || strictAotVerified) && (env.RPCS3_SAVE_STATE !== "1" || saved);
 const wallMs = Math.round(performance.now() - startedAt);
 const sampleReadyMs = lastGameplay ? Math.round(lastGameplay.hostTimeMs - performance.timeOrigin - startedAt) : undefined;
@@ -379,6 +395,7 @@ const summary = {
   earlyDelivery,
   introStartFlip,
   introSetupFlip,
+  ...(lbp2Sync && { syncOk, introReplayMatch, nativeFirstDraw: lbp2Sync.nativeFirstDraw }),
   gameplayFrames: gameplay.length,
   gameplayFlips,
   gameplayDraws: Math.round(gameplayDraws),
@@ -406,6 +423,7 @@ const summary = {
   ppuInstructions,
   ppuUnregisteredHleCalls,
   spuInstructions,
+  sparseVmProbe: list.at(-1)?.sparseVmProbe,
   strictAotVerified,
   droppedPackets,
   stoppedCleanly,

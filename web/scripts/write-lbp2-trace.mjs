@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -46,6 +46,40 @@ export function earlyLbp2Inputs(activeUntil) {
     if (Math.floor((entry.frame - activeFrom) / 1200) % 2) entry.leftX = 255 - entry.leftX;
   }
   return entries;
+}
+
+// The movie ends at a different flip on each host. Match the changing
+// geometry during level startup before sending the next controller command.
+export async function readLbp2Sync(path, entries) {
+  const native = JSON.parse(await readFile(path, "utf8"));
+  const at = entries.findIndex(e => e.digital1 & 8);
+  const start = entries[at]?.frame;
+  const next = entries[at + 2]?.frame;
+  const starts = native.padDelivery?.filter(e => e.requested?.digital1 & 8) ?? [];
+  const [delivered] = starts;
+  if (at < 0 || !Number.isSafeInteger(start) || !Number.isSafeInteger(next) || starts.length !== 1 ||
+      delivered.requested.frame !== start || delivered.appliedFrame !== start ||
+      delivered.firstReport?.frame !== start || !(delivered.firstReport.digital1 & 8) ||
+      native.schemaVersion !== 2 || native.dropped !== 0) {
+    throw new Error("Expected a native flip report with the same delivered intro Start and no dropped samples");
+  }
+  const frames = native.frames.filter(s => s.emuFlipId >= start && s.emuFlipId < next);
+  if (frames.length !== next - start || frames.some((s, i) => s.emuFlipId !== start + i ||
+      !Number.isSafeInteger(s.drawCalls) || s.drawCalls < 0)) {
+    throw new Error("Native replay has incomplete draw counts between Start and the next press");
+  }
+  const first = frames.findIndex(s => s.drawCalls >= 300);
+  const width = 8;
+  const ends = new Map();
+  for (let i = width - 1; i < frames.length; i++) {
+    const draws = frames.slice(i - width + 1, i + 1).map(s => s.drawCalls);
+    if (Math.min(...draws) < 300 || new Set(draws).size < 4) continue;
+    const key = draws.join(",");
+    ends.set(key, ends.has(key) ? null : frames[i].emuFlipId);
+  }
+  const signatures = Object.fromEntries([...ends].filter(([, end]) => end && end + 4 < next));
+  if (!Object.keys(signatures).length) throw new Error("No unique 3D draw sequence in the native intro");
+  return { signals: signatures, width, nativeFirstDraw: frames[first].emuFlipId };
 }
 
 // A scheduled change can be overwritten before the game ever polls cellPad.

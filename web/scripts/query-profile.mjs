@@ -12,6 +12,7 @@
 //   --trailing-sec removes time from the end of that window, such as shutdown.
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs run.cpuprofile --all-workers --cpu-report report.json --gameplay-start-flip 41 --gameplay-end-flip 160 --fifo-publisher 0x1000000
+//   Use --before-signal-job for only the part of each RSX wait preceding its matched SPU job.
 //   node web/scripts/query-profile.mjs run.cpuprofile --combine-workers --cpu-report report.json --gameplay-start-flip 4613 --gameplay-end-flip 4702 --semaphore-address 0x20300580 --semaphore-span
 //   Add --min-flip-ms or --max-flip-ms to select frames by RSX flip interval.
 //   node web/scripts/query-profile.mjs report.json --reservation-waits replay.log --semaphore-address 0x20300580
@@ -141,6 +142,7 @@ function parseArgs(argv) {
       opts.semaphoreAddress = address;
     }
     else if (a === "--semaphore-span") opts.semaphoreSpan = true;
+    else if (a === "--before-signal-job") opts.beforeSignalJob = true;
     else if (a === "--fifo-publisher") {
       opts.fifoPublisher = Number(argv[++i]);
       if (!Number.isInteger(opts.fifoPublisher) || opts.fifoPublisher < 1 || opts.fifoPublisher > 0xffffffff)
@@ -316,16 +318,28 @@ function comparePadDelivery(report, reference, { gameplayStartFlip: start, gamep
   const fields = ["digital1", "digital2", "leftX", "leftY", "rightX", "rightY"];
   const same = (a, b) => fields.every(key => Number.isInteger(a[key]) && a[key] === b[key]);
   function samples(data) {
-    const rows = data.padDelivery ?? data.flips?.padDelivery ?? data.result?.shutdown?.padDelivery;
+    const rows = data.padDelivery ?? data.flips?.padDelivery ?? data.result?.shutdown?.padDelivery ?? data.shutdown?.padDelivery;
     if (!Array.isArray(rows)) throw new Error("Pad delivery missing. Enable RPCS3_TRACE_PAD_DELIVERY=1 on both replays.");
+    const match = data.introReplayMatch ?? data.result?.introReplayMatch ?? data.result?.frames?.at(-1)?.introReplayMatch;
+    if (match && (!Number.isSafeInteger(match.offset) || match.flip - match.referenceFlip !== match.offset ||
+        !(start > match.referenceFlip))) {
+      throw new Error("Compare synchronized pad delivery after the native 3D match");
+    }
+    const offset = match?.offset ?? 0;
     const records = new Map(), occurrences = new Map();
     for (const row of rows) {
-      const frame = row.requested?.frame;
-      if (!Number.isSafeInteger(frame)) throw new Error("Invalid pad change frame");
+      if (!Number.isSafeInteger(row.requested?.frame)) throw new Error("Invalid pad change frame");
+      const frame = row.requested.frame - offset;
+      if (!Number.isSafeInteger(frame)) throw new Error("Invalid shifted pad change frame");
       if (frame < start || frame >= end) continue;
       const index = occurrences.get(frame) ?? 0;
       occurrences.set(frame, index + 1);
-      records.set(`${frame}.${index}`, row);
+      records.set(`${frame}.${index}`, offset ? {
+        ...row, requested: { ...row.requested, frame },
+        appliedFrame: Number.isSafeInteger(row.appliedFrame) ? row.appliedFrame - offset : row.appliedFrame,
+        firstReport: Number.isSafeInteger(row.firstReport?.frame) ?
+          { ...row.firstReport, frame: row.firstReport.frame - offset } : row.firstReport,
+      } : row);
     }
     return records;
   }
@@ -345,6 +359,8 @@ function comparePadDelivery(report, reference, { gameplayStartFlip: start, gamep
       else {
         result.matchingReports++;
         if (a.firstReport.frame === b.firstReport.frame) result.matchingReportTimes++;
+        else if (report.introReplayMatch || report.result?.introReplayMatch)
+          result.firstReportDelayDifference ??= { frame: a.requested.frame, actual: a.firstReport.frame, reference: b.firstReport.frame };
         continue;
       }
     }
@@ -468,7 +484,7 @@ function summarizeReportJson(data, opts) {
       threads: selected.map(line => line.slice(0, lineLimit)),
     };
   }
-  const frames = result.frames ?? data.frames ?? [];
+  const frames = result.frames ?? data.frames ?? (opts.windowFlips ? data.replaySamples : undefined) ?? [];
   if ((data.emulation || data.cadence) && !frames.length) {
     // A timing-only report intentionally has no draw-by-draw history.
     // Avoid inventing zero frame times or selecting "gameplay" by draw density.
@@ -553,7 +569,7 @@ function summarizeReportJson(data, opts) {
   if (opts.replayWindow) {
     const native = data.flips ?? data;
     if (opts.windowFlips && (probe || !frames.length || Number.isFinite(native.frames?.[0]?.monotonicUs))) {
-      throw new Error("--window-flips requires timed browser frame records");
+      throw new Error("--window-flips requires timed browser or desktop frame records");
     }
     if (native.schemaVersion === 2 && native.frames?.length && Number.isFinite(native.frames[0].monotonicUs)) {
       return summarizeNativeReplayWindow(native, opts);
@@ -776,6 +792,7 @@ function summarizeReportJson(data, opts) {
     gameplayStretchFrames: desktopWindow?.flips ?? data.gameplay?.stretchFrames ?? gameplaySummary?.stretchFrames ?? stretch.length,
     ...(desktopWindow ? { gameplayWindow: desktopWindow, fpsSource: "gameplayWindow (desktop counter endpoints)",
       introStartFlip: data.introStartFlip, introSetupFlip: data.introSetupFlip, earlyDelivery: data.earlyDelivery,
+      introReplayMatch: data.introReplayMatch,
       strictAotVerified: data.strictAotVerified, replayInputVerified: data.replayInputVerified } : {}),
     gameplayFlips,
     gameplayDraws,
@@ -818,6 +835,7 @@ function summarizeReportJson(data, opts) {
       summaryUnobservedFlips: siblingSummary.msPerFrame?.unobserved } : {}),
     meanMsPerFrame: probe ? null : Number(meanMs.toFixed(2)),
     ppuInstructions: lastFrame?.ppuInstructions ?? data.ppuInstructionsTotal ?? data.workingSet?.ppuInstructions ?? data.status?.ppuInstructions,
+    sparseVmProbe: lastFrame?.sparseVmProbe ?? data.sparseVmProbe,
     spuInstructions: lastFrame?.spuInstructions ?? data.spuInstructionsTotal ?? data.workingSet?.spuInstructions ?? data.status?.spuInstructions,
     ppuDirectHleCalls: lastFrame?.ppuDirectHleCalls ?? data.ppuDirectHleCallsTotal ?? data.status?.ppuDirectHleCalls,
     ppuFirmwareHleCalls: lastFrame?.ppuFirmwareHleCalls ?? data.ppuFirmwareHleCallsTotal ?? data.status?.ppuFirmwareHleCalls,
@@ -1501,11 +1519,13 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
     // Keep each Chrome worker separate. A guest ID selects time windows
     // ending at its RSX publication, never a worker by CPU rank.
     let publications, nextPublication = 0;
-    if (opts.fifoPublisher !== undefined) {
-      if (opts.semaphoreAddress !== undefined) throw new Error("Choose a FIFO publisher or a semaphore");
+    if (opts.fifoPublisher !== undefined || opts.beforeSignalJob) {
+      if (opts.semaphoreAddress !== undefined || (opts.beforeSignalJob && opts.fifoPublisher !== undefined))
+        throw new Error("Choose one of --before-signal-job, --fifo-publisher or --semaphore-address");
       const pipeline = pipelineReport(result, opts);
-      if (!pipeline.summary.complete) throw new Error("FIFO publisher filtering requires a complete pipeline");
-      publications = pipeline.publishing.filter(e => e.thread === opts.fifoPublisher)
+      if (!pipeline.summary.complete) throw new Error("CPU sample filtering requires a complete pipeline");
+      const spans = opts.beforeSignalJob ? pipeline.beforeDispatch : pipeline.publishing.filter(e => e.thread === opts.fifoPublisher);
+      publications = spans.sort((a, b) => a.begin - b.begin)
         .map(e => ({ startedUs: e.begin, durationUs: e.end - e.begin }));
     }
     if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined || publications) {
@@ -1559,11 +1579,11 @@ if (raw && Array.isArray(raw.nodes) && Array.isArray(raw.samples)) {
         maxFlipMs: opts.maxFlipMs,
         ...(opts.semaphoreAddress !== undefined && { semaphoreAddress: opts.semaphoreAddress, semaphoreSpan: !!opts.semaphoreSpan }),
         ...(opts.semaphoreSpan && { spans: intervals.length }),
-        ...(publications && { fifoPublisher: opts.fifoPublisher, spans: intervals.length }),
+        ...(publications && { fifoPublisher: opts.fifoPublisher, beforeSignalJob: opts.beforeSignalJob, spans: intervals.length }),
         ...(opts.semaphoreAddress !== undefined && omittedSemaphores > 0 && { omittedSemaphores }),
       });
     }
-  } else if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined || opts.fifoPublisher !== undefined) {
+  } else if (opts.minFlipMs !== undefined || opts.maxFlipMs !== undefined || opts.semaphoreAddress !== undefined || opts.fifoPublisher !== undefined || opts.beforeSignalJob) {
     throw new Error("CPU profile flip filtering requires --cpu-report");
   }
   if (opts.allWorkers && meta) {
