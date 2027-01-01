@@ -41,6 +41,7 @@ namespace ps3recomp
 		bool return_to_dispatcher = false;
 		bool link_ppu_imports = false;
 		bool link_ppu_branches = false;
+		bool call_ppu_leaves = false;
 		bool link_hle_exports = false;
 		std::vector<uint32_t> observe_pcs;
 		bool ghidra_decomp_comments = false;
@@ -85,6 +86,9 @@ namespace ps3recomp
 		std::optional<bool> return_dispatch;
 		bool linked_ppu_imports = false;
 		bool linked_ppu_branches = false;
+		bool call_ppu_leaves = false;
+		uint32_t ppu_leaf_bodies = 0;
+		uint32_t ppu_leaf_calls = 0;
 		uint32_t total_blocks = 0;
 		uint32_t jump_table_splits = 0;
 	};
@@ -113,7 +117,8 @@ namespace ps3recomp
 		std::unique_ptr<llvm::Module>& out_mod,
 		std::vector<uint32_t>& out_emitted_addrs,
 		std::string& err,
-		const std::vector<uint32_t>& observe_pcs = {});
+		const std::vector<uint32_t>& observe_pcs = {},
+		std::span<const u32> leaf_targets = {});
 
 	// Stage 1B: Lift 100% of a ModuleDescriptor's PPU code into sharded LLVM IR or Ghidra C++20.
 	bool lift_module(

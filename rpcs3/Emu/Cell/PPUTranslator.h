@@ -95,6 +95,8 @@ class PPUTranslator final : public cpu_translator
 
 	// Block entry addresses translated into this module part (wasm AOT): calls to any other address go through the guest-address table
 	std::unordered_set<u32> m_wasm_part_blocks;
+	std::span<const u32> m_wasm_leaf_targets;
+	bool m_wasm_leaf_body = false;
 	std::unordered_set<u32> m_wasm_observers;
 	std::span<const wasm_codegen::jump_table_entry> m_wasm_jump_tables;
 	bool m_wasm_shadow_lr = false;
@@ -122,6 +124,7 @@ class PPUTranslator final : public cpu_translator
 public:
 	void set_wasm_hle_exports(const std::unordered_map<u32, u32>& exports) { m_wasm_hle_exports = exports; }
 	void add_wasm_direct_targets(const std::vector<u32>& addrs) { m_wasm_part_blocks.insert(addrs.begin(), addrs.end()); }
+	void set_wasm_leaf_targets(std::span<const u32> targets) { m_wasm_leaf_targets = targets; }
 	void add_wasm_observers(const std::vector<u32>& addrs) { m_wasm_observers.insert(addrs.begin(), addrs.end()); }
 	void set_wasm_jump_tables(std::span<const wasm_codegen::jump_table_entry> tables) { m_wasm_jump_tables = tables; }
 
@@ -386,7 +389,7 @@ public:
 	llvm::Type* GetContextType();
 
 	// Parses PPU opcodes and translate them into LLVM IR
-	llvm::Function* Translate(const ppu_function& info);
+	llvm::Function* Translate(const ppu_function& info, bool leaf_body = false);
 	llvm::Function* GetSymbolResolver(const ppu_module<lv2_obj>& info);
 
 	void MFVSCR(ppu_opcode_t op);

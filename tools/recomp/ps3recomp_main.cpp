@@ -606,6 +606,7 @@ namespace
 			"    --paged-memory  Use mapped host pages for wasm64 PPU reads and stores (build or firmware).\n"
 			"    --return-dispatch --link-ppu-imports  Lower verified executable import calls across Wasm shards.\n"
 			"    --return-dispatch --link-ppu-branches  Link fixed executable branches into one Wasm instance.\n"
+			"    --call-ppu-leaves  Use bounded Wasm calls for closed PPU leaves with --link-ppu-branches.\n"
 			"    --simd-ppu-spills  Use SIMD byte swaps for groups of 64-bit guest loads and stores.\n"
 			"    --group-ppu-reads  Share page guards across independent reads on paged wasm64.\n"
 			"    --return-dispatch --link-hle-exports  Link audited same-module PRX branches to the HLE bridge in the LLVM frontend.\n";
@@ -789,6 +790,7 @@ int main(int argc, char** argv)
 		else if (arg == "--return-dispatch") lift_opts.return_to_dispatcher = true;
 		else if (arg == "--link-ppu-imports") lift_opts.link_ppu_imports = true;
 		else if (arg == "--link-ppu-branches") lift_opts.link_ppu_branches = true;
+		else if (arg == "--call-ppu-leaves") lift_opts.call_ppu_leaves = true;
 		else if (arg == "--link-hle-exports") lift_opts.link_hle_exports = true;
 		else if (arg == "-j" && i + 1 < argc) jobs = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 0));
 		else if (arg == "--shard-filter" && i + 1 < argc) shard_filter = argv[++i];
@@ -829,6 +831,11 @@ int main(int argc, char** argv)
 	if (comp_opts.paged_memory && (!memory64 || (cmd != "build" && cmd != "firmware")))
 	{
 		std::cerr << "--paged-memory requires RPCS3_WASM64=1 with build or firmware\n";
+		clean_exit(2);
+	}
+	if (lift_opts.call_ppu_leaves && !lift_opts.link_ppu_branches)
+	{
+		std::cerr << "--call-ppu-leaves requires --link-ppu-branches\n";
 		clean_exit(2);
 	}
 	if (lift_opts.link_ppu_branches && (cmd != "build" || !lift_opts.return_to_dispatcher || comp_opts.static_lib ||
@@ -1818,6 +1825,7 @@ int main(int argc, char** argv)
 	          << " simd_spills=" << compiled.total_simd_spills
 	          << " grouped_reads=" << compiled.total_grouped_reads
 	          << " linked_ppu_branches=" << compiled.total_external_ppu_calls
+	          << " ppu_leaf_bodies=" << lifted.ppu_leaf_bodies << " ppu_leaf_calls=" << lifted.ppu_leaf_calls
 	          << " local_table_parts=" << compiled.local_table_parts
 	          << " jump_tables=" << desc.jump_tables.size()
 	          << " lowered_jump_tables=" << compiled.total_jump_tables

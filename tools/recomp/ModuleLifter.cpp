@@ -555,6 +555,61 @@ namespace ps3recomp
 		return !out_blocks.empty();
 	}
 
+	// The standard entry remains addressable at every block. Only clone small,
+	// closed functions reached by a linked branch with a local continuation.
+	// Never allow an indirect exit or another call to grow the Wasm stack.
+	static std::vector<u32> plan_leaf_calls(const ModuleDescriptor& desc, std::span<const BlockPlanEntry> blocks)
+	{
+		ppu_module<lv2_obj> info;
+		populate_ppu_module_from_desc(desc, info);
+		std::unordered_set<u32> calls;
+		std::vector<u32> leaves;
+		while (!blocks.empty())
+		{
+			const u32 start = blocks.front().function_addr;
+			const auto end = std::find_if(blocks.begin(), blocks.end(), [start](const auto& b) { return b.function_addr != start; });
+			const auto fn = blocks.first(end - blocks.begin());
+			blocks = blocks.subspan(fn.size());
+			const auto local = [fn](u32 pc)
+			{
+				const auto dest = std::lower_bound(fn.begin(), fn.end(), pc, [](const auto& b, u32 addr) { return b.addr < addr; });
+				return dest != fn.end() && dest->addr == pc && dest->size;
+			};
+
+			const u32 size = fn.front().function_size;
+			bool closed = size && size <= 1024 && executable_extent(desc, start, size) == size;
+			u32 cursor = start;
+			bool returned = false;
+			for (const auto& b : fn)
+			{
+				const u32 extent = executable_extent(desc, b.addr, b.size);
+				if (cursor != b.addr || !extent || extent != b.size) closed = false;
+				cursor = b.addr + extent;
+				for (u32 pc = b.addr; pc < cursor; pc += 4)
+				{
+					const ppu_opcode_t op{*ensure(info.get_ptr<u32>(pc))};
+					const auto type = g_ppu_itype.decode(op.opcode);
+					returned = type == ppu_itype::BCLR && !op.lk && (op.bo & 0x14) == 0x14;
+					if (type == ppu_itype::B || type == ppu_itype::BC)
+					{
+						const u32 target = (op.aa ? 0 : pc) + (type == ppu_itype::B ? +op.bt24 : +op.bt14);
+						if (op.lk && local(pc + 4) && !local(target)) calls.insert(target);
+						if (op.lk || !local(target)) closed = false;
+					}
+					else if (type == ppu_itype::UNK || type == ppu_itype::SC || type == ppu_itype::BCCTR ||
+						(type == ppu_itype::BCLR && op.lk) || (type == ppu_itype::MTSPR && op.spr == (8 << 5)))
+					{
+						closed = false;
+					}
+				}
+			}
+			if (closed && returned && cursor == start + size) leaves.push_back(start);
+		}
+		for (const auto& stub : desc.materialize_sce_stubs(true)) calls.erase(stub.stub_pc);
+		std::erase_if(leaves, [&](u32 addr) { return !calls.contains(addr); });
+		return leaves;
+	}
+
 	bool lift_planned_shard_to_llvm(
 		const ModuleDescriptor& desc,
 		std::span<const BlockPlanEntry> all_blocks,
@@ -568,7 +623,8 @@ namespace ps3recomp
 		std::unique_ptr<llvm::Module>& out_mod,
 		std::vector<uint32_t>& out_emitted_addrs,
 		std::string& err,
-		const std::vector<uint32_t>& observe_pcs)
+		const std::vector<uint32_t>& observe_pcs,
+		std::span<const u32> leaf_targets)
 	{
 		using namespace llvm;
 		out_mod.reset();
@@ -657,6 +713,7 @@ namespace ps3recomp
 #endif
 		translator.set_wasm_hle_exports(hle_exports);
 		translator.add_wasm_observers(observe_pcs);
+		translator.set_wasm_leaf_targets(leaf_targets);
 		if (!desc.is_prx && !desc.is_relocatable_wasm)
 		{
 			translator.set_wasm_jump_tables(desc.jump_tables);
@@ -703,6 +760,18 @@ namespace ps3recomp
 			}
 			const uint32_t emitted_pc = fn.addr - reloc_base;
 			blocks.emplace(emitted_pc, translated);
+			if (std::binary_search(leaf_targets.begin(), leaf_targets.end(), fn.addr))
+			{
+				auto* leaf = cast<Function>(mod->getOrInsertFunction(fmt::format("__0x%x_leaf", fn.addr), fn_ty).getCallee());
+				leaf->addParamAttr(1, Attribute::NoAlias);
+				leaf->addFnAttr(Attribute::NoUnwind);
+				leaf->setVisibility(GlobalValue::HiddenVisibility);
+				if (!translator.Translate(fn, true))
+				{
+					err = fmt::format("Failed to lift leaf at 0x%x in %s", fn.addr, desc.name);
+					return false;
+				}
+			}
 
 			for (const auto& [block_addr, block_size] : fn.blocks)
 			{
@@ -784,6 +853,13 @@ namespace ps3recomp
 			return false;
 		}
 		out.linked_ppu_branches = opts.link_ppu_branches;
+		if (const char* shadow = std::getenv("RPCS3_PPU_SHADOW_LR"); opts.call_ppu_leaves &&
+			(!opts.link_ppu_branches || (shadow && shadow[0] == '1')))
+		{
+			err = "--call-ppu-leaves requires --link-ppu-branches and the standard PPU ABI";
+			return false;
+		}
+		out.call_ppu_leaves = opts.call_ppu_leaves;
 		if (!opts.observe_pcs.empty() && (desc.is_relocatable_wasm || opts.frontend != LiftFrontend::LlvmIr))
 		{
 			err = "PPU instruction probes require a non-relocatable LLVM executable";
@@ -840,6 +916,7 @@ namespace ps3recomp
 				: lhs.addr < rhs.addr;
 		});
 
+		const auto leaves = opts.call_ppu_leaves ? plan_leaf_calls(desc, all_blocks) : std::vector<u32>{};
 		const std::string gh_home = opts.ghidra_home.empty() ? default_ghidra_home() : opts.ghidra_home;
 		const uint32_t shard_cap = std::max<uint32_t>(64u, opts.max_blocks_per_shard);
 
@@ -924,9 +1001,20 @@ namespace ps3recomp
 			{
 				jit_compiler jit({}, "");
 				std::unique_ptr<llvm::Module> mod;
-				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, hle_exports, extra_direct_targets, jit, mod, shard.block_addrs, err, opts.observe_pcs))
+				if (!lift_planned_shard_to_llvm(desc, all_blocks, pos, end_pos, suffix, opts.return_to_dispatcher, hle_exports, extra_direct_targets, jit, mod, shard.block_addrs, err, opts.observe_pcs, leaves))
 				{
 					return false;
+				}
+				if (opts.call_ppu_leaves)
+				{
+					for (const auto& fn : *mod)
+					{
+						if (fn.getName().starts_with("__0x") && fn.getName().ends_with("_leaf"))
+						{
+							out.ppu_leaf_bodies += !fn.isDeclaration();
+							out.ppu_leaf_calls += fn.getNumUses();
+						}
+					}
 				}
 				llvm::raw_string_ostream ll_out(shard.text);
 				ll_out << *mod;

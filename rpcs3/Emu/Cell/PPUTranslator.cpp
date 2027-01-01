@@ -233,7 +233,7 @@ Type* PPUTranslator::GetContextType()
 u32 ppu_get_far_jump(u32 pc);
 bool ppu_test_address_may_be_mmio(std::span<const be_t<u32>> insts);
 
-Function* PPUTranslator::Translate(const ppu_function& info)
+Function* PPUTranslator::Translate(const ppu_function& info, bool leaf_body)
 {
 #ifndef RPCS3_WEB
 	extern u32 ppu_native_publish_probe_pc(u32& reg);
@@ -245,7 +245,8 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 	m_addr = info.addr - base;
 	m_attr = m_info.attr;
 
-	m_function = m_module->getFunction(fmt::format("__0x%x", m_addr));
+	m_wasm_leaf_body = leaf_body;
+	m_function = m_module->getFunction(leaf_body ? fmt::format("__0x%x_leaf", m_addr) : fmt::format("__0x%x", m_addr));
 	m_wasm_local_blocks.clear();
 	ResetLocalRegisters();
 
@@ -337,7 +338,7 @@ Function* PPUTranslator::Translate(const ppu_function& info)
 	}
 
 	BasicBlock* dispatch = entry_body;
-	if (m_wasm_aot && m_wasm_local_blocks.size() > 1)
+	if (m_wasm_aot && !m_wasm_leaf_body && m_wasm_local_blocks.size() > 1)
 	{
 		dispatch = BasicBlock::Create(m_context, "__aot_dispatch", m_function);
 	}
@@ -722,6 +723,17 @@ Value* PPUTranslator::RotateLeft(Value* arg, Value* n)
 
 void PPUTranslator::CallFunction(u64 target, Value* indirect, bool link)
 {
+	// Defensive boundary for translator-generated edges (e.g. a split
+	// fallthrough). A leaf never tail-calls arbitrary guest code under a
+	// live Wasm caller, even if a future opcode lowers to a new side exit.
+	if (m_wasm_leaf_body && (link || indirect || !m_wasm_local_blocks.contains(static_cast<u32>(target))))
+	{
+		RegStore(indirect ? Trunc(indirect, GetType<u32>()) : m_ir->getInt32(static_cast<u32>(target)), m_cia);
+		FlushRegisters();
+		m_ir->CreateRetVoid();
+		return;
+	}
+
 	const auto type = m_function->getFunctionType();
 	const auto block = m_ir->GetInsertBlock();
 
@@ -877,7 +889,30 @@ void PPUTranslator::CallFunction(u64 target, Value* indirect, bool link)
 						runtime_target = Trunc(m_ir->CreateAdd(m_seg0, m_ir->getInt64(target_last - base)), GetType<u32>());
 					}
 
-					m_ir->CreateStore(runtime_target, m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals)));
+					const auto cia_ptr = m_ir->CreateStructGEP(m_thread_type, m_thread, static_cast<uint>(&m_cia - m_locals));
+					m_ir->CreateStore(runtime_target, cia_ptr);
+
+					// Only an offline-proven leaf may keep its caller on the Wasm
+					// stack. A scheduler exit must unwind to the dispatcher with the
+					// precise guest PC, just like a normal table entry.
+					const u32 resume_pc = static_cast<u32>(m_addr + 4);
+					if (link && !m_reloc && !m_wasm_leaf_body && !m_wasm_shadow_lr &&
+						m_wasm_local_blocks.contains(resume_pc) &&
+						std::binary_search(m_wasm_leaf_targets.begin(), m_wasm_leaf_targets.end(), target_last))
+					{
+						auto leaf = m_module->getOrInsertFunction(fmt::format("__0x%x_leaf", target_last), type);
+						const auto call = m_ir->CreateCall(leaf, {m_exec, m_thread, seg0, m_base, GetGpr(0), GetGpr(1), GetGpr(2)});
+						call->setTailCallKind(llvm::CallInst::TCK_NoTail);
+						const auto cia = m_ir->CreateLoad(GetType<u32>(), cia_ptr);
+						const auto state = m_ir->CreateLoad(GetType<u32>(), m_ir->CreateStructGEP(m_thread_type, m_thread, 1));
+						state->setAtomic(llvm::AtomicOrdering::Monotonic);
+						const auto resume = m_ir->CreateAnd(m_ir->CreateIsNull(state), m_ir->CreateICmpEQ(cia, m_ir->getInt32(resume_pc)));
+						const auto unwind = BasicBlock::Create(m_context, "__leaf_unwind", m_function);
+						m_ir->CreateCondBr(resume, m_wasm_local_blocks.at(resume_pc), unwind, m_md_likely);
+						m_ir->SetInsertPoint(unwind);
+						m_ir->CreateRetVoid();
+						return;
+					}
 				}
 
 				if (g_cfg.core.ppu_prof)
@@ -3135,6 +3170,14 @@ void PPUTranslator::BCLR(ppu_opcode_t op)
 	}
 
 	UseCondition(CheckBranchProbability(op.bo), CheckBranchCondition(op.bo, op.bi));
+
+	if (m_wasm_leaf_body && !op.lk)
+	{
+		RegStore(Trunc(target, GetType<u32>()), m_cia);
+		FlushRegisters();
+		m_ir->CreateRetVoid();
+		return;
+	}
 
 	// Opt-in Shadow-LR ABI (RPCS3_PPU_SHADOW_LR=1): return 0 on matching host
 	// expected_lr so synchronous blr executes a native Wasm/ARM64 ret without

@@ -891,6 +891,9 @@ namespace ps3recomp
 			   << ", \"returnDispatch\": " << *lifted.return_dispatch
 			   << ", \"linkPpuImports\": " << lifted.linked_ppu_imports
 			   << ", \"linkPpuBranches\": " << lifted.linked_ppu_branches
+			   << ", \"callPpuLeaves\": " << lifted.call_ppu_leaves
+			   << ", \"ppuLeafBodies\": " << lifted.ppu_leaf_bodies
+			   << ", \"ppuLeafCalls\": " << lifted.ppu_leaf_calls
 			   << ", \"simdPpuSpills\": " << opts.simd_ppu_spills
 			   << ", \"groupPpuReads\": " << opts.group_ppu_reads
 			   << ", \"inlineReads\": " << opts.inline_reads

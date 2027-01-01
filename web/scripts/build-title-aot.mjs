@@ -62,7 +62,7 @@ const shardSpuByImage = args.includes("--spu-shard-by-image");
 const collectSpuPrograms = Boolean(spuEdgeProfile || spuCatalogOnly || keepSpuLinkInputs || shardSpuByImage || spuChain || spuStaticLib);
 const packWgslRegisters = args.includes("--pack-spu-wgsl-registers");
 if (!firmwareArg || !discArg || !outputArg) {
-  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--link-ppu-imports] [--link-ppu-branches] [--simd-ppu-spills] [--group-ppu-reads] [--memory64 --paged-memory] [--adopt-existing-ppu] [--spu-lift-cache=DIR] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--spu-shard-by-image] [--keep-spu-link-inputs]");
+  throw new Error("usage: build-title-aot.mjs --firmware=DEV_FLASH --disc=ISO --out=DIR [--game-data=DIR] [--game-runtime-firmware] [--link-report-only | --relink-hle | --spu-only | --spu-catalog-only [--spu-catalog-source=firmware|disc|game-data] | --ppu-only] [--spu-overlays=JSON] [--compiler=PATH] [--jobs=N] [--no-ppu-regions] [--inline-ppu-writes] [--link-ppu-imports] [--link-ppu-branches [--call-ppu-leaves]] [--simd-ppu-spills] [--group-ppu-reads] [--memory64 --paged-memory] [--adopt-existing-ppu] [--spu-lift-cache=DIR] [--pack-spu-wgsl-registers] [--spu-chain] [--spu-profile-edges | --spu-edge-profile=JSON [--spu-region-symbol=REGEX]] [--spu-shard-by-image] [--keep-spu-link-inputs]");
 }
 if (profileSpuEdges && spuEdgeProfile) throw new Error("choose either SPU edge sampling or a recorded SPU edge profile");
 if (spuCatalogSource !== undefined && (!spuCatalogOnly || !["firmware", "disc", "game-data"].includes(spuCatalogSource))) {
@@ -91,6 +91,8 @@ const ppuMemory = pagedMemory ? ["--paged-memory"] : [];
 const ppuMemoryPasses = ["--simd-ppu-spills", "--group-ppu-reads"].filter(opt => args.includes(opt));
 const linkPpuImports = args.includes("--link-ppu-imports");
 const linkPpuBranches = args.includes("--link-ppu-branches");
+const callPpuLeaves = args.includes("--call-ppu-leaves");
+if (callPpuLeaves && !linkPpuBranches) throw new Error("--call-ppu-leaves requires --link-ppu-branches");
 if (linkPpuBranches && staticPpuOut) throw new Error("--link-ppu-branches requires a shared Wasm executable");
 if (ppuMemoryPasses.includes("--group-ppu-reads") && !pagedMemory)
   throw new Error("--group-ppu-reads requires --paged-memory");
@@ -307,6 +309,7 @@ function readCachedPpu(moduleDir, sha1, relocatable, sourceHash, expectReturnDis
       (policy.pagedMemory === true) !== pagedMemory ||
       (policy.linkPpuImports === true) !== (linkPpuImports && !relocatable) ||
       (policy.linkPpuBranches === true) !== (linkPpuBranches && !relocatable) ||
+      (policy.callPpuLeaves === true) !== (callPpuLeaves && !relocatable) ||
       (policy.simdPpuSpills === true) !== ppuMemoryPasses.includes("--simd-ppu-spills") ||
       (policy.groupPpuReads === true) !== ppuMemoryPasses.includes("--group-ppu-reads") ||
       policy.wasmRegions !== !ppuRegions.length || (policy.inlineWrites && policy.inlineStoreAbi !== 1) ||
@@ -622,6 +625,7 @@ function buildTitle(scratch) {
         const dispatchArgs = (kind === "firmware" && relocatable) ? ["--return-dispatch"] : ppuReturnDispatch;
         const linkImports = !relocatable && linkPpuImports ? ["--link-ppu-imports"] : [];
         const linkBranches = !relocatable && linkPpuBranches ? ["--link-ppu-branches"] : [];
+        if (callPpuLeaves && linkBranches.length) linkBranches.push("--call-ppu-leaves");
         const codegenArgs = [...dispatchArgs, ...linkImports, ...linkBranches, ...ppuMemoryPasses, ...hleExports, ...ppuRegions, ...ppuStores, ...ppuMemory, ...observers];
         const sourceHash = ppuSourceHash(hash, sha1, relocatable, codegenArgs);
         let manifest = readCachedPpu(moduleDir, sha1, relocatable, sourceHash, dispatchArgs.length > 0);
