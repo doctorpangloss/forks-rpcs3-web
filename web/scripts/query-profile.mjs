@@ -34,6 +34,7 @@
 //   node web/scripts/query-profile.mjs report.json --descriptor-get-pc 0x08bd8 --descriptor-field-offset 0x98 --top 5
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 4613 --gameplay-end-flip 4702
 //   node web/scripts/query-profile.mjs report.json --replay-window --gameplay-start-flip 3851 --gameplay-end-flip 9850 --window-flips 600
+//   node web/scripts/query-profile.mjs native-flips.json --replay-window --gameplay-start-flip 2251 --gameplay-end-flip 8250 --window-flips 600
 //   node web/scripts/query-profile.mjs report.json --frame-gaps --gameplay-start-flip 3001 --top 5
 //   node web/scripts/query-profile.mjs native-flips.json --replay-window --gameplay-start-flip 4601 --gameplay-end-flip 10600
 //   node web/scripts/query-profile.mjs link-report.json --search "cellSpurs|cellFiber" --top 8
@@ -392,6 +393,23 @@ function summarizeNativeReplayWindow(report, opts) {
   const close = frames.findIndex(frame => frame.emuFlipId === closingFlip);
   if (open < 0 || close <= open) throw new Error(`Missing native flip samples for ${openingFlip} through ${closingFlip}`);
 
+  const summary = measureNativeRange(frames, open, close, opts);
+  summary.inputEntriesApplied = report.inputEntriesApplied;
+  summary.droppedSamples = report.dropped;
+  if (opts.windowFlips) {
+    // The full range has already been checked for gaps and duplicates.
+    // Share the boundary timestamp, counting its draws only in the first window.
+    summary.windows = [];
+    for (let start = open; start < close; start += opts.windowFlips) {
+      summary.windows.push(measureNativeRange(frames, start, Math.min(start + opts.windowFlips, close), opts));
+    }
+  }
+  return summary;
+}
+
+function measureNativeRange(frames, open, close, opts) {
+  const openingFlip = frames[open].emuFlipId;
+  const closingFlip = frames[close].emuFlipId;
   const intervals = [];
   for (let index = open + 1; index <= close; index++) {
     const previous = frames[index - 1];
@@ -423,8 +441,6 @@ function summarizeNativeReplayWindow(report, opts) {
     }),
     msPerFrame: { samples: intervals.length, p50: percentile(intervals, 0.5), p95: percentile(intervals, 0.95),
       p99: percentile(intervals, 0.99), mean: elapsedMs / flips },
-    inputEntriesApplied: report.inputEntriesApplied,
-    droppedSamples: report.dropped,
   };
 }
 
@@ -583,11 +599,11 @@ function summarizeReportJson(data, opts) {
   const draws = (frame) => frame.directStats?.draws ?? frame.gpu?.stats?.draws;
   if (opts.replayWindow) {
     const native = data.flips ?? data;
-    if (opts.windowFlips && (probe || !frames.length || Number.isFinite(native.frames?.[0]?.monotonicUs))) {
-      throw new Error("--window-flips requires timed browser or desktop frame records");
-    }
     if (native.schemaVersion === 2 && native.frames?.length && Number.isFinite(native.frames[0].monotonicUs)) {
       return summarizeNativeReplayWindow(native, opts);
+    }
+    if (opts.windowFlips && (probe || !frames.length || Number.isFinite(native.frames?.[0]?.monotonicUs))) {
+      throw new Error("--window-flips requires timed native, browser or desktop frame records");
     }
     if (!frames.length && data.gameplayWindow) {
       const { start, end, flips, draws: drawCount, fps, elapsedMs, spuWgslDispatches } = data.gameplayWindow;

@@ -151,6 +151,31 @@ test("report FPS prefers the runner summary and labels both windows", async t =>
   assert.match(result.fpsSource, /gameplay-summary\.json/);
 });
 
+test("native subwindows match the selected flip range and reject missing intervals", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "native-windows-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const report = join(directory, "native-flips.json");
+  const query = new URL("./query-profile.mjs", import.meta.url);
+  const frames = [0, 5, 15, 45, 95, 110].map((ms, i) => ({
+    emuFlipId: 10 + i, monotonicUs: 1000 * ms, drawCalls: [0, 9999, 10, 300, 700, 20][i],
+  }));
+  async function split(samples) {
+    await writeFile(report, JSON.stringify({ flips: { schemaVersion: 2, frames: samples, inputEntriesApplied: 13 } }));
+    return JSON.parse(execFileSync(process.execPath, [query.pathname, report, "--replay-window",
+      "--gameplay-start-flip", "12", "--gameplay-end-flip", "14", "--window-flips", "2"], { stdio: "pipe" }));
+  }
+  const result = await split(frames);
+  assert.equal(result.inputEntriesApplied, 13);
+  assert.equal(result.drawCount, 1010);
+  assert.deepEqual(result.windows.map(w => [w.openingFlip, w.closingFlip, w.flips, w.elapsedMs, w.fps,
+    w.drawCount, w.drawActivity.coverage, w.inputEntriesApplied]), [
+    [11, 13, 2, 40, 50, 310, 0.5, undefined],
+    [13, 14, 1, 50, 20, 700, 1, undefined],
+  ]);
+  await assert.rejects(split(frames.filter(f => f.emuFlipId !== 12)), /Invalid native flip interval ending at 13/);
+  await assert.rejects(split(frames.with(3, frames[2])), /Invalid native flip interval ending at 12/);
+});
+
 test("native replay windows use per-flip draws without moving the timing endpoints", async t => {
   const directory = await mkdtemp(join(tmpdir(), "native-draws-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
