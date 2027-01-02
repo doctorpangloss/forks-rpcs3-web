@@ -231,6 +231,43 @@ TEST(SpursPolicy, Kernel2IdleGroupExitAndInvalidWorker)
 	EXPECT_EQ(c.line.idling, 0x3e);
 }
 
+TEST(SpursPolicy, Kernel2LosingStoreKeepsPrivateDeltasUntilSuccessfulRetry)
+{
+	using namespace spurs_policy;
+	kernel2_context c{};
+	c.runnable[0] = c.runnable[2] = 0x80;
+	c.priority[0] = 0x21;
+	c.line.maximum[0] = 0x11;
+	c.line.signal2[0] = 0x80;
+	c.line.current[0] = c.local[0] = 1;
+	c.line.pending[0] = c.local_pending[0] = 0x10;
+	const auto initial = c.line;
+	const auto lost = prepare_kernel2(c, false);
+	ASSERT_EQ(lost.workload, 16u);
+	EXPECT_EQ(c.line.current[0], 0x10);
+	EXPECT_EQ(c.line.pending[0], 0);
+	EXPECT_EQ(c.line.signal2[0], 0);
+	EXPECT_EQ(c.local[0], 1);
+	EXPECT_EQ(c.local_pending[0], 0x10);
+	EXPECT_EQ(kernel2_word(c.current_id), 0u);
+
+	// Another publisher wins. A new GETLLAR brings a service request
+	// and a peer's extra claim, but no private state from the lost attempt.
+	c.line = initial;
+	c.line.message = 1;
+	c.line.current[0] = 2;
+	const auto retry = prepare_kernel2(c, false);
+	ASSERT_EQ(retry.workload, 32u);
+	EXPECT_EQ(c.line.current[0], 1);
+	EXPECT_EQ(c.line.pending[0], 0);
+	EXPECT_EQ(c.line.signal2[0], 0x80);
+	EXPECT_EQ(c.line.message, 0);
+	commit_kernel2(c, false, retry);
+	EXPECT_EQ(c.local[0], 0);
+	EXPECT_EQ(c.local_pending[0], 0);
+	EXPECT_EQ(kernel2_word(c.current_id), 32u);
+}
+
 TEST(SpursPolicy, Kernel2PollReservesThenCommitsUpperWorkloadOnce)
 {
 	spurs_policy::kernel2_context c{};

@@ -1,13 +1,16 @@
 // The HTML export contains no dependencies and can be opened offline.
 export function pipelineHtml({ frames, events, links, summary }) {
-  const rows = events.map(e => {
+  // Selection-to-entry is a dependency interval. Painting it as worker
+  // activity would cover the jobs and waits that actually ran in between.
+  const rows = events.filter(e => e.name !== "SPURS selection to job").map(e => {
     const row = [e.name, e.thread, e.begin, e.end, e.key, e.value, e.site, e.symbol, e.slot];
     if (e.runnableAt != null) row.push(e.runnableAt);
     return row;
   });
   const producers = summary.fifoNotifications.map(p => p.thread);
-  const flows = links.map(({ wait, signal, batch, job }) =>
-    [wait.begin, wait.end, wait.key, signal.thread, signal.begin, batch[0]?.begin, job?.begin, job?.key]);
+  const flows = links.map(({ wait, signal, batch, job, selection }) =>
+    [wait.begin, wait.end, wait.key, signal.thread, signal.begin, batch[0]?.begin, job?.begin, job?.key,
+      selection?.begin, selection?.value]);
   const json = JSON.stringify({ frames, rows, flows, producers, stats: summary.frameMs.interval, dropped: summary.dropped,
     notifications: summary.readyNotifies,
     ranks: [summary.jobsInFifo, summary.jobsInWait], mean: Object.fromEntries(Object.entries(summary.frameMs).map(([key, s]) => [key, s?.mean])) })
@@ -205,10 +208,12 @@ function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean, n
       ms(current.fifo) + "    ·    Semaphores " + ms(current.semaphore) + "    ·    Present " + ms(current.present) +
       "    ·    MLAA during waits " + ms(current.mlaaInWait) + "    ·    View " + ms(span) + " ms";
     el("info").textContent = flows.filter(([b, e]) => b < current.end && e > current.begin)
-      .map(([b, e, addr, id, t, cmd, launch, key]) => {
+      .map(([b, e, addr, id, t, cmd, launch, key, selected, workload]) => {
         const stage = launch != null ? "job " + hex(key) : cmd != null ? "command" : "";
         const since = Math.max(b, launch ?? cmd ?? b);
-        return hex(addr) + "  ·  SPU " + hex(id) + (stage ? "  ·  " + ms(since - b) + " ms waiting for " + stage : "") +
+        const detail = selected == null ? "" : "  ·  workload " + workload + (selected <= b ? " already selected" :
+          " selected after " + ms(selected - b) + " ms") + "  ·  " + ms(launch - Math.max(b, selected)) + " ms from there to entry";
+        return hex(addr) + "  ·  SPU " + hex(id) + (stage ? "  ·  " + ms(since - b) + " ms waiting for " + stage : "") + detail +
           "  ·  " + ms(t - since) + " ms to write  ·  " + ms(e - t) + " ms to resume RSX";
       }).join("     |     ") || "No matched release in this frame.";
     tip.hidden = true;
@@ -291,6 +296,7 @@ function viewer({ frames, rows, flows, producers, stats, dropped, ranks, mean, n
       " ms from frame start\nWorker " + hex(id) + "   Key " + hex(key) + "\nValue " + hex(value) + "   Site " + hex(site);
     if (name === "PPU usleep") tip.textContent += "\nRequested " + value + " µs   Effective " + site + " µs";
     if (name === "PPU ready notify") tip.textContent += "\nWorkload " + site + "   Workers woken " + value;
+    if (name === "PPU import sample") tip.textContent += "\nEvery 64th provider call   Ordinal " + value;
     if (name === "PPU ready count") tip.textContent += "\nWorkload " + site + "   Ready count " + value;
     if (item.row[9] != null) tip.textContent += "\nBefore LV2 wake " + ms(item.row[9] - begin) +
       " ms   Runnable to resume " + ms(finish - item.row[9]) + " ms";

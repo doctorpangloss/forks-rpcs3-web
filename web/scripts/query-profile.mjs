@@ -644,6 +644,12 @@ function summarizeReportJson(data, opts) {
       const drawCount = counterDelta(draws);
       const ppuAotDispatches = counterDelta(frame => frame.ppuAotDispatches ?? frame.ppuAotTable?.dispatches);
       const spuAotDispatches = counterDelta(frame => frame.spuAotTable?.dispatches);
+      const selector = end.spuAotTable?.spursSelector;
+      const spursSelector = selector?.mode && selector.mode === begin.spuAotTable?.spursSelector?.mode
+        ? { mode: selector.mode, ...Object.fromEntries(
+            ["calls", "verified", "mismatches", "retries", "fallbacks", "guestStores", "continuations", "proposals"]
+              .map(key => [key, counterDelta(frame => frame.spuAotTable.spursSelector[key])])) }
+        : undefined;
       const perFlip = count => count === undefined ? undefined : Math.round(count / flips);
       const perSecond = count => !probe && seconds > 0 && count !== undefined ? Math.round(count / seconds) : undefined;
       return {
@@ -660,6 +666,7 @@ function summarizeReportJson(data, opts) {
         ppuFirmwareHleCalls: counterDelta(frame => frame.ppuFirmwareHleCalls),
         ppuUnregisteredHleCalls: counterDelta(frame => frame.ppuUnregisteredHleCalls),
         spuAotDispatches, spuAotDispatchesPerFlip: perFlip(spuAotDispatches),
+        spursSelector,
         spuAotDispatchesPerSecond: perSecond(spuAotDispatches),
         ...mlaaWindow(begin, end),
         ...(!probe && replayTiming(begin, end, records, engineTimings, notifications, fences)),
@@ -808,6 +815,7 @@ function summarizeReportJson(data, opts) {
     ...(data.emulation || data.cadence ? { emulation: data.emulation, cadence: data.cadence, telemetry: data.telemetry,
       presentationMode: (data.status ?? data.lastStatus)?.presentationMode } : {}),
     padScheduleApplied: lastFrame.padScheduleApplied,
+    spursSelector: lastFrame.spuAotTable?.spursSelector ?? data.spursSelector,
     ...(!ok && progress ? { lastProgress: {
       bootResult: progress.bootResult,
       emuFlipId: progress.workingSet?.flipCounter ?? progress.flipCounter,
@@ -894,7 +902,7 @@ function summarizeReportJson(data, opts) {
     textureBindGroupCreates: directStats?.textureBindGroupCreates,
     textureBindGroupHits: directStats?.textureBindGroupHits,
     clears: directStats?.clears,
-    droppedPackets: data.droppedPackets ?? data.summary?.droppedPackets,
+    droppedPackets: data.droppedPackets ?? data.summary?.droppedPackets ?? data.webgpu?.stats?.droppedPackets ?? data.shutdown?.workingSet?.droppedPackets,
     stoppedCleanly: result.shutdown?.stoppedCleanly ?? data.summary?.shutdown?.stoppedCleanly,
     recomp: data.recomp ?? lastFrame?.spuLlvm?.recomp ?? data.spuLlvm?.recomp ?? null,
     ppuJit: lastFrame?.ppuJitReport ?? data.ppuJit ?? null,

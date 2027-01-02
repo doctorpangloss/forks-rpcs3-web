@@ -1,6 +1,6 @@
 import { PacketKind, copyFrontPacket, discardFrontPacket, packetSummary } from "./rpcs3-webgpu-packet.mjs";
 import { wasmMaximumMemoryPages } from "./rpcs3-wasm-memory.mjs";
-import { createIntroStart, createLbp2IntroReplay, ppuCodegenPolicies, spuMlaaModes, spursSelectorModes } from "./rpcs3-runtime-session.mjs";
+import { createIntroStart, createLbp2IntroReplay, ppuCodegenPolicies, readSpursSelector, spuMlaaModes, spursSelectorModes } from "./rpcs3-runtime-session.mjs";
 import { readJobQueueSnapshot } from "./rpcs3-job-queue-snapshot.mjs";
 import { startAtomicTrace } from "./rpcs3-atomic-trace.mjs";
 import { collectSpuWaitSamples } from "./rpcs3-spu-wait-samples.mjs";
@@ -144,10 +144,7 @@ function spuAotStats() {
     overlaysLinked: module._rpcs3_web_spu_aot_overlays_linked?.() >>> 0,
     wgslDispatches: module._rpcs3_web_spu_wgsl_dispatches?.() >>> 0,
     mlaaMode: spuMlaaMode,
-    spursSelector: selector && spursSelector !== "off" ? {
-      mode: spursSelector, calls: selector(0) >>> 0, verified: selector(1) >>> 0, mismatches: selector(2) >>> 0,
-      retries: selector(3) >>> 0, fallbacks: selector(4) >>> 0, guestStores: selector(5) >>> 0,
-    } : undefined,
+    spursSelector: readSpursSelector(spursSelector, selector),
     mlaaVerified: module._rpcs3_web_spu_mlaa_verified?.() >>> 0,
     mlaaVerifiedByStage,
     mlaaPairFallbacks: module._rpcs3_web_spu_mlaa_pair_fallbacks?.() >>> 0,

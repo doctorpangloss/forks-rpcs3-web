@@ -80,6 +80,45 @@ test("ready notifications keep wake counts, including zero, separate by writer a
   assert.equal(second.beforeSignalJobMsPerFrame, 0);
 });
 
+test("short HLE samples stay on their own worker, return site and half-open frame interval", () => {
+  const result = fixture();
+  result.pipeline.events.push(["PPU import sample", 1, 9999, 9999, 8, 64, 4],
+    ["PPU import sample", 1, 10000, 10000, 8, 128, 4],
+    ["PPU import sample", 1, 10001, 10001, 8, 192, 4],
+    ["PPU import sample", 2, 11000, 11000, 8, 256, 4],
+    ["PPU import sample", 1, 11000, 11000, 8, 320, 8],
+    ["PPU import sample", 1, 20000, 20000, 8, 384, 4]);
+  const { importBursts } = pipelineReport(result, {}, new Map([[8, "cellSpurs"]])).summary;
+  assert.deepEqual(importBursts.map(f => [f.flip, f.ms, f.samples]), [[7, 10, 4], [6, 10, 1]]);
+  assert.deepEqual(importBursts[0].sites[0], { thread: "0x1", fnid: "0x8", symbol: "cellSpurs", returnPC: "0x4", samples: 2 });
+  assert.equal(importBursts[0].sites.length, 3);
+  assert.equal(pipelineReport(fixture()).summary.importBursts, undefined);
+});
+
+test("signal job selection requires the worker, exact entry time and PC, and clips to the RSX wait", () => {
+  const result = fixture();
+  const events = result.pipeline.events;
+  events.find(e => e[0] === "SPU job")[2] = 12000;
+  const summary = () => pipelineReport(result).summary.signalJobSelections;
+  events.push(["SPURS selection to job", 3, 11000, 12000, 128, 2, 0x4030],
+    ["SPURS selection to job", 2, 11000, 12000, 128, 2, 0x5030],
+    ["SPURS selection to job", 2, 9200, 11500, 128, 2, 0x4030]);
+  assert.deepEqual(summary(), { eligible: 1, matched: 0, workloads: [] });
+  const selected = ["SPURS selection to job", 2, 11000, 12000, 128, 2, 0x4030];
+  events.push(selected);
+  const { workloads: [group], matched } = summary();
+  assert.equal(matched, 1);
+  assert.equal(group.address, "0x80");
+  assert.equal(group.workload, 2);
+  assert.equal(group.waitToSelectionMs.mean, 3);
+  assert.equal(group.selectionToJobInWaitMs.mean, 1);
+  selected[2] = 2000;
+  assert.equal(summary().workloads[0].alreadySelected, 1);
+  assert.equal(summary().workloads[0].selectionToJobInWaitMs.mean, 4);
+  events.push([...selected]);
+  assert.equal(summary().matched, 0);
+});
+
 test("the signal worker's earlier activity excludes peers and nested waits", () => {
   const result = fixture();
   result.pipeline.events = result.pipeline.events.filter(e => e[0] !== "MLAA rows" && e[0] !== "SPU job");
@@ -342,5 +381,9 @@ test("standalone timeline supports frame selection and zoom", { skip: !process.e
   await page.click("#jobs button");
   assert.equal(await page.getAttribute("#jobs button", "aria-pressed"), "true");
   assert.match(await page.textContent("#sample"), /Frame 6 /);
+  capture.pipeline.events.find(e => e[0] === "SPU job")[2] = 12000;
+  capture.pipeline.events.push(["SPURS selection to job", 2, 11000, 12000, 128, 2, 0x4030]);
+  await page.setContent(pipelineHtml(pipelineReport(capture)));
+  assert.match(await page.textContent("#info"), /workload 2 selected after 3.00 ms.*1.00 ms from there to entry/);
   assert.deepEqual(errors, []);
 });

@@ -2759,7 +2759,14 @@ static u32 ppu_web_invoke_import(ppu_thread& ppu, u32 target_pc, u32 fnid, u32 r
 		const u32 hle_base = g_fxo->get<ppu_function_manager>().addr;
 		sample = sample_import(fnid, 0x80000000u | ((exec_pc - hle_base) >> 3));
 		if (sample)
-			sample->hle.fetch_add(1, std::memory_order_relaxed);
+		{
+			// Short calls can run thousands of times without reaching the
+			// 100 us span threshold. Sample the existing per-route ordinal.
+			// The thread and site identify only this call, not the previous 63.
+			const u64 ordinal = sample->hle.fetch_add(1, std::memory_order_relaxed) + 1;
+			if (!(ordinal & 63))
+				utils::frame_timing::pipeline::mark("PPU import sample", ppu.id, fnid, static_cast<u32>(ordinal), expected_ret);
+		}
 	}
 	// Timing belongs to the diagnostic import profile only. Keep the normal
 	// HLE boundary free of clock reads, including its frequent GCM queries.

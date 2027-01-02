@@ -3,6 +3,36 @@
 #include <cstring>
 #include <vector>
 
+TEST(SpuWebDispatch, ResumesOnlyALiveInTableHleContinuation)
+{
+	spu_chain_context chain{};
+	chain.table_begin = 4;
+	chain.table_end = 12;
+	chain.completed = 7;
+	chain.target = 6;
+	chain.budget = 8;
+	const auto rejected = [&](std::uint32_t remaining, bool stopped, bool boundary, std::uint32_t target, std::uint32_t reason)
+	{
+		EXPECT_FALSE(spu_web::resume_after_hle(chain, remaining, stopped, boundary, target));
+		EXPECT_EQ(chain.target, 6u);
+		EXPECT_EQ(chain.budget, 8u);
+		EXPECT_EQ(chain.completed, 7u);
+		EXPECT_EQ(chain.reason, reason);
+	};
+	rejected(0, true, true, 4, SPU_CHAIN_STATE);
+	rejected(0, false, false, 4, SPU_CHAIN_BUDGET);
+	rejected(1, false, true, 4, SPU_CHAIN_WGSL);
+	rejected(1, false, false, 0, SPU_CHAIN_MISS);
+	rejected(1, false, false, 3, SPU_CHAIN_MISS);
+	rejected(1, false, false, 12, SPU_CHAIN_MISS);
+	ASSERT_TRUE(spu_web::resume_after_hle(chain, 1, false, false, 4));
+	EXPECT_EQ(chain.target, 4u);
+	EXPECT_EQ(chain.budget, 1u);
+	ASSERT_TRUE(spu_web::resume_after_hle(chain, 8, false, false, 11));
+	EXPECT_EQ(chain.target, 11u);
+	EXPECT_EQ(chain.completed, 7u);
+}
+
 TEST(SpuWebDispatch, SignatureWrapsAtLocalStoreBoundary)
 {
 	std::vector<std::uint8_t> storage(0x40004);

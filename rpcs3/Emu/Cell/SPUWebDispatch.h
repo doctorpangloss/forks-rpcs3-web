@@ -7,6 +7,25 @@
 
 namespace spu_web
 {
+	// A committed HLE operation owns its return PC even if the following
+	// AOT entry cannot be resumed. Never retry the operation on a miss.
+	// The runner checks the selected block against mutable LS on entry.
+	inline bool resume_after_hle(spu_chain_context& chain, std::uint32_t remaining,
+		bool stopped, bool boundary, std::uint32_t target)
+	{
+		if (stopped) chain.reason = SPU_CHAIN_STATE;
+		else if (!remaining) chain.reason = SPU_CHAIN_BUDGET;
+		else if (boundary) chain.reason = SPU_CHAIN_WGSL;
+		else if (!target || target < chain.table_begin || target >= chain.table_end) chain.reason = SPU_CHAIN_MISS;
+		else
+		{
+			chain.budget = remaining;
+			chain.target = target;
+			return true;
+		}
+		return false;
+	}
+
 	// Per executing SPU, never shared between workers. A hit is only a search preference:
 	// the caller must still verify the program against mutable local store. Publication creates
 	// a new immutable list, invalidating the preference so an optimizing tier is tried first.

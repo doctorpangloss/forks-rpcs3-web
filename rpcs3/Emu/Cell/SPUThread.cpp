@@ -366,6 +366,12 @@ static constexpr u32 mlaa_boundaries[] = {0x3404, 0x4b58, mlaa_rows, 0xabe0, 0xa
 	0x34a8, 0x35ec, 0x39e4, 0x3a18, 0x34f8, 0x350c, 0x3568, 0x357c,
 	0x3620, 0x3634, 0x3690, 0x36a4, 0x38e8, 0x38fc};
 
+// Retain the most recent committed workload dispatch on this worker.
+// Thousands of selector calls can precede a signal. Publish only for
+// jobs that write a signal, preserving the selection and job timestamps.
+static thread_local utils::frame_timing::pipeline::event spu_web_last_selection{};
+static thread_local utils::frame_timing::pipeline::event spu_web_signal_selection{};
+
 // The job manager calls a relocated image through r5. Record the image
 // header separately from its LS address and join with the actual return.
 // These signatures are observation points only, never HLE bindings.
@@ -378,6 +384,7 @@ static void spu_web_job_timing(const spu_thread& spu)
 	const u32 sp = spu.gpr[1]._u32[3];
 	if (spu.pc == 0x32a0 && word(0x32ac) == 0x35240280 && word(0x3238) == 0x42099803)
 	{
+		spu_web_signal_selection.name = nullptr;
 		const u32 entry = spu.gpr[5]._u32[3];
 		if (entry < 48 || entry >= 0x40000 || (entry & 3)) return;
 		const u32 base = entry - 48;
@@ -386,12 +393,21 @@ static void spu_web_job_timing(const spu_thread& spu)
 			std::rotl(word(base + 8), 16) ^ std::rotl(word(base + 12), 24) : word(entry);
 		job_stack = sp;
 		job = {header ? "SPU job" : "SPU entry", spu.id, now_us(), 0, image, word(0x1340), entry};
+		const auto& selected = spu_web_last_selection;
+		if (selected.name && selected.thread == spu.id && selected.key == word(0x1c4) &&
+			selected.value < 32 && selected.value == word(0x1dc))
+		{
+			spu_web_signal_selection = selected;
+			spu_web_signal_selection.end = job.begin;
+			spu_web_signal_selection.site = entry;
+		}
 		return;
 	}
 	if (spu.pc == 0x32b0 && job.name && job.thread == spu.id && job_stack == sp && word(0x32b0) == 0x420b184a)
 	{
 		job.end = now_us();
 		pipeline::record(job);
+		spu_web_signal_selection.name = nullptr;
 		job.name = nullptr;
 		return;
 	}
@@ -480,9 +496,9 @@ namespace spu_web_kernel2
 	using namespace spurs_policy;
 	constexpr u32 entry = 0x290;
 	constexpr u32 end = 0x6e4;
-	enum class mode : u32 { off, verify, hle };
+	enum class mode : u32 { off, verify, hle, chain };
 	static atomic_t<mode> selection{mode::off};
-	enum counter : u32 { calls, verified, mismatches, retries, fallbacks, guest_stores, count };
+	enum counter : u32 { calls, verified, mismatches, retries, fallbacks, guest_stores, continuations, proposals, count };
 	struct alignas(128) worker_stats
 	{
 		std::atomic<u32> values[count]{};
@@ -498,7 +514,7 @@ namespace spu_web_kernel2
 	{
 		for (auto& worker : stats)
 			for (auto& n : worker.values) n = 0;
-		selection = value <= static_cast<u32>(mode::hle) ? static_cast<mode>(value) : mode::off;
+		selection = value <= static_cast<u32>(mode::chain) ? static_cast<mode>(value) : mode::off;
 		spu_web_refresh_dispatch_boundaries();
 	}
 
@@ -546,9 +562,23 @@ namespace spu_web_kernel2
 		record(spu, guest_stores);
 		if (s.attempted) record(spu, retries);
 		s.attempted = true;
-		std::memcpy(&s.expected, spu._ptr<u8>(0x100), sizeof(s.expected));
 		std::memcpy(&s.expected.line, spu.rdata, sizeof(s.expected.line));
-		s.result = select_kernel2(s.expected, s.poll);
+		s.result = prepare_kernel2(s.expected, s.poll);
+		// Include failed attempts. In particular the previous local deltas
+		// must survive a lost reservation. Compare before the real PUTLLC.
+		if (std::memcmp(spu._ptr<u8>(0x100), &s.expected, sizeof(s.expected)))
+		{
+			if (!stats[spu.index].values[mismatches].load(std::memory_order_relaxed))
+			{
+				const auto* actual = spu._ptr<u8>(0x100);
+				const auto* expected = reinterpret_cast<const u8*>(&s.expected);
+				u32 offset = 0;
+				while (offset < sizeof(s.expected) && actual[offset] == expected[offset]) ++offset;
+				std::fprintf(stderr, "SPURS proposal SPU %u pc=%x poll=%u offset=%x\n", spu.index, spu.pc, s.poll, offset);
+			}
+			record(spu, mismatches);
+		}
+		else record(spu, proposals);
 	}
 
 	static bool observe_return(spu_thread& spu)
@@ -556,6 +586,7 @@ namespace spu_web_kernel2
 		auto& s = shadow;
 		if (s.owner != &spu) return false;
 		if (spu.pc >= entry && spu.pc < end) return true;
+		if (s.attempted) commit_kernel2(s.expected, s.poll, s.result);
 		const bool ok = s.attempted && spu.pc == s.return_pc &&
 			spu.gpr[3]._u64[1] == s.result.value() && spu.gpr[3]._u64[0] == s.result.tail &&
 			!std::memcmp(spu._ptr<u8>(0x100), &s.expected, sizeof(s.expected));
@@ -570,11 +601,16 @@ namespace spu_web_kernel2
 				static_cast<unsigned long long>(s.result.value()), offset);
 		}
 		record(spu, ok ? verified : mismatches);
+		if (!s.poll && utils::frame_timing::pipeline::enabled()) [[unlikely]]
+		{
+			spu_web_last_selection = {ok ? "SPURS selection to job" : nullptr, spu.id, utils::frame_timing::now_us(),
+				0, +spu._ref<be_t<u32>>(0x1c4), s.result.workload, 0};
+		}
 		s.owner = nullptr;
 		return false;
 	}
 
-	static bool step(spu_thread& spu, mode action)
+	static bool step(spu_thread& spu, mode action, bool in_chain = false)
 	{
 		if (!matches(spu)) return false;
 		const u32 address = +spu._ref<be_t<u32>>(0x1c4);
@@ -588,7 +624,12 @@ namespace spu_web_kernel2
 			spu.mfc_size >= 16 || spu.ch_atomic_stat.get_count() ||
 			(spu.interrupts_enabled && spu.ch_events.load().mask))
 		{
-			record(spu, fallbacks);
+			// A declined in-chain call is offered to the dispatcher once more.
+			if (!in_chain)
+			{
+				record(spu, fallbacks);
+				spu_web_last_selection.name = nullptr;
+			}
 			return false;
 		}
 		if (action == mode::verify)
@@ -597,12 +638,13 @@ namespace spu_web_kernel2
 			shadow.return_pc = lr;
 			shadow.poll = poll != 0;
 			shadow.attempted = false;
+			std::memcpy(&shadow.expected, spu._ptr<u8>(0x100), sizeof(shadow.expected));
 			return false;
 		}
 
 		// Keep RPCS3's reservation, events, notifications and status
 		// channels. No calls to guest jobs or guest memory shortcuts.
-		auto* ls = spu._ptr<u8>(0x100);
+		auto& context = *utils::bless<kernel2_context>(spu._ptr<u8>(0x100));
 		for (;;)
 		{
 			spu.pc = 0x314;
@@ -610,11 +652,9 @@ namespace spu_web_kernel2
 			ensure(spu.process_mfc_cmd());
 			ensure(spu.get_ch_value(MFC_RdAtomicStat) == MFC_GETLLAR_SUCCESS);
 			std::atomic_thread_fence(std::memory_order_seq_cst);
-			kernel2_context candidate;
-			std::memcpy(&candidate, ls, sizeof(candidate));
-			const auto result = select_kernel2(candidate, poll != 0);
-			std::memcpy(ls, &candidate.line, sizeof(candidate.line));
-			ls[offsetof(kernel2_context, idling)] = candidate.idling;
+			// GETLLAR already placed the scratch line in LS. Form the
+			// proposal there and leave private contention unchanged on retry.
+			const auto result = prepare_kernel2(context, poll != 0);
 			std::atomic_thread_fence(std::memory_order_seq_cst);
 			spu.pc = 0x688;
 			spu.ch_mfc_cmd = {MFC_PUTLLC_CMD, 0, 128, 0x100, address, 0};
@@ -635,9 +675,12 @@ namespace spu_web_kernel2
 				}
 				continue;
 			}
-			std::memcpy(ls + offsetof(kernel2_context, local), candidate.local, sizeof(candidate.local));
-			std::memcpy(ls + offsetof(kernel2_context, local_pending), candidate.local_pending, sizeof(candidate.local_pending));
-			std::memcpy(ls + offsetof(kernel2_context, current_id), candidate.current_id, sizeof(candidate.current_id));
+			commit_kernel2(context, poll != 0, result);
+			if (!poll && utils::frame_timing::pipeline::enabled()) [[unlikely]]
+			{
+				spu_web_last_selection = {"SPURS selection to job", spu.id, utils::frame_timing::now_us(),
+					0, address, result.workload, 0};
+			}
 			spu.gpr[3]._u64[1] = result.value();
 			spu.gpr[3]._u64[0] = result.tail;
 			spu.pc = lr;
@@ -3084,7 +3127,16 @@ static inline void spu_web_trace_dma_watch(const spu_thread* spu, u32 ea, u32 ls
 	{
 		const auto* data = reinterpret_cast<const be_t<u32>*>(local_store);
 		if (!is_get && size == 4 && (spu->pc == 0x3b10 || (ea & -128u) == vm::g_web_rsx_wait_raddr.load(std::memory_order_relaxed)))
+		{
 			utils::frame_timing::pipeline::mark("SPU signal", spu->id, ea, +data[0], spu->pc);
+#ifdef RPCS3_WEB_JSPI
+			if (spu_web_signal_selection.name && spu_web_signal_selection.thread == spu->id)
+			{
+				utils::frame_timing::pipeline::record(spu_web_signal_selection);
+				spu_web_signal_selection.name = nullptr;
+			}
+#endif
+		}
 	}
 	const auto capture_mode = g_spu_web_capture_mode.load();
 	const u64 watch = spu_web_dma_watch_address();
@@ -5851,6 +5903,7 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 						}
 						chain.region_runners = span.region_handoff ? reinterpret_cast<uptr>(span.region_runners) : 0;
 						const u32 budget = chain.budget;
+						u32 remaining = budget;
 						u32 completed = 0;
 						const spu_web_chain_span* active_span = &span;
 						if (profile_dispatch) stats.chain_calls.raw()++;
@@ -5861,12 +5914,36 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 							if (profile_region) stats.region_calls.raw()++;
 							reinterpret_cast<spu_web_aot_func_t>(static_cast<uptr>(runner))(&spu, ls_ptr, reinterpret_cast<uptr>(&chain));
 							completed += chain.completed;
+							remaining -= chain.completed;
 							if (profile_region)
 							{
 								stats.region_blocks.raw() += chain.completed;
 								stats.fused_blocks.raw() += chain.fused_blocks;
 							}
 #ifdef RPCS3_WEB_JSPI
+#ifdef RPCS3_STATIC_SPU_LINK
+							// The statically linked runner and selector share the same
+							// table. Keep the verified scheduler call and its return in
+							// this slice. Other SDKs, watches and pending GPU operations
+							// must still see the ordinary dispatch boundary.
+							if (chain.reason == SPU_CHAIN_WGSL && completed && selector == spu_web_kernel2::mode::chain &&
+								spu.pc == spu_web_kernel2::entry && remaining && !spu.state &&
+								!watch_armed && pending_wgsl == umax && !capture_dispatch &&
+								spu_web_kernel2::step(spu, selector, true))
+							{
+								// Charge the selector against the slice, never as an AOT
+								// block. A stopped PUTLLC retry retains the selector PC.
+								++web_slice_iterations;
+								const u32 pc = spu.pc;
+								const u32 target = candidate_cache.get_direct_target(pc);
+								if (!spu_web::resume_after_hle(chain, --remaining, !!spu.state,
+									spu_web_is_dispatch_boundary(pc), target))
+									break;
+								spu_web_kernel2::record(spu, spu_web_kernel2::continuations);
+								runner = chain_runner;
+								continue;
+							}
+#endif
 							// Check before continuing a chain in this slice. Other exits already reach the dispatcher.
 							if ((chain.reason == SPU_CHAIN_RESUME || chain.reason == SPU_CHAIN_OTHER_MODULE) &&
 								chain.completed && spu_web_is_dispatch_boundary(spu.pc))
@@ -5931,8 +6008,8 @@ static NEVER_INLINE bool spu_web_interpreter_loop(spu_thread& spu, const spu_int
 							}
 #endif
 							else break;
-							chain.budget = budget - completed;
-						} while (completed < budget);
+							chain.budget = remaining;
+						} while (remaining);
 						chain.completed = completed;
 						chain.budget = budget;
 						chained = true;

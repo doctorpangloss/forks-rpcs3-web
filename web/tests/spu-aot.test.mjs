@@ -112,7 +112,7 @@ function compileSpursFixture(scratch, memory64) {
   execFileSync(process.env.RPCS3_CLANGXX || "clang++-22", [
     "--target=" + (memory64 ? "wasm64" : "wasm32") + "-unknown-unknown",
     "-msimd128", "-mbulk-memory", "-O3", "-ffreestanding", "-nostdlib", "-std=c++20",
-    "-Wl,--no-entry,--export=select_workload,--export=idle_action,--export-memory,--initial-memory=262144",
+    "-Wl,--no-entry,--export=select_workload,--export=idle_action,--export=prepare_workload,--export=commit_workload,--export-memory,--initial-memory=262144",
     "-I", fileURLToPath(new URL("../../", import.meta.url)),
     fileURLToPath(new URL("spurs-kernel2.cpp", import.meta.url)), "-o", provider,
   ]);
@@ -238,7 +238,7 @@ describe("SPU LLVM WebAssembly AOT dispatch", () => {
       expect(createHash("sha1").update(image.subarray(0x290, 0x6e4)).digest("hex"))
         .toBe("ac28f72245c7ada6b5e6c1239d4bae7c76692ee7");
       const commands = [];
-      let status, input, retry;
+      let status, input, retry, poll, proposal;
       const memory64 = Number(process.versions.node.split(".")[0]) >= 24;
       const { fast, data, tail, pointer } = compileSpursFixture(scratch, memory64);
       const { run, context, localStore, bytes, view } = compileSpuFixture(scratch, image, 0x290, false, {
@@ -253,9 +253,17 @@ describe("SPU LLVM WebAssembly AOT dispatch", () => {
           if (command === 0xd0) {
             bytes.set(input.subarray(0, 128), localStore + 0x100);
             if (retry && commands.length === 1) bytes[localStore + 0x172] ^= 1 << input[0xcb];
+            // Refill the scratch line only. Keep the private state from
+            // before the lost reservation, just like the live scheduler.
+            data.set(bytes.subarray(localStore + 0x100, localStore + 0x180));
+            proposal = fast.prepare_workload(pointer(0x20000), poll, pointer(0x200f0));
+          } else {
+            expect(command).toBe(0xb4);
+            const changed = data.findIndex((b, i) => bytes[localStore + 0x100 + i] !== b);
+            if (changed !== -1) throw new Error(`SPURS proposal differs at byte ${changed} poll=${poll} retry=${retry}`);
           }
-          else expect(command).toBe(0xb4);
           status = command === 0xd0 ? 4 : retry && commands.length === 2 ? 1 : 0;
+          if (!status) fast.commit_workload(pointer(0x20000), poll, proposal);
           if (commands.length > 4) throw new Error("unexpected reservation retry");
         },
         spu_read_channel(thread, channel) {
@@ -271,7 +279,7 @@ describe("SPU LLVM WebAssembly AOT dispatch", () => {
       const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) >>> 24;
       const selected = new Set();
       for (let index = 0; index < 4096; ++index) {
-        const poll = index & 1;
+        poll = index & 1;
         retry = index % 7 === 0;
         input = Buffer.from(image.subarray(0x100, 0x1f0));
         if (index > 1) {
@@ -299,6 +307,7 @@ describe("SPU LLVM WebAssembly AOT dispatch", () => {
           input[0x77] = next() % 33;
         }
         commands.length = 0;
+        data.set(input);
         bytes.set(input, localStore + 0x100);
         view.setUint32(preferred(0), 0x860, true);
         view.setUint32(preferred(1), 0x3ff00, true);
@@ -310,6 +319,9 @@ describe("SPU LLVM WebAssembly AOT dispatch", () => {
         const actual = view.getBigUint64(preferred(3) - 4, true);
         const low = view.getBigUint64(preferred(3) - 12, true);
         const guest = Buffer.from(bytes.buffer, localStore + 0x100, 0xf0);
+        expect(proposal).toBe(actual);
+        expect(tail.getBigUint64(0, true)).toBe(low);
+        expect(data.equals(guest)).toBe(true);
         for (const scalar of [false, true]) {
           data.set(input);
           const predicted = fast.select_workload(pointer(0x20000), poll, scalar, pointer(0x200f0));

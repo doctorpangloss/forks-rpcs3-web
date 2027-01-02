@@ -1,5 +1,20 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createDisplayPacer, createIntroStart, createLbp2IntroReplay, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+import { createDisplayPacer, createIntroStart, createLbp2IntroReplay, mlaaVerificationError, playbackFailure, ppuCodegenPolicies, preferGpuCompletion, readSpursSelector, runtimeOptions, spursSelectorError } from "../public/rpcs3-runtime-session.mjs";
+
+it("distinguishes a concurrent SPURS proposal from an unverified store", () => {
+  const counters = [0, 3, 0, 1, 0, 4, 0, 3];
+  const read = vi.fn(index => {
+    if (index === 5) counters[7] = 4;
+    return counters[index];
+  });
+  expect(readSpursSelector("off", read)).toBeUndefined();
+  expect(read).not.toHaveBeenCalled();
+  const snapshot = readSpursSelector("verify", read);
+  expect(snapshot).toMatchObject({ guestStores: 4, proposals: 4, verified: 3 });
+  expect(spursSelectorError("verify", snapshot)).toBeUndefined();
+  counters[5]++;
+  expect(spursSelectorError("verify", readSpursSelector("verify", read))).toMatch(/proposal/);
+});
 
 it("accepts framebuffer bypass only for the requested approximate MLAA mode", () => {
   const stats = { gpuMlaaSkippedReadbacks: 4, gpuMlaaSkippedUploads: 4, gpuMlaaDispatches: 2 };
@@ -16,9 +31,16 @@ it("distinguishes verified guest SPURS reservations from host dispatches", () =>
   expect(spursSelectorError("verify", { ...stats, guestStores: 0 })).toMatch(/requires/);
   expect(spursSelectorError("verify", { ...stats, calls: 2 })).toMatch(/requires/);
   expect(spursSelectorError("verify", { ...stats, mismatches: 1 })).toMatch(/differed/);
+  expect(spursSelectorError("verify", { ...stats, proposals: 32 })).toBeUndefined();
+  expect(spursSelectorError("verify", { ...stats, proposals: 29 })).toMatch(/proposal/);
   expect(spursSelectorError("hle", stats)).toMatch(/Requested/);
   expect(spursSelectorError("hle", { mode: "hle", calls: 0 })).toMatch(/No SPURS/);
   expect(spursSelectorError("hle", { mode: "hle", calls: 25 })).toBeUndefined();
+  const chain = { mode: "chain", calls: 25, continuations: 21 };
+  expect(spursSelectorError("chain", chain)).toBeUndefined();
+  expect(spursSelectorError("chain", { ...chain, continuations: 0 })).toMatch(/continuation/);
+  expect(spursSelectorError("chain", { ...chain, continuations: 26 })).toMatch(/continuation/);
+  expect(spursSelectorError("chain", { ...chain, calls: 0 })).toMatch(/replaced/);
 });
 
 it("requires actual, matching MLAA comparisons on transferred guest pixels", () => {

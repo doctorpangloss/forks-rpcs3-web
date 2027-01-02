@@ -248,6 +248,42 @@ function readyNotifications(events, beforeDispatch, start, stop, frames, top) {
 // Both ready-count banks occupy the first reservation line of CellSpurs.
 // A store can wake several SPUs and can race the return from RdEventStat.
 // Report coincidence on that line, never assign a workload to a wake.
+// A selector publishes workload ownership, not an individual job descriptor.
+// Bind only the marker ending at this exact job entry on this SPU. A worker
+// can retain the same workload across several jobs, even across frame edges.
+function signalSelections(byName, links, start, stop) {
+  const identity = (thread, entryTime, pc) => `${thread}/${entryTime}/${pc}`;
+  const entries = new Map();
+  for (const marker of byName.get("SPURS selection to job") ?? []) {
+    const key = identity(marker.thread, marker.end, marker.site);
+    entries.set(key, entries.has(key) ? null : marker);
+  }
+  const groups = new Map();
+  let matched = 0;
+  let eligible = 0;
+  for (const link of links) {
+    const { wait, job } = link;
+    const begin = Math.max(start, wait.begin);
+    if (!job || job.begin <= begin || job.begin > stop) continue;
+    ++eligible;
+    const marker = entries.get(identity(job.thread, job.begin, job.site));
+    if (!marker || marker.value >= 32) continue;
+    link.selection = marker;
+    ++matched;
+    const key = `${marker.key}/${marker.value}`;
+    if (!groups.has(key)) groups.set(key, { address: hex(marker.key), workload: marker.value,
+      alreadySelected: 0, before: [], after: [] });
+    const group = groups.get(key);
+    if (marker.begin <= begin) ++group.alreadySelected;
+    const split = Math.max(begin, marker.begin);
+    group.before.push(split - begin);
+    group.after.push(job.begin - split);
+  }
+  return { eligible, matched, workloads: [...groups.values()].map(({ before, after, ...group }) =>
+    ({ ...group, waitToSelectionMs: stats(before), selectionToJobInWaitMs: stats(after) }))
+    .sort((a, b) => b.waitToSelectionMs.count - a.waitToSelectionMs.count) };
+}
+
 function reservationStats(byName, beforeDispatch, top) {
   const stores = new Map(), groups = new Map();
   for (const e of byName.get("PPU ready count") ?? []) {
@@ -330,7 +366,8 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   const start = flips[0].monotonicUs, stop = flips.at(-1).monotonicUs;
   const events = pipeline.events.map(([name, thread, begin, end, key, value, site]) => {
     if (!(Number.isFinite(begin) && Number.isFinite(end) && end >= begin)) throw new Error("Invalid span " + name);
-    return { name, thread, begin, end, key, value, site, symbol: name === "PPU HLE" ? symbols.get(key) : undefined };
+    return { name, thread, begin, end, key, value, site,
+      symbol: name === "PPU HLE" || name === "PPU import sample" ? symbols.get(key) : undefined };
   });
   const offset = percentile(flips.filter(f => Number.isFinite(f.hostTimeMs)).map(f => f.hostTimeMs * 1000 - f.monotonicUs), .5);
   if (offset != null) for (const f of chromeFrames) {
@@ -394,6 +431,24 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   }
   const maxQueueDepth = pending.length;
   const top = opts.top ?? 5;
+  const importSamples = byName.get("PPU import sample") ?? [];
+  let nextImport = 0;
+  const importBursts = [];
+  for (const f of frames) {
+    const groups = new Map();
+    let samples = 0;
+    while (nextImport < importSamples.length && importSamples[nextImport].begin < f.end) {
+      const e = importSamples[nextImport++];
+      if (e.begin < f.begin) continue;
+      const key = `${e.thread}/${e.key}/${e.site}`;
+      if (!groups.has(key)) groups.set(key, { thread: hex(e.thread), fnid: hex(e.key), symbol: e.symbol,
+        returnPC: hex(e.site), samples: 0 });
+      ++groups.get(key).samples;
+      ++samples;
+    }
+    if (samples) importBursts.push({ flip: f.flip, ms: ms(f.interval), samples,
+      sites: [...groups.values()].sort((a, b) => b.samples - a.samples).slice(0, top) });
+  }
   const longest = [...frames].sort((a, b) => b.interval - a.interval).slice(0, top).map(f => ({
     flip: f.flip, ...Object.fromEntries(keys.map(k => [k, ms(f[k])])),
   }));
@@ -454,6 +509,7 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
     eventWait: e => e.name === "SPU event wait", otherJob: isManaged, mlaa: isJob,
   });
   const reservationWaits = reservationStats(byName, beforeDispatch, top);
+  const signalJobSelections = signalSelections(byName, links, start, stop);
   const readyNotifies = readyNotifications(byName.get("PPU ready notify") ?? [], beforeDispatch, start, stop, frames.length, top);
   const workloadStores = new Map();
   for (const store of byName.get("PPU ready count") ?? []) {
@@ -539,7 +595,8 @@ export function pipelineReport(result, opts = {}, symbols = new Map()) {
   }
   return {
     summary: { first, last, events: pipeline.events.length, dropped, complete: !dropped, maxQueueDepth, frameMs, releases, spansMs, longest,
-      jobsInWait, jobsInFifo, signalJobs, signalWorkerBeforeDispatchMs, reservationWaits, readyCounts, readyNotifies,
+      ...(importBursts.length && { importBursts: importBursts.sort((a, b) => b.samples - a.samples).slice(0, top) }),
+      jobsInWait, jobsInFifo, signalJobs, signalWorkerBeforeDispatchMs, signalJobSelections, reservationWaits, readyCounts, readyNotifies,
       hleInFifo, ppuHleByThread, fifoNotifications, queueWake, landmarks,
       ...(opts.pipeline && opts.fifoPublisher !== undefined &&
         { publisherWindow: publisherWindow(frames, flips, opts, dropped) }) },

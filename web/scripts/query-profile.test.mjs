@@ -215,7 +215,8 @@ test("browser windows share counters, keep a partial tail and match single-windo
   const query = new URL("./query-profile.mjs", import.meta.url);
   const frames = [10, 11, 12, 13, 14, 15].map((emuFlipId, i) => ({
     emuFlipId, hostTimeMs: [0, 50, 100, 180, 300, 400][i], directStats: { draws: i * 500 },
-    ppuAotDispatches: i * 5, spuAotTable: { dispatches: i < 3 ? i * 20 : i - 3 },
+    ppuAotDispatches: i * 5, spuAotTable: { dispatches: i < 3 ? i * 20 : i - 3,
+      spursSelector: { mode: "chain", calls: 200 + i * 9, continuations: 50 + i * 7, retries: i < 3 ? 2 : 1 } },
   }));
   const result = { frames, flipTimings: frames.map(({ emuFlipId, hostTimeMs }) => ({ emuFlipId, hostTimeMs })),
     gpuCompletions: frames.map(({ emuFlipId, hostTimeMs }) => ({ frame: emuFlipId + 32, hostTimeMs })),
@@ -228,6 +229,8 @@ test("browser windows share counters, keep a partial tail and match single-windo
   assert.deepEqual(full.windows.map(w => [w.openingFlip, w.closingFlip, w.flips, w.fps, w.ppuAotDispatchesPerSecond]),
     [[10, 12, 2, 20, 100], [12, 14, 2, 10, 50], [14, 15, 1, 10, 50]]);
   assert.equal(full.windows[1].spuAotDispatches, undefined);
+  assert.deepEqual(full.windows[1].spursSelector, { mode: "chain", calls: 18, continuations: 14 });
+  assert.equal(full.spursSelector.calls, 45);
   assert.equal(full.windows.reduce((n, w) => n + w.drawCount, 0), full.drawCount);
   const single = run(13, 14);
   assert.deepEqual(full.windows[1].msPerFrame, single.msPerFrame);
@@ -307,6 +310,7 @@ test("desktop summary and replay-window use the same endpoints even with a faste
     msPerFrame: { samples: 598, unobserved: 2, mean: 62.5 }, drawActivity: { coverage: 0.99 },
   };
   await writeFile(report, JSON.stringify({ ok: true, gameplayWindow, introStartFlip: 1790, introSetupFlip: 1300,
+    spursSelector: { mode: "chain", calls: 200, continuations: 189 }, webgpu: { stats: { droppedPackets: 0 } },
     earlyDelivery: { expected: 50, matched: 50, verified: true }, strictAotVerified: true,
     gameplay: { fps: 29.99, meanMsPerFrame: 33.34, stretchFrames: 1400 } }));
   await writeFile(join(directory, "gameplay-summary.json"), JSON.stringify({ fps: 24, gameplayFlips: 20 }));
@@ -324,6 +328,8 @@ test("desktop summary and replay-window use the same endpoints even with a faste
   assert.equal(result.introStartFlip, 1790);
   assert.equal(result.introSetupFlip, 1300);
   assert.equal(result.earlyDelivery.matched, 50);
+  assert.equal(result.spursSelector.continuations, 189);
+  assert.equal(result.droppedPackets, 0);
   assert.equal(result.strictAotVerified, true);
   assert.match(result.fpsSource, /desktop/);
   const replaySamples = Array.from({ length: 601 }, (_, i) => ({

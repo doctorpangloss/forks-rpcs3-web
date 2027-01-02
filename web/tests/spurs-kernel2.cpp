@@ -12,3 +12,15 @@ extern "C" uint64_t select_workload(spurs_policy::kernel2_context* context, bool
 	*tail = result.tail;
 	return result.value();
 }
+
+extern "C" uint64_t prepare_workload(spurs_policy::kernel2_context* context, bool poll, uint64_t* tail)
+{
+	const auto result = spurs_policy::prepare_kernel2(*context, poll);
+	*tail = result.tail;
+	return result.value();
+}
+
+extern "C" void commit_workload(spurs_policy::kernel2_context* context, bool poll, uint64_t result)
+{
+	spurs_policy::commit_kernel2(*context, poll, {uint32_t(result >> 32), uint32_t(result)});
+}

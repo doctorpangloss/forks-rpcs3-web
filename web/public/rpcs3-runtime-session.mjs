@@ -1,6 +1,6 @@
 import { supportsSuspending } from "./rpcs3-suspending.mjs";
 
-export const spursSelectorModes = new Map([["off", 0], ["verify", 1], ["hle", 2]]);
+export const spursSelectorModes = new Map([["off", 0], ["verify", 1], ["hle", 2], ["chain", 3]]);
 
 // The first pad poll after a restore must see the last held buttons/sticks,
 // even if the next change is hundreds of frames away.
@@ -14,8 +14,25 @@ export function checkpointInputs(entries, advance) {
   return remaining;
 }
 
+export function readSpursSelector(mode, counter) {
+  if (!counter || mode === "off") return;
+  // Workers publish calls before continuations, and checks before returns.
+  // Sample dependents first. A verification attempt can be in flight while
+  // we read the two totals. Retry a moving snapshot without relaxing equality.
+  const continuations = counter(6) >>> 0;
+  const verified = counter(1) >>> 0;
+  let guestStores, proposals;
+  for (let i = 0; i < 8; ++i) {
+    proposals = counter(7) >>> 0;
+    guestStores = counter(5) >>> 0;
+    if (mode !== "verify" || guestStores === proposals) break;
+  }
+  return { mode, calls: counter(0) >>> 0, verified, mismatches: counter(2) >>> 0,
+    retries: counter(3) >>> 0, fallbacks: counter(4) >>> 0, guestStores, continuations, proposals };
+}
+
 export function spursSelectorError(requested, stats) {
-  if (stats?.mismatches) return `SPURS selector differed on ${stats.mismatches} returns`;
+  if (stats?.mismatches) return `SPURS selector differed on ${stats.mismatches} proposals or returns`;
   if (!requested || requested === "off") return;
   if (!spursSelectorModes.has(requested) || requested !== stats?.mode) {
     return `Requested SPURS selector ${requested}, got ${stats?.mode ?? "no telemetry"}`;
@@ -23,7 +40,13 @@ export function spursSelectorError(requested, stats) {
   if (requested === "verify" && (!(stats.verified > 0) || !(stats.guestStores >= stats.verified) || stats.calls)) {
     return "SPURS verification requires matching guest reservations and no host dispatches";
   }
-  if (requested === "hle" && !(stats.calls > 0)) return "No SPURS selector calls were replaced";
+  if (requested === "verify" && stats.proposals !== undefined && stats.proposals !== stats.guestStores) {
+    return "SPURS verification missed a guest scheduling proposal";
+  }
+  if ((requested === "hle" || requested === "chain") && !(stats.calls > 0)) return "No SPURS selector calls were replaced";
+  if (requested === "chain" && !(stats.continuations > 0 && stats.continuations <= stats.calls)) {
+    return "No verified SPURS selector continuation in the AOT chain";
+  }
 }
 
 // Numeric modes must match spu_web_mlaa_mode. Keep the same selection and

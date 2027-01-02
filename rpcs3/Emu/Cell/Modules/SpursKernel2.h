@@ -184,11 +184,11 @@ namespace spurs_policy
 		return was_idle ? idle_action::wait : idle_action::publish;
 	}
 
-	// One selection attempt, entirely private until PUTLLC succeeds. A
-	// failed conditional store discards the entire result, including the
-	// local and pending contention deltas, before retrying with a fresh line.
+	// Prepare exactly the scratch line presented to PUTLLC. The resident
+	// kernel writes idling before that command, but a failed attempt must
+	// retain the old private deltas for subtraction on the next GETLLAR.
 	template <auto Rank = kernel2_rank>
-	inline kernel2_selection select_kernel2(kernel2_context& c, bool poll)
+	inline kernel2_selection prepare_kernel2(kernel2_context& c, bool poll)
 	{
 		auto& line = c.line;
 		const uint32_t current = kernel2_word(c.current_id);
@@ -240,20 +240,37 @@ namespace spurs_policy
 		}
 
 		const unsigned selected = result.workload;
+		if (selected < service && (!poll || current != selected))
+		{
+			const unsigned j = selected % 16;
+			const unsigned delta = selected < 16 ? 1 : 16;
+			auto* word = (poll ? line.pending : line.current) + (j & ~3u);
+			kernel2_store(word, kernel2_word(word) + (delta << (24 - (j & 3) * 8)));
+		}
+		return result;
+	}
+
+	inline void commit_kernel2(kernel2_context& c, bool poll, kernel2_selection result)
+	{
+		const unsigned selected = result.workload;
 		for (auto& item : c.local_pending) item = 0;
 		if (!poll)
 		{
 			for (auto& item : c.local) item = 0;
 			kernel2_store(c.current_id, selected);
 		}
-		if (selected < service && (!poll || current != selected))
+		if (selected < 32 && (!poll || kernel2_word(c.current_id) != selected))
 		{
-			const unsigned j = selected % 16;
-			const unsigned delta = selected < 16 ? 1 : 16;
-			(poll ? c.local_pending : c.local)[j] = static_cast<uint8_t>(delta);
-			auto* word = (poll ? line.pending : line.current) + (j & ~3u);
-			kernel2_store(word, kernel2_word(word) + (delta << (24 - (j & 3) * 8)));
+			(poll ? c.local_pending : c.local)[selected % 16] = selected < 16 ? 1 : 16;
 		}
+	}
+
+	// Native RPCS3 and the shadow verifier operate on a private copy.
+	template <auto Rank = kernel2_rank>
+	inline kernel2_selection select_kernel2(kernel2_context& c, bool poll)
+	{
+		const auto result = prepare_kernel2<Rank>(c, poll);
+		commit_kernel2(c, poll, result);
 		return result;
 	}
 }

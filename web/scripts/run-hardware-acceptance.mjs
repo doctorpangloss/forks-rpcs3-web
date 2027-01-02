@@ -51,7 +51,7 @@ import { mlaaVerificationError, spursSelectorError, replayFrameLimit } from "../
 //   RPCS3_SPU_WGSL_MIN_PREFIX=32   Minimum guaranteed GPU instructions per dispatch (0 disables filtering)
 //   RPCS3_SPU_MLAA_MODE=verify|hle|edges|runs|compact|verify-compact|transpose|verify-transpose   Verify or select native MLAA stages
 //   RPCS3_SPU_MLAA_MODE=hle-no-transpose   Compare combined HLE with the transpose left in AOT
-//   RPCS3_SPURS_SELECTOR=off|verify|hle   Run, compare or replace the verified second-kernel scheduler
+//   RPCS3_SPURS_SELECTOR=off|verify|hle|chain   Run, compare, replace or resume the scheduler in a static SPU chain
 //   RPCS3_PPU_JIT=1   RPCS3_PPU_JIT_THRESHOLD=64   RPCS3_PPU_JIT_CAPACITY=65536
 //   RPCS3_WATCH_ADDRESS / RPCS3_TRACE_PC / RPCS3_TRACE_DELAY_PC / RPCS3_TRACE_DELAY_MS / RPCS3_DEBUG_ADDRESSES=a,b
 //   RPCS3_WATCH_START_FLIP=4601   Begin memory-write diagnostics at the requested flip
